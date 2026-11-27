@@ -2,8 +2,17 @@ import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { CodexBinaryInfo, ReasoningEffort, SandboxMode } from '../shared/types.ts';
-import { killProcessTree } from './git-utils.ts';
+import type {
+  CodexBinaryInfo,
+  ProcessPhase,
+  ReasoningEffort,
+  SandboxMode,
+} from '../shared/types.ts';
+import { terminateProcessTree } from './git-utils.ts';
+
+const MAX_STDOUT_LINE_BUFFER = 256_000;
+const DEFAULT_POST_TURN_GRACE_MS = 20_000;
+const DEFAULT_EXIT_CLOSE_GRACE_MS = 5_000;
 
 export interface ParsedCodexEvent {
   threadId?: string;
@@ -22,16 +31,29 @@ export interface RunnerExecutionOptions {
   ephemeral: boolean;
   resumeSessionId?: string | null;
   timeoutMs: number;
+  postTurnGraceMs?: number;
+  exitCloseGraceMs?: number;
   customCodexPath?: string;
+  onSpawn?: (pid: number | null) => void;
   onSessionId?: (sessionId: string) => void;
+  onActivity?: (iso: string, phase: ProcessPhase) => void;
   onLogLine?: (line: string) => void;
+  onExit?: (info: {
+    pid: number | null;
+    exitCode: number | null;
+    exitSignal: string | null;
+    cleanExit: boolean;
+  }) => void;
 }
 
 export interface RunnerExecutionResult {
   success: boolean;
   aborted: boolean;
   timedOut: boolean;
+  pid: number | null;
   exitCode: number | null;
+  exitSignal: string | null;
+  cleanExit: boolean;
   sessionId: string | null;
   lastMessage: string;
   errorMessage: string | null;
@@ -39,7 +61,7 @@ export interface RunnerExecutionResult {
 
 export interface RunningHandle {
   promise: Promise<RunnerExecutionResult>;
-  abort: () => void;
+  abort: (force?: boolean) => void;
 }
 
 export interface AgentRunner {
@@ -308,7 +330,10 @@ export class CodexCliRunner implements AgentRunner {
           success: false,
           aborted: false,
           timedOut: false,
+          pid: null,
           exitCode: null,
+          exitSignal: null,
+          cleanExit: false,
           sessionId: options.resumeSessionId ?? null,
           lastMessage: '',
           errorMessage:
@@ -332,25 +357,167 @@ export class CodexCliRunner implements AgentRunner {
       resumeSessionId: options.resumeSessionId,
     });
 
+    const postTurnGraceMs = options.postTurnGraceMs ?? DEFAULT_POST_TURN_GRACE_MS;
+    const exitCloseGraceMs = options.exitCloseGraceMs ?? DEFAULT_EXIT_CLOSE_GRACE_MS;
+
     let aborted = false;
     let timedOut = false;
+    let postTurnReaped = false;
+    let stdioLeakReaped = false;
+    let turnCompleted = false;
     let childPid: number | undefined;
 
     const promise = new Promise<RunnerExecutionResult>((resolve) => {
       options.onLogLine?.(`spawn: ${path.basename(binary.path!)} ${args.join(' ')}`);
 
-      const child = spawn(binary.path!, args, {
-        cwd: options.cwd,
-        windowsHide: true,
-        stdio: ['pipe', 'pipe', 'pipe'],
-      });
+      let child: ReturnType<typeof spawn>;
+      try {
+        child = spawn(binary.path!, args, {
+          cwd: options.cwd,
+          detached: process.platform !== 'win32',
+          windowsHide: true,
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
+      } catch (err) {
+        cleanupTempFile(outputFile);
+        resolve({
+          success: false,
+          aborted: false,
+          timedOut: false,
+          pid: null,
+          exitCode: null,
+          exitSignal: null,
+          cleanExit: false,
+          sessionId: options.resumeSessionId ?? null,
+          lastMessage: '',
+          errorMessage: `启动 Codex CLI 失败: ${err instanceof Error ? err.message : String(err)}`,
+        });
+        return;
+      }
+
       childPid = child.pid;
+      options.onSpawn?.(childPid ?? null);
+      options.onActivity?.(new Date().toISOString(), 'running');
+      options.onLogLine?.(`[process.spawn] pid=${childPid ?? 'unknown'}`);
 
       let sessionId: string | null = options.resumeSessionId ?? null;
       let lastAgentMessage = '';
       let failedMessage: string | null = null;
       let stdoutBuf = '';
       let stderrTail = '';
+      let observedExitCode: number | null = null;
+      let observedExitSignal: string | null = null;
+      let settled = false;
+      let postTurnTimer: ReturnType<typeof setTimeout> | null = null;
+      let exitCloseTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const clearAllTimers = () => {
+        clearTimeout(timer);
+        if (postTurnTimer) {
+          clearTimeout(postTurnTimer);
+          postTurnTimer = null;
+        }
+        if (exitCloseTimer) {
+          clearTimeout(exitCloseTimer);
+          exitCloseTimer = null;
+        }
+      };
+
+      const finalize = (code: number | null, signal: NodeJS.Signals | null, spawnErr?: Error) => {
+        if (settled) return;
+        settled = true;
+        clearAllTimers();
+
+        if (!spawnErr && stdoutBuf.trim()) {
+          handleStdoutLine(stdoutBuf);
+          stdoutBuf = '';
+        }
+
+        let fileMessage = '';
+        try {
+          if (fs.existsSync(outputFile)) {
+            fileMessage = fs.readFileSync(outputFile, 'utf8').trim();
+          }
+        } catch {
+          // ignore
+        } finally {
+          cleanupTempFile(outputFile);
+        }
+
+        const finalCode = code ?? observedExitCode;
+        const finalSignal = (signal ?? observedExitSignal) as string | null;
+        const finalMessage = fileMessage || lastAgentMessage;
+
+        if (spawnErr) {
+          options.onExit?.({
+            pid: childPid ?? null,
+            exitCode: null,
+            exitSignal: null,
+            cleanExit: false,
+          });
+          options.onLogLine?.(`[process.error] ${spawnErr.message}`);
+          resolve({
+            success: false,
+            aborted,
+            timedOut,
+            pid: childPid ?? null,
+            exitCode: null,
+            exitSignal: null,
+            cleanExit: false,
+            sessionId,
+            lastMessage: finalMessage,
+            errorMessage: `启动 Codex CLI 失败: ${spawnErr.message}`,
+          });
+          return;
+        }
+
+        const cleanExit =
+          !aborted &&
+          !timedOut &&
+          !postTurnReaped &&
+          !stdioLeakReaped &&
+          finalCode === 0 &&
+          !finalSignal;
+        const ok =
+          !aborted &&
+          !timedOut &&
+          !failedMessage &&
+          ((finalCode === 0 && !finalSignal) || (turnCompleted && (postTurnReaped || stdioLeakReaped)));
+        const errMsg = ok
+          ? null
+          : aborted
+            ? '任务已被手动中止'
+            : timedOut
+              ? `执行超时（上限 ${Math.round(options.timeoutMs / 60000)} 分钟）`
+              : failedMessage ||
+                stderrTail.trim() ||
+                (finalSignal
+                  ? `Codex CLI terminated by signal ${finalSignal}`
+                  : `Codex CLI exited with code ${finalCode}`);
+
+        options.onLogLine?.(
+          `[process.exit] pid=${childPid ?? 'unknown'} code=${finalCode ?? 'null'} signal=${finalSignal ?? 'null'} clean=${cleanExit}`,
+        );
+        options.onExit?.({
+          pid: childPid ?? null,
+          exitCode: finalCode,
+          exitSignal: finalSignal,
+          cleanExit,
+        });
+
+        resolve({
+          success: ok,
+          aborted,
+          timedOut,
+          pid: childPid ?? null,
+          exitCode: finalCode,
+          exitSignal: finalSignal,
+          cleanExit,
+          sessionId,
+          lastMessage: finalMessage,
+          errorMessage: errMsg,
+        });
+      };
 
       const handleStdoutLine = (line: string) => {
         const parsed = parseCodexJsonlLine(line);
@@ -367,16 +534,37 @@ export class CodexCliRunner implements AgentRunner {
         if (parsed.logLine) {
           options.onLogLine?.(parsed.logLine);
         }
+        if (parsed.completed && !turnCompleted) {
+          turnCompleted = true;
+          options.onActivity?.(new Date().toISOString(), 'exiting');
+          if (postTurnGraceMs > 0) {
+            postTurnTimer = setTimeout(() => {
+              if (settled) return;
+              postTurnReaped = true;
+              options.onLogLine?.(
+                `[watchdog] turn.completed 后超过 ${Math.round(postTurnGraceMs / 1000)}s 子进程未退出，正在回收进程树 (pid=${childPid ?? 'unknown'})`,
+              );
+              terminateProcessTree(childPid, { force: true });
+              finalize(observedExitCode, observedExitSignal as NodeJS.Signals | null);
+            }, postTurnGraceMs);
+            postTurnTimer.unref();
+          }
+        }
       };
 
       child.stdout?.on('data', (chunk: Buffer) => {
+        options.onActivity?.(new Date().toISOString(), turnCompleted ? 'exiting' : 'running');
         stdoutBuf += chunk.toString('utf8');
         const lines = stdoutBuf.split(/\r?\n/);
         stdoutBuf = lines.pop() ?? '';
+        if (stdoutBuf.length > MAX_STDOUT_LINE_BUFFER) {
+          stdoutBuf = stdoutBuf.slice(0, MAX_STDOUT_LINE_BUFFER);
+        }
         for (const line of lines) handleStdoutLine(line);
       });
 
       child.stderr?.on('data', (chunk: Buffer) => {
+        options.onActivity?.(new Date().toISOString(), turnCompleted ? 'exiting' : 'running');
         const text = chunk.toString('utf8');
         stderrTail = (stderrTail + text).slice(-4000);
         for (const line of text.split(/\r?\n/)) {
@@ -387,74 +575,81 @@ export class CodexCliRunner implements AgentRunner {
 
       const timer = setTimeout(() => {
         timedOut = true;
-        options.onLogLine?.(`[timeout] 超过 ${Math.round(options.timeoutMs / 60000)} 分钟，正在中止进程...`);
-        killProcessTree(child.pid);
+        options.onLogLine?.(`[timeout] 超过 ${Math.round(options.timeoutMs / 60000)} 分钟，正在中止进程树...`);
+        terminateProcessTree(child.pid);
       }, options.timeoutMs);
 
       child.on('error', (err) => {
-        clearTimeout(timer);
-        cleanupTempFile(outputFile);
-        resolve({
-          success: false,
-          aborted,
-          timedOut,
-          exitCode: null,
-          sessionId,
-          lastMessage: lastAgentMessage,
-          errorMessage: `启动 Codex CLI 失败: ${err.message}`,
-        });
+        finalize(null, null, err);
       });
 
-      child.on('close', (code) => {
-        clearTimeout(timer);
-        if (stdoutBuf.trim()) handleStdoutLine(stdoutBuf);
-
-        let fileMessage = '';
-        try {
-          if (fs.existsSync(outputFile)) {
-            fileMessage = fs.readFileSync(outputFile, 'utf8').trim();
-          }
-        } catch {
-          // ignore
-        } finally {
-          cleanupTempFile(outputFile);
+      child.on('exit', (code, signal) => {
+        observedExitCode = code;
+        observedExitSignal = signal;
+        if (!settled && exitCloseGraceMs > 0) {
+          exitCloseTimer = setTimeout(() => {
+            if (settled) return;
+            stdioLeakReaped = true;
+            options.onLogLine?.(
+              `[watchdog] 主进程已退出 (code=${code ?? 'null'}) 但 stdio 未关闭，正在回收残留子进程树`,
+            );
+            terminateProcessTree(childPid, { force: true });
+            finalize(code, signal);
+          }, exitCloseGraceMs);
+          exitCloseTimer.unref();
         }
-
-        const finalMessage = fileMessage || lastAgentMessage;
-        const ok = !aborted && !timedOut && code === 0 && !failedMessage;
-        const errMsg = ok
-          ? null
-          : aborted
-            ? '任务已被手动中止'
-            : timedOut
-              ? `执行超时（上限 ${Math.round(options.timeoutMs / 60000)} 分钟）`
-              : failedMessage || stderrTail.trim() || `Codex CLI exited with code ${code}`;
-
-        resolve({
-          success: ok,
-          aborted,
-          timedOut,
-          exitCode: code,
-          sessionId,
-          lastMessage: finalMessage,
-          errorMessage: errMsg,
-        });
       });
 
+      child.on('close', (code, signal) => {
+        finalize(code, signal);
+      });
+
+      // Prevent EPIPE crash if child exits immediately (e.g. config parse error)
+      child.stdin?.on('error', () => {
+        // expected when child terminates before stdin finishes
+      });
       // Pass prompt cleanly via stdin to avoid Windows shell escaping & length limits
-      child.stdin?.write(options.prompt, 'utf8');
-      child.stdin?.end();
+      try {
+        child.stdin?.write(options.prompt, 'utf8');
+        child.stdin?.end();
+      } catch {
+        // handled by child error/close
+      }
     });
 
     return {
       promise,
-      abort: () => {
+      abort: (force = false) => {
         aborted = true;
-        options.onLogLine?.('[abort] 收到手动中止请求，正在终止 Codex 进程...');
-        killProcessTree(childPid);
+        options.onLogLine?.('[abort] 收到中止请求，正在终止 Codex 进程树...');
+        terminateProcessTree(childPid, { force });
       },
     };
   }
+}
+
+export function cleanupStaleOutputFiles(maxAgeMs = 60 * 60 * 1000): number {
+  let removed = 0;
+  const tmpDir = os.tmpdir();
+  const cutoff = Date.now() - maxAgeMs;
+  try {
+    for (const name of fs.readdirSync(tmpDir)) {
+      if (!name.startsWith('codex-bridge-last-') || !name.endsWith('.txt')) continue;
+      const fullPath = path.join(tmpDir, name);
+      try {
+        const st = fs.statSync(fullPath);
+        if (st.isFile() && st.mtimeMs < cutoff) {
+          fs.unlinkSync(fullPath);
+          removed += 1;
+        }
+      } catch {
+        // ignore race
+      }
+    }
+  } catch {
+    // ignore readdir failure
+  }
+  return removed;
 }
 
 function cleanupTempFile(filePath: string): void {

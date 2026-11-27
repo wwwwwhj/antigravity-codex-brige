@@ -17,7 +17,7 @@ import type {
 import type { GitHelper } from '../src/server/git-utils.ts';
 import { BridgeScheduler } from '../src/server/scheduler.ts';
 import { BridgeStore } from '../src/server/store.ts';
-import type { CodexBinaryInfo } from '../src/shared/types.ts';
+import type { CodexBinaryInfo, VerifyResult } from '../src/shared/types.ts';
 
 class FakeGitHelper implements GitHelper {
   async inspectRepoMeta(cwd: string) {
@@ -35,7 +35,12 @@ class FakeGitHelper implements GitHelper {
       },
     ];
   }
-  async runVerifyCommand(_cwd: string, command: string) {
+  async runVerifyCommand(
+    _cwd: string,
+    command: string,
+    _timeoutMs = 1000,
+    _signal?: AbortSignal,
+  ): Promise<VerifyResult> {
     return { command, passed: true, exitCode: 0, output: 'ok', durationMs: 12 };
   }
 }
@@ -56,20 +61,32 @@ class ControllableRunner implements AgentRunner {
     const promise = new Promise<RunnerExecutionResult>((resolve) => {
       resolveFn = resolve;
     });
+    const fakePid = 42000 + this.runs.length;
+    options.onSpawn?.(fakePid);
     const record = {
       options,
       aborted: false,
       finish: (partial: Partial<RunnerExecutionResult>) => {
-        resolveFn({
+        const result: RunnerExecutionResult = {
           success: true,
           aborted: false,
           timedOut: false,
+          pid: fakePid,
           exitCode: 0,
+          exitSignal: null,
+          cleanExit: true,
           sessionId: options.resumeSessionId || 'sess_test_1',
           lastMessage: 'done',
           errorMessage: null,
           ...partial,
+        };
+        options.onExit?.({
+          pid: result.pid,
+          exitCode: result.exitCode,
+          exitSignal: result.exitSignal,
+          cleanExit: result.cleanExit,
         });
+        resolveFn(result);
       },
     };
     this.runs.push(record);
@@ -77,7 +94,14 @@ class ControllableRunner implements AgentRunner {
       promise,
       abort: () => {
         record.aborted = true;
-        record.finish({ success: false, aborted: true, errorMessage: 'aborted' });
+        record.finish({
+          success: false,
+          aborted: true,
+          exitCode: null,
+          exitSignal: 'SIGTERM',
+          cleanExit: false,
+          errorMessage: 'aborted',
+        });
       },
     };
   }
@@ -345,7 +369,7 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     assert.equal(guarded.dispatchTask(t2.id).status, 'started');
   });
 
-  it('retains active tasks when history reaches capacity', async () => {
+  it('retains active tasks and newly completed task when history reaches capacity', async () => {
     const { dataDir, repoA } = makeTempDirs();
     const store = new BridgeStore(dataDir);
     const scheduler = new BridgeScheduler(store, new ControllableRunner(), new FakeGitHelper());
@@ -356,8 +380,24 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     }
     assert.equal(store.getTasks().length, 101);
     assert.equal(store.getTask(task.id)?.status, 'working');
-    store.upsertTask({ ...task, id: '0', status: 'done' });
+    // Completing '0' must NOT evict '0' itself
+    store.upsertTask({
+      ...task,
+      id: '0',
+      status: 'done',
+      finishedAt: '2026-01-01T00:00:00.000Z',
+    });
+    assert.equal(store.getTasks().length, 101);
+    assert.equal(store.getTask('0')?.status, 'done');
+    // Completing newer task '1' evicts the older terminal task '0' while retaining '1'
+    store.upsertTask({
+      ...task,
+      id: '1',
+      status: 'done',
+      finishedAt: '2026-11-27T00:00:00.000Z',
+    });
     assert.equal(store.getTasks().length, 100);
+    assert.equal(store.getTask('1')?.status, 'done');
     assert.equal(store.getTask('0'), undefined);
   });
 
@@ -427,5 +467,138 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     assert.equal(scheduler.dispatchTask(inherited.id).status, 'started');
     assert.equal(runner.runs[0].options.model, 'gpt-5.3-codex');
     assert.equal(runner.runs[0].options.reasoningEffort, 'xhigh');
+    runner.runs[0].finish({});
+    await new Promise((r) => setTimeout(r, 20));
+    const finished = scheduler.getTask(inherited.id);
+    assert.equal(finished?.process?.cleanExit, true);
+    assert.equal(finished?.process?.exitCode, 0);
+    assert.equal(finished?.process?.phase, 'exited');
+    assert.ok(finished?.process?.pid);
+  });
+
+  it('allows cancelling during host verification and recovers if verify throws', async () => {
+    const { dataDir, repoA } = makeTempDirs();
+    const store = new BridgeStore(dataDir);
+    const runner = new ControllableRunner();
+    let verifySignalAborted = false;
+    const git = new FakeGitHelper();
+    git.runVerifyCommand = async (
+      _cwd: string,
+      command: string,
+      _timeoutMs: number,
+      signal?: AbortSignal,
+    ): Promise<VerifyResult> =>
+      new Promise<VerifyResult>((resolve) => {
+        signal?.addEventListener(
+          'abort',
+          () => {
+            verifySignalAborted = true;
+            resolve({ command, passed: false, exitCode: null, output: 'aborted', durationMs: 1 });
+          },
+          { once: true },
+        );
+      });
+    const scheduler = new BridgeScheduler(store, runner, git);
+    const t1 = await scheduler.pushDraft({
+      title: 'Verify cancel',
+      prompt: 'Run',
+      cwd: repoA,
+      conversationId: 'c1',
+      conversationTitle: 'C1',
+      sandbox: 'workspace-write',
+      verifyCommand: 'npm test',
+    });
+
+    assert.equal(scheduler.dispatchTask(t1.id, undefined, 'npm test', repoA).status, 'started');
+    runner.runs[0].finish({});
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(scheduler.getTask(t1.id)?.status, 'working');
+    assert.equal(scheduler.getTask(t1.id)?.process?.phase, 'verifying');
+    const cancelRes = scheduler.cancelTask(t1.id);
+    assert.equal(cancelRes.ok, true);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(verifySignalAborted, true);
+    assert.equal(scheduler.getTask(t1.id)?.status, 'aborted');
+
+    // Throwing runVerifyCommand must not wedge status in working
+    git.runVerifyCommand = async () => {
+      throw new Error('boom');
+    };
+    assert.equal(scheduler.dispatchTask(t1.id, undefined, 'npm test', repoA).status, 'started');
+    runner.runs[1].finish({});
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(scheduler.getTask(t1.id)?.status, 'done');
+    assert.equal(scheduler.getTask(t1.id)?.verifyResult?.passed, false);
+    assert.match(scheduler.getTask(t1.id)?.verifyResult?.output || '', /boom/);
+  });
+
+  it('does not partially mutate task when updateDraft races with dispatch', async () => {
+    const { dataDir, repoA, repoB } = makeTempDirs();
+    const store = new BridgeStore(dataDir);
+    const runner = new ControllableRunner();
+    let releaseInspect!: () => void;
+    const inspectGate = new Promise<void>((r) => {
+      releaseInspect = r;
+    });
+    const git = new FakeGitHelper();
+    const scheduler = new BridgeScheduler(store, runner, git);
+    const task = await scheduler.pushDraft({
+      title: 'Original Title',
+      prompt: 'Original Prompt',
+      cwd: repoA,
+      conversationId: 'c1',
+      conversationTitle: 'C1',
+      sandbox: 'read-only',
+    });
+
+    git.inspectRepoMeta = async (cwd) => {
+      await inspectGate;
+      return { project: path.basename(cwd), branch: 'main', isGitRepo: true };
+    };
+    const updatePromise = scheduler.updateDraft({
+      taskId: task.id,
+      title: 'Mutated Title',
+      prompt: 'Mutated Prompt',
+      sandbox: 'workspace-write',
+      cwd: repoB,
+    });
+    assert.equal(scheduler.dispatchTask(task.id).status, 'started');
+    releaseInspect();
+    await assert.rejects(updatePromise, /任务状态已改变/);
+    const live = scheduler.getTask(task.id)!;
+    assert.equal(live.title, 'Original Title');
+    assert.equal(live.draftPrompt, 'Original Prompt');
+    assert.equal(live.sandbox, 'read-only');
+  });
+
+  it('invokes orphan PID recovery on restart and aborts active tasks on shutdown', async () => {
+    const { dataDir, repoA } = makeTempDirs();
+    const store = new BridgeStore(dataDir);
+    const runner = new ControllableRunner();
+    const scheduler = new BridgeScheduler(store, runner, new FakeGitHelper());
+    const task = await scheduler.pushDraft({
+      title: 'Crash test',
+      prompt: 'Work',
+      cwd: repoA,
+      conversationId: 'c1',
+      conversationTitle: 'C1',
+    });
+    assert.equal(scheduler.dispatchTask(task.id).status, 'started');
+    const activePid = scheduler.getTask(task.id)?.process?.pid;
+    assert.ok(activePid);
+
+    // Simulate abrupt crash recovery in a fresh BridgeStore
+    const recoveredPids: number[] = [];
+    const recoveredStore = new BridgeStore(dataDir, {
+      onRecoverActivePid: (pid) => recoveredPids.push(pid),
+    });
+    assert.deepEqual(recoveredPids, [activePid]);
+    assert.equal(recoveredStore.getTask(task.id)?.status, 'aborted');
+    assert.equal(recoveredStore.getTask(task.id)?.process?.cleanExit, false);
+
+    // Verify clean shutdown aborts running handles
+    scheduler.shutdown(true);
+    assert.equal(runner.runs[0].aborted, true);
+    assert.equal(store.getTask(task.id)?.status, 'aborted');
   });
 });

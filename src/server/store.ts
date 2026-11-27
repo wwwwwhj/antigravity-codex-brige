@@ -4,6 +4,7 @@ import type {
   BridgeSettings,
   BridgeTask,
   HourlyCounterState,
+  ProcessState,
   TemplateSuite,
 } from '../shared/types.ts';
 import {
@@ -15,6 +16,35 @@ import {
 
 const MAX_STORED_TASKS = 100;
 const HOUR_MS = 60 * 60 * 1000;
+let atomicWriteSeq = 0;
+
+export function createIdleProcessState(): ProcessState {
+  return {
+    pid: null,
+    phase: 'idle',
+    exitCode: null,
+    exitSignal: null,
+    cleanExit: null,
+    lastEventAt: null,
+    exitedAt: null,
+  };
+}
+
+function normalizeProcessState(raw: unknown): ProcessState {
+  const base = createIdleProcessState();
+  if (!raw || typeof raw !== 'object') return base;
+  const obj = raw as Partial<ProcessState>;
+  const validPhases = new Set(['idle', 'spawning', 'running', 'exiting', 'verifying', 'exited']);
+  return {
+    pid: typeof obj.pid === 'number' && Number.isInteger(obj.pid) && obj.pid > 0 ? obj.pid : null,
+    phase: typeof obj.phase === 'string' && validPhases.has(obj.phase) ? obj.phase : 'idle',
+    exitCode: typeof obj.exitCode === 'number' ? obj.exitCode : null,
+    exitSignal: typeof obj.exitSignal === 'string' ? obj.exitSignal : null,
+    cleanExit: typeof obj.cleanExit === 'boolean' ? obj.cleanExit : null,
+    lastEventAt: typeof obj.lastEventAt === 'string' ? obj.lastEventAt : null,
+    exitedAt: typeof obj.exitedAt === 'string' ? obj.exitedAt : null,
+  };
+}
 
 function readJsonSafe<T>(filePath: string, fallback: T): T {
   try {
@@ -29,9 +59,29 @@ function readJsonSafe<T>(filePath: string, fallback: T): T {
 function writeJsonAtomic(filePath: string, data: unknown): void {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${++atomicWriteSeq}.tmp`;
   fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
-  fs.renameSync(tmpPath, filePath);
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      fs.renameSync(tmpPath, filePath);
+      return;
+    } catch (err) {
+      lastErr = err;
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code !== 'EPERM' && code !== 'EBUSY') break;
+    }
+  }
+  try {
+    if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+  } catch {
+    // ignore
+  }
+  throw lastErr;
+}
+
+export interface BridgeStoreOptions {
+  onRecoverActivePid?: (pid: number, taskId: string) => void;
 }
 
 export class BridgeStore {
@@ -41,7 +91,7 @@ export class BridgeStore {
   private settings: BridgeSettings;
   private hourlyCounter: HourlyCounterState;
 
-  constructor(dataDir: string) {
+  constructor(dataDir: string, options: BridgeStoreOptions = {}) {
     this.dataDir = dataDir;
     fs.mkdirSync(dataDir, { recursive: true });
 
@@ -74,25 +124,42 @@ export class BridgeStore {
     const now = new Date().toISOString();
     // Clean up any stale in-flight tasks from a previous server crash/restart
     this.tasks = loadedTasks.map((t) => {
-      const normalized = {
+      const proc = normalizeProcessState(t.process);
+      const normalized: BridgeTask = {
         ...t,
         model: typeof t.model === 'string' ? t.model.trim() : '',
         reasoningEffort: normalizeReasoningEffort(t.reasoningEffort),
+        process: proc,
       };
       if (normalized.status === 'working' || normalized.status === 'queued') {
+        if (normalized.status === 'working' && proc.pid) {
+          try {
+            options.onRecoverActivePid?.(proc.pid, normalized.id);
+          } catch {
+            // ignore orphan cleanup failure
+          }
+        }
         return {
           ...normalized,
           status: 'aborted' as const,
           finishedAt: now,
           updatedAt: now,
           errorMessage: 'MCP server restarted while task was active.',
+          process: {
+            ...proc,
+            phase: 'exited',
+            cleanExit: false,
+            exitedAt: proc.exitedAt ?? now,
+          },
           events: [
             ...normalized.events,
             {
               id: `ev_${Date.now()}_restart`,
               kind: 'system' as const,
               timestamp: now,
-              text: '服务重启，已安全终止残留的运行/排队状态。',
+              text: proc.pid
+                ? `服务重启，已安全终止残留的运行/排队状态（原 PID ${proc.pid}）。`
+                : '服务重启，已安全终止残留的运行/排队状态。',
             },
           ],
         };
@@ -153,12 +220,22 @@ export class BridgeStore {
       this.tasks.unshift(task);
     }
     if (this.tasks.length > MAX_STORED_TASKS) {
-      let excess = this.tasks.length - MAX_STORED_TASKS;
-      for (let i = this.tasks.length - 1; i >= 0 && excess > 0; i--) {
-        if (['done', 'failed', 'aborted'].includes(this.tasks[i].status)) {
-          this.tasks.splice(i, 1);
-          excess--;
-        }
+      const excess = this.tasks.length - MAX_STORED_TASKS;
+      // Never evict the task currently being upserted; evict oldest terminal tasks first.
+      const evictCandidates = this.tasks
+        .map((t, index) => ({
+          id: t.id,
+          index,
+          ts: Date.parse(t.finishedAt || t.updatedAt || t.createdAt) || 0,
+          terminal: ['done', 'failed', 'aborted'].includes(t.status),
+        }))
+        .filter((item) => item.terminal && item.id !== task.id)
+        .sort((a, b) => a.ts - b.ts || b.index - a.index)
+        .slice(0, excess);
+
+      if (evictCandidates.length > 0) {
+        const dropIds = new Set(evictCandidates.map((c) => c.id));
+        this.tasks = this.tasks.filter((t) => !dropIds.has(t.id));
       }
     }
     this.saveTasks();

@@ -475,6 +475,43 @@
       color: var(--text-secondary);
       font-size: 12px;
     }
+    dialog.confirm-dialog {
+      max-width: min(460px, 92vw);
+      width: 100%;
+      padding: 14px;
+      border-radius: 10px;
+      border: 1px solid var(--border-warning);
+      background: var(--bg-secondary);
+      color: var(--text-primary);
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+    }
+    dialog.confirm-dialog::backdrop {
+      background: rgba(0, 0, 0, 0.55);
+    }
+    dialog.confirm-dialog p {
+      margin: 0 0 10px;
+      font-size: 12px;
+      color: var(--text-primary);
+    }
+    dialog.confirm-dialog pre {
+      margin: 0 0 12px;
+      padding: 8px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border-primary);
+      background: var(--bg-primary);
+      color: var(--text-secondary);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      white-space: pre-wrap;
+      word-break: break-all;
+      max-height: 180px;
+      overflow-y: auto;
+    }
+    dialog.confirm-dialog .dialog-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+    }
   </style>
 </head>
 <body>

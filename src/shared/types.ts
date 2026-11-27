@@ -12,6 +12,24 @@ export type TaskStatus =
 
 export type OverflowPolicy = 'block' | 'queue';
 
+export type ProcessPhase =
+  | 'idle'
+  | 'spawning'
+  | 'running'
+  | 'exiting'
+  | 'verifying'
+  | 'exited';
+
+export interface ProcessState {
+  pid: number | null;
+  phase: ProcessPhase;
+  exitCode: number | null;
+  exitSignal: string | null;
+  cleanExit: boolean | null;
+  lastEventAt: string | null;
+  exitedAt: string | null;
+}
+
 export interface DiffFileEntry {
   path: string;
   absPath: string;
@@ -66,6 +84,7 @@ export interface BridgeTask {
   errorMessage: string | null;
   verifyResult: VerifyResult | null;
   files: DiffFileEntry[];
+  process?: ProcessState;
 }
 
 export interface InstructionTemplate {

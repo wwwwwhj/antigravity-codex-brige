@@ -36,6 +36,7 @@ const app = new App({ name: 'Codex Bridge', version: '0.1.0' }, {});
 const uiState = {
   snapshot: null as BridgeSnapshot | null,
   selectedTaskId: null as string | null,
+  pendingFocusTaskId: null as string | null,
   currentConversationId: null as string | null,
   currentConversationTitle: null as string | null,
   viewportMode: 'wide' as 'wide' | 'medium' | 'narrow',
@@ -162,10 +163,24 @@ function applyPayload(payload: ToolStructuredPayload): void {
     }
   }
   if (payload.focusTaskId) {
-    uiState.selectedTaskId = payload.focusTaskId;
+    const existsInSnapshot = Boolean(
+      uiState.snapshot?.tasks.some((t) => t.id === payload.focusTaskId),
+    );
+    if (existsInSnapshot) {
+      uiState.selectedTaskId = payload.focusTaskId;
+      uiState.pendingFocusTaskId = null;
+    } else {
+      uiState.pendingFocusTaskId = payload.focusTaskId;
+    }
     if (uiState.viewportMode === 'narrow') {
       uiState.leftOpen = false;
     }
+  } else if (
+    uiState.pendingFocusTaskId &&
+    uiState.snapshot?.tasks.some((t) => t.id === uiState.pendingFocusTaskId)
+  ) {
+    uiState.selectedTaskId = uiState.pendingFocusTaskId;
+    uiState.pendingFocusTaskId = null;
   }
   if (payload.dispatch && !payload.dispatch.ok) {
     showToast(payload.dispatch.message);
@@ -287,11 +302,11 @@ function computeGuard(task: BridgeTask): { blocked: boolean; canQueue: boolean; 
     };
   }
   const working = tasks.filter((t) => t.status === 'working');
-  if (settings.workspaceWriteLock && task.sandbox === 'workspace-write') {
+  if (settings.workspaceWriteLock && (task.sandbox === 'workspace-write' || Boolean(task.verifyCommand))) {
     const conflict = working.find(
       (w) =>
         w.id !== task.id &&
-        w.sandbox === 'workspace-write' &&
+        (w.sandbox === 'workspace-write' || Boolean(w.verifyCommand)) &&
         w.cwd.toLowerCase() === task.cwd.toLowerCase(),
     );
     if (conflict) {
@@ -446,6 +461,37 @@ function renderOrcaTree(): void {
   tree.innerHTML = parts.join('');
 }
 
+function renderProcessBadge(task: BridgeTask): string {
+  const proc = task.process;
+  if (!proc || proc.phase === 'idle') return '';
+  const pidLabel = proc.pid ? `PID ${proc.pid}` : '启动中';
+  if (task.status === 'working') {
+    const phaseMap: Record<string, string> = {
+      spawning: '拉起中',
+      running: '运行中',
+      exiting: '等待退出',
+      verifying: '验收中',
+      exited: '收尾中',
+    };
+    const idleSec = proc.lastEventAt
+      ? Math.max(0, Math.round((Date.now() - Date.parse(proc.lastEventAt)) / 1000))
+      : null;
+    const idleHint = idleSec !== null ? ` · 活跃 ${idleSec}s 前` : '';
+    const cls = idleSec !== null && idleSec >= 60 ? 'pill-warn' : 'pill-info';
+    return `<span class="pill mono ${cls}">${esc(pidLabel)} · ${esc(phaseMap[proc.phase] || proc.phase)}${esc(idleHint)}</span>`;
+  }
+  if (proc.phase === 'exited') {
+    if (proc.cleanExit === true) {
+      return `<span class="pill mono pill-ok">子进程正常退出 · ${esc(pidLabel)} · code ${proc.exitCode ?? 0}</span>`;
+    }
+    const detail = proc.exitSignal
+      ? `signal ${proc.exitSignal}`
+      : `code ${proc.exitCode ?? 'unknown'}`;
+    return `<span class="pill mono pill-danger">子进程异常退出 · ${esc(pidLabel)} · ${esc(detail)}</span>`;
+  }
+  return '';
+}
+
 function renderStage(): void {
   const task = getSelectedTask();
   const subbar = document.getElementById('stage-subbar')!;
@@ -507,12 +553,15 @@ function renderStage(): void {
           ${task.model ? `<span class="pill mono">${esc(task.model)}</span>` : ''}
           ${task.reasoningEffort ? `<span class="pill mono">${esc(task.reasoningEffort)}</span>` : ''}
           <span class="mono" style="font-size:11px;color:var(--text-secondary)">${esc(task.sandbox)}</span>
-          <button class="btn-ghost" data-delete-task="${esc(task.id)}" title="删除任务" style="font-size:11px">删除</button>
+          ${task.status !== 'working' ? `<button class="btn-ghost" data-delete-task="${esc(task.id)}" title="删除任务" style="font-size:11px">删除</button>` : ''}
         </div>
       </div>
       <div class="card-body">
-        <div style="font-size:11px;color:var(--text-secondary)" class="mono truncate" title="${esc(task.cwd)}">
-          cwd: ${esc(task.cwd)}
+        <div class="row-between" style="flex-wrap:wrap">
+          <div style="font-size:11px;color:var(--text-secondary)" class="mono truncate" title="${esc(task.cwd)}">
+            cwd: ${esc(task.cwd)}
+          </div>
+          ${renderProcessBadge(task)}
         </div>
         <pre class="pre-block">${esc(task.draftPrompt || '(请在下方输入固定指令)')}</pre>
         ${
@@ -1201,7 +1250,7 @@ function wireEvents(): void {
 
   document.getElementById('composer-input')!.addEventListener('input', (e) => {
     const task = getSelectedTask();
-    if (!task) return;
+    if (!task || task.status === 'working' || task.status === 'queued') return;
     const val = (e.target as HTMLTextAreaElement).value;
     const isResume = task.status === 'done' && Boolean(task.codexSessionId) && !task.ephemeral;
     if (isResume) {
@@ -1211,6 +1260,10 @@ function wireEvents(): void {
     task.draftPrompt = val;
     if (uiState.draftEditTimer) clearTimeout(uiState.draftEditTimer);
     uiState.draftEditTimer = setTimeout(() => {
+      const latest = getSelectedTask();
+      if (!latest || latest.id !== task.id || latest.status === 'working' || latest.status === 'queued') {
+        return;
+      }
       void callAppTool('app_update_draft', { task_id: task.id, prompt: val });
     }, 500);
   });
@@ -1222,25 +1275,32 @@ function wireEvents(): void {
       await callAppTool('app_cancel_task', { task_id: task.id });
       return;
     }
+    const isResume = task.status === 'done' && Boolean(task.codexSessionId) && !task.ephemeral;
+    const followup = isResume ? (uiState.followupDrafts[task.id] ?? '').trim() : '';
+    if (isResume && !followup) {
+      showToast('请先在输入框填写 resume 返工意见');
+      return;
+    }
     const approval = { approved_command: task.verifyCommand, approved_cwd: task.cwd };
     if (task.verifyCommand) {
       const dialog = document.createElement('dialog');
-      dialog.innerHTML = '<p>验收命令将在宿主机以当前用户权限运行，可修改沙箱外的文件。</p><pre></pre><form method="dialog"><button autofocus>取消</button> <button value="approve">允许并派发</button></form>';
+      dialog.className = 'confirm-dialog';
+      dialog.innerHTML =
+        '<p>验收命令将在宿主机以当前用户权限运行，可修改沙箱外的文件。</p><pre></pre><div class="dialog-actions"><button type="button" class="btn" data-dialog-cancel="1" autofocus>取消</button><button type="button" class="btn-primary" data-dialog-approve="1">允许并派发</button></div>';
       dialog.querySelector('pre')!.textContent = task.cwd + '\n' + task.verifyCommand;
+      dialog.querySelector('[data-dialog-cancel]')!.addEventListener('click', () => dialog.close('cancel'));
+      dialog.querySelector('[data-dialog-approve]')!.addEventListener('click', () => dialog.close('approve'));
       document.body.append(dialog);
-      const closed = new Promise<void>(resolve => dialog.addEventListener('close', () => resolve(), { once: true }));
+      const closed = new Promise<void>((resolve) =>
+        dialog.addEventListener('close', () => resolve(), { once: true }),
+      );
       dialog.showModal();
       await closed;
+      const decision = dialog.returnValue;
       dialog.remove();
-      if (dialog.returnValue !== 'approve') return;
+      if (decision !== 'approve') return;
     }
-    const isResume = task.status === 'done' && Boolean(task.codexSessionId) && !task.ephemeral;
     if (isResume) {
-      const followup = (uiState.followupDrafts[task.id] ?? '').trim();
-      if (!followup) {
-        showToast('请先在输入框填写 resume 返工意见');
-        return;
-      }
       uiState.followupDrafts[task.id] = '';
       await callAppTool('app_dispatch_task', { task_id: task.id, ...approval, followup_prompt: followup });
     } else {

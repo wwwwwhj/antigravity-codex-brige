@@ -1,4 +1,4 @@
-import { execFile, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -20,7 +20,12 @@ export interface RepoMeta {
 export interface GitHelper {
   inspectRepoMeta(cwd: string): Promise<RepoMeta>;
   collectDiffs(cwd: string): Promise<DiffFileEntry[]>;
-  runVerifyCommand(cwd: string, command: string, timeoutMs: number): Promise<VerifyResult>;
+  runVerifyCommand(
+    cwd: string,
+    command: string,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<VerifyResult>;
 }
 
 async function runGit(cwd: string, args: string[]): Promise<{ ok: boolean; stdout: string }> {
@@ -147,18 +152,52 @@ export class LocalGitHelper implements GitHelper {
     cwd: string,
     command: string,
     timeoutMs: number,
+    signal?: AbortSignal,
   ): Promise<VerifyResult> {
     const start = Date.now();
+    if (signal?.aborted) {
+      return {
+        command,
+        passed: false,
+        exitCode: null,
+        output: '[verify command aborted]',
+        durationMs: 0,
+      };
+    }
+
     return new Promise<VerifyResult>((resolve) => {
-      const child = spawn(command, {
-        cwd,
-        shell: true,
-        windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
+      let child: ReturnType<typeof spawn>;
+      try {
+        child = spawn(command, {
+          cwd,
+          shell: true,
+          detached: process.platform !== 'win32',
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+      } catch (err) {
+        resolve({
+          command,
+          passed: false,
+          exitCode: null,
+          output: `Failed to spawn verify command: ${err instanceof Error ? err.message : String(err)}`,
+          durationMs: Date.now() - start,
+        });
+        return;
+      }
 
       let output = '';
       let timedOut = false;
+      let aborted = false;
+      let settled = false;
+
+      const finish = (result: VerifyResult) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        resolve(result);
+      };
 
       const append = (chunk: Buffer) => {
         if (output.length < MAX_VERIFY_OUTPUT_CHARS * 2) {
@@ -169,14 +208,19 @@ export class LocalGitHelper implements GitHelper {
       child.stdout?.on('data', append);
       child.stderr?.on('data', append);
 
+      const onAbort = () => {
+        aborted = true;
+        terminateProcessTree(child.pid);
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+
       const timer = setTimeout(() => {
         timedOut = true;
-        killProcessTree(child.pid);
+        terminateProcessTree(child.pid);
       }, timeoutMs);
 
       child.on('error', (err) => {
-        clearTimeout(timer);
-        resolve({
+        finish({
           command,
           passed: false,
           exitCode: null,
@@ -186,11 +230,14 @@ export class LocalGitHelper implements GitHelper {
       });
 
       child.on('close', (code) => {
-        clearTimeout(timer);
-        const suffix = timedOut ? '\n[verify command timed out]' : '';
-        resolve({
+        const suffix = aborted
+          ? '\n[verify command aborted]'
+          : timedOut
+            ? '\n[verify command timed out]'
+            : '';
+        finish({
           command,
-          passed: !timedOut && code === 0,
+          passed: !aborted && !timedOut && code === 0,
           exitCode: code,
           output: truncateText((output + suffix).trim(), MAX_VERIFY_OUTPUT_CHARS),
           durationMs: Date.now() - start,
@@ -200,18 +247,98 @@ export class LocalGitHelper implements GitHelper {
   }
 }
 
-export function killProcessTree(pid: number | undefined): void {
-  if (!pid) return;
+export function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException | undefined)?.code === 'EPERM';
+  }
+}
+
+export function terminateProcessTree(
+  pid: number | undefined,
+  options: { graceMs?: number; force?: boolean } = {},
+): void {
+  if (!pid || !Number.isInteger(pid) || pid <= 0) return;
+  const graceMs = options.graceMs ?? 3000;
+  const force = Boolean(options.force);
+
+  const killPosix = (sig: NodeJS.Signals) => {
+    try {
+      process.kill(-pid, sig);
+    } catch {
+      try {
+        process.kill(pid, sig);
+      } catch {
+        // already exited
+      }
+    }
+  };
+
   try {
     if (process.platform === 'win32') {
-      spawn('taskkill', ['/pid', String(pid), '/T', '/F'], {
+      const firstArgs = force ? ['/pid', String(pid), '/T', '/F'] : ['/pid', String(pid), '/T'];
+      spawn('taskkill', firstArgs, {
         windowsHide: true,
         stdio: 'ignore',
-      });
+      }).unref();
+      if (!force && graceMs > 0) {
+        const t = setTimeout(() => {
+          if (!isPidAlive(pid)) return;
+          try {
+            spawn('taskkill', ['/pid', String(pid), '/T', '/F'], {
+              windowsHide: true,
+              stdio: 'ignore',
+            }).unref();
+          } catch {
+            // ignore
+          }
+        }, graceMs);
+        t.unref();
+      }
     } else {
-      process.kill(pid, 'SIGTERM');
+      killPosix(force ? 'SIGKILL' : 'SIGTERM');
+      if (!force && graceMs > 0) {
+        const t = setTimeout(() => {
+          if (!isPidAlive(pid)) return;
+          killPosix('SIGKILL');
+        }, graceMs);
+        t.unref();
+      }
     }
   } catch {
     // ignore already-exited process
   }
+}
+
+export function killProcessTree(pid: number | undefined): void {
+  terminateProcessTree(pid);
+}
+
+export function cleanupOrphanCodexPid(pid: number): boolean {
+  if (!isPidAlive(pid)) return false;
+  try {
+    if (process.platform === 'win32') {
+      const out = execFileSync('tasklist', ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH'], {
+        timeout: 2000,
+        windowsHide: true,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      if (!/codex/i.test(out)) return false;
+    } else {
+      const out = execFileSync('ps', ['-p', String(pid), '-o', 'comm='], {
+        timeout: 2000,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      if (!/codex/i.test(out)) return false;
+    }
+  } catch {
+    return false;
+  }
+  terminateProcessTree(pid, { force: true });
+  return true;
 }

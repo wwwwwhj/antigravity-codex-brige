@@ -12,9 +12,15 @@ import type {
 import { normalizeReasoningEffort } from '../shared/default-presets.ts';
 import type { AgentRunner, RunningHandle } from './codex-runner.ts';
 import type { GitHelper } from './git-utils.ts';
-import type { BridgeStore } from './store.ts';
+import { createIdleProcessState, type BridgeStore } from './store.ts';
 
 const MAX_LOG_CHARS = 24_000;
+const LOG_FLUSH_INTERVAL_MS = 400;
+
+interface ActiveExecutionControl {
+  abort: (force?: boolean) => void;
+  isAborted: () => boolean;
+}
 
 export interface PushDraftInput {
   title: string;
@@ -75,9 +81,11 @@ export class BridgeScheduler {
   private readonly store: BridgeStore;
   private readonly runner: AgentRunner;
   private readonly git: GitHelper;
-  private readonly activeHandles = new Map<string, RunningHandle>();
+  private readonly activeHandles = new Map<string, ActiveExecutionControl>();
   private readonly queueOrder: string[] = [];
   private cachedBinary: CodexBinaryInfo;
+  private logFlushTimer: ReturnType<typeof setTimeout> | null = null;
+  private shuttingDown = false;
 
   constructor(store: BridgeStore, runner: AgentRunner, git: GitHelper) {
     this.store = store;
@@ -169,9 +177,10 @@ export class BridgeScheduler {
       errorMessage: null,
       verifyResult: null,
       files: [],
+      process: createIdleProcessState(),
     };
 
-    this.store.upsertTask(task);
+    this.flushTaskUpsert(task);
     return task;
   }
 
@@ -182,6 +191,16 @@ export class BridgeScheduler {
     }
     if (task.status === 'working' || task.status === 'queued') {
       throw new Error('请先取消执行或排队，再修改草稿');
+    }
+
+    let nextCwd: { cwd: string; project: string; branch: string } | null = null;
+    if (typeof input.cwd === 'string' && input.cwd.trim()) {
+      const resolvedCwd = path.resolve(input.cwd.trim());
+      const repo = await this.git.inspectRepoMeta(resolvedCwd);
+      if (this.store.getTask(task.id) !== task || ['working', 'queued'].includes(task.status)) {
+        throw new Error('任务状态已改变，请刷新');
+      }
+      nextCwd = { cwd: resolvedCwd, project: repo.project, branch: repo.branch };
     }
 
     if (typeof input.title === 'string') task.title = input.title;
@@ -197,16 +216,13 @@ export class BridgeScheduler {
       task.reasoningEffort = normalizeReasoningEffort(input.reasoningEffort);
     }
     if (typeof input.ephemeral === 'boolean') task.ephemeral = input.ephemeral;
-    if (typeof input.cwd === 'string' && input.cwd.trim()) {
-      const resolvedCwd = path.resolve(input.cwd.trim());
-      const repo = await this.git.inspectRepoMeta(resolvedCwd);
-      if (this.store.getTask(task.id) !== task || ['working', 'queued'].includes(task.status)) throw new Error('任务状态已改变，请刷新');
-      task.cwd = resolvedCwd;
-      task.project = repo.project;
-      task.branch = repo.branch;
+    if (nextCwd) {
+      task.cwd = nextCwd.cwd;
+      task.project = nextCwd.project;
+      task.branch = nextCwd.branch;
     }
     task.updatedAt = new Date().toISOString();
-    this.store.upsertTask(task);
+    this.flushTaskUpsert(task);
     return task;
   }
 
@@ -351,11 +367,45 @@ export class BridgeScheduler {
 
     const handle = this.activeHandles.get(taskId);
     if (handle) {
-      handle.abort();
-      return { ok: true, status: 'started', message: '正在中止 Codex 子进程...', task };
+      handle.abort(false);
+      return { ok: true, status: 'started', message: '正在中止任务与子进程树...', task };
     }
 
     return { ok: false, status: 'error', message: '任务当前未在运行或排队', task };
+  }
+
+  shutdown(force = false): void {
+    this.shuttingDown = true;
+    this.clearLogFlushTimer();
+    const now = new Date().toISOString();
+    for (const [taskId, control] of this.activeHandles.entries()) {
+      try {
+        control.abort(force);
+      } catch {
+        // ignore abort failure during shutdown
+      }
+      const task = this.store.getTask(taskId);
+      if (task && task.status === 'working') {
+        task.status = 'aborted';
+        task.finishedAt = now;
+        task.updatedAt = now;
+        task.elapsedMs = task.startedAt ? Math.max(0, Date.now() - Date.parse(task.startedAt)) : 0;
+        task.errorMessage = 'MCP server shutting down.';
+        task.process = {
+          ...(task.process ?? createIdleProcessState()),
+          phase: 'exited',
+          cleanExit: false,
+          exitedAt: now,
+        };
+      }
+    }
+    this.activeHandles.clear();
+    this.queueOrder.length = 0;
+    try {
+      this.store.saveTasks();
+    } catch {
+      // ignore disk failure on exit
+    }
   }
 
   saveSuites(suites: TemplateSuite[]): TemplateSuite[] {
@@ -372,6 +422,32 @@ export class BridgeScheduler {
   resetHourlyCounter(): void {
     this.store.resetHourlyCounter();
     this.pumpQueue();
+  }
+
+  private clearLogFlushTimer(): void {
+    if (this.logFlushTimer) {
+      clearTimeout(this.logFlushTimer);
+      this.logFlushTimer = null;
+    }
+  }
+
+  private scheduleSaveTasks(): void {
+    if (this.shuttingDown || this.logFlushTimer) return;
+    this.logFlushTimer = setTimeout(() => {
+      this.logFlushTimer = null;
+      if (this.shuttingDown) return;
+      try {
+        this.store.saveTasks();
+      } catch {
+        // ignore transient save error during streaming logs
+      }
+    }, LOG_FLUSH_INTERVAL_MS);
+    this.logFlushTimer.unref();
+  }
+
+  private flushTaskUpsert(task: BridgeTask): void {
+    this.clearLogFlushTimer();
+    this.store.upsertTask(task);
   }
 
   private removeFromQueue(taskId: string): void {
@@ -392,8 +468,30 @@ export class BridgeScheduler {
     task.errorMessage = null;
     task.verifyResult = null;
     task.updatedAt = now;
+    task.process = {
+      pid: null,
+      phase: 'spawning',
+      exitCode: null,
+      exitSignal: null,
+      cleanExit: null,
+      lastEventAt: now,
+      exitedAt: null,
+    };
     this.appendLog(task, `--- ${isResume ? 'resume' : 'exec'} (${now}) ---`);
-    this.store.upsertTask(task);
+    this.flushTaskUpsert(task);
+
+    let cancelRequested = false;
+    let verifyAbort: AbortController | null = null;
+    let runnerHandle: RunningHandle | null = null;
+
+    const control: ActiveExecutionControl = {
+      abort: (force = false) => {
+        cancelRequested = true;
+        runnerHandle?.abort(force);
+        verifyAbort?.abort();
+      },
+      isAborted: () => cancelRequested,
+    };
 
     const handle = this.runner.run({
       cwd: task.cwd,
@@ -405,96 +503,209 @@ export class BridgeScheduler {
       resumeSessionId: isResume ? task.codexSessionId : null,
       timeoutMs: settings.timeoutMinutes * 60 * 1000,
       customCodexPath: settings.codexPath,
+      onSpawn: (pid) => {
+        const current = this.store.getTask(task.id);
+        if (!current) return;
+        current.process = {
+          ...(current.process ?? createIdleProcessState()),
+          pid,
+          phase: 'running',
+          lastEventAt: new Date().toISOString(),
+        };
+        current.updatedAt = current.process.lastEventAt!;
+        this.flushTaskUpsert(current);
+      },
       onSessionId: (sid) => {
         const current = this.store.getTask(task.id);
         if (!current) return;
         current.codexSessionId = sid;
         current.updatedAt = new Date().toISOString();
-        this.store.upsertTask(current);
+        this.flushTaskUpsert(current);
+      },
+      onActivity: (iso, phase) => {
+        const current = this.store.getTask(task.id);
+        if (!current) return;
+        current.process = {
+          ...(current.process ?? createIdleProcessState()),
+          phase,
+          lastEventAt: iso,
+        };
       },
       onLogLine: (line) => {
         const current = this.store.getTask(task.id);
         if (!current) return;
         this.appendLog(current, line);
-        this.store.saveTasks();
+        this.scheduleSaveTasks();
+      },
+      onExit: (info) => {
+        const current = this.store.getTask(task.id);
+        if (!current) return;
+        const exitedAt = new Date().toISOString();
+        current.process = {
+          ...(current.process ?? createIdleProcessState()),
+          pid: info.pid ?? current.process?.pid ?? null,
+          phase: 'exited',
+          exitCode: info.exitCode,
+          exitSignal: info.exitSignal,
+          cleanExit: info.cleanExit,
+          exitedAt,
+          lastEventAt: exitedAt,
+        };
       },
     });
+    runnerHandle = handle;
 
-    this.activeHandles.set(task.id, handle);
+    this.activeHandles.set(task.id, control);
 
-    void handle.promise.then(async (res) => {
-      this.activeHandles.delete(task.id);
-      const current = this.store.getTask(task.id);
-      if (!current) {
-        this.pumpQueue();
-        return;
-      }
+    void handle.promise
+      .then(async (res) => {
+        const current = this.store.getTask(task.id);
+        if (!current) return;
 
-      const endTime = new Date().toISOString();
-      if (res.sessionId) current.codexSessionId = res.sessionId;
-      current.lastMessage = res.lastMessage || current.lastMessage;
-      current.errorMessage = res.errorMessage;
-      let status: BridgeTask['status'];
+        const endTime = new Date().toISOString();
+        if (res.sessionId) current.codexSessionId = res.sessionId;
+        current.lastMessage = res.lastMessage || current.lastMessage;
+        current.errorMessage = res.errorMessage;
+        current.process = {
+          ...(current.process ?? createIdleProcessState()),
+          pid: res.pid ?? current.process?.pid ?? null,
+          phase: 'exited',
+          exitCode: res.exitCode,
+          exitSignal: res.exitSignal ?? null,
+          cleanExit: typeof res.cleanExit === 'boolean' ? res.cleanExit : res.success && res.exitCode === 0,
+          exitedAt: current.process?.exitedAt ?? endTime,
+          lastEventAt: endTime,
+        };
+        let status: BridgeTask['status'];
 
-      if (res.aborted) {
-        status = 'aborted';
-        current.events.push({
-          id: `ev_${Date.now()}_abort`,
-          kind: 'system',
-          timestamp: endTime,
-          text: '已手动中止 Codex 进程。',
-        });
-      } else if (res.success) {
-        status = 'done';
-        current.events.push({
-          id: `ev_${Date.now()}_done`,
-          kind: 'codex',
-          timestamp: endTime,
-          sessionId: current.codexSessionId ?? undefined,
-          text: res.lastMessage || 'Codex 已完成执行（未返回附加文本摘要）。',
-        });
+        if (res.aborted || cancelRequested) {
+          status = 'aborted';
+          current.events.push({
+            id: `ev_${Date.now()}_abort`,
+            kind: 'system',
+            timestamp: endTime,
+            text: '已手动中止 Codex 进程。',
+          });
+        } else if (res.success) {
+          status = 'done';
+          current.events.push({
+            id: `ev_${Date.now()}_done`,
+            kind: 'codex',
+            timestamp: endTime,
+            sessionId: current.codexSessionId ?? undefined,
+            text: res.lastMessage || 'Codex 已完成执行（未返回附加文本摘要）。',
+          });
 
-        // Collect real local git diff & optional verify command
-        try {
-          current.files = await this.git.collectDiffs(current.cwd);
-        } catch {
-          // keep previous files
+          // Collect real local git diff & optional verify command
+          try {
+            current.files = await this.git.collectDiffs(current.cwd);
+          } catch {
+            // keep previous files
+          }
+
+          if (cancelRequested) {
+            status = 'aborted';
+            current.errorMessage = '任务在收尾阶段被手动中止';
+          } else if (current.verifyCommand) {
+            current.process = {
+              ...current.process,
+              phase: 'verifying',
+              lastEventAt: new Date().toISOString(),
+            };
+            this.appendLog(current, `[verify] running: ${current.verifyCommand}`);
+            this.scheduleSaveTasks();
+            verifyAbort = new AbortController();
+            try {
+              current.verifyResult = await this.git.runVerifyCommand(
+                current.cwd,
+                current.verifyCommand,
+                Math.min(5 * 60 * 1000, settings.timeoutMinutes * 60 * 1000),
+                verifyAbort.signal,
+              );
+              this.appendLog(
+                current,
+                `[verify] ${current.verifyResult.passed ? 'PASS' : 'FAIL'} (exit ${current.verifyResult.exitCode})`,
+              );
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              current.verifyResult = {
+                command: current.verifyCommand,
+                passed: false,
+                exitCode: null,
+                output: `Verification runner error: ${msg}`,
+                durationMs: 0,
+              };
+              this.appendLog(current, `[verify] ERROR: ${msg}`);
+            } finally {
+              verifyAbort = null;
+              current.process = {
+                ...current.process,
+                phase: 'exited',
+                lastEventAt: new Date().toISOString(),
+              };
+            }
+            if (cancelRequested) {
+              status = 'aborted';
+              current.errorMessage = '验收命令已被手动中止';
+              current.events.push({
+                id: `ev_${Date.now()}_verify_abort`,
+                kind: 'system',
+                timestamp: new Date().toISOString(),
+                text: '已手动中止宿主机验收命令。',
+              });
+            }
+          }
+        } else {
+          status = 'failed';
+          current.events.push({
+            id: `ev_${Date.now()}_err`,
+            kind: 'error',
+            timestamp: endTime,
+            text: res.errorMessage || 'Codex 执行失败',
+          });
+          try {
+            current.files = await this.git.collectDiffs(current.cwd);
+          } catch {
+            // ignore
+          }
         }
 
-        if (current.verifyCommand) {
-          this.appendLog(current, `[verify] running: ${current.verifyCommand}`);
-          current.verifyResult = await this.git.runVerifyCommand(
-            current.cwd,
-            current.verifyCommand,
-            Math.min(5 * 60 * 1000, settings.timeoutMinutes * 60 * 1000),
-          );
-          this.appendLog(
-            current,
-            `[verify] ${current.verifyResult.passed ? 'PASS' : 'FAIL'} (exit ${current.verifyResult.exitCode})`,
-          );
+        current.status = status;
+        current.finishedAt = new Date().toISOString();
+        current.updatedAt = current.finishedAt;
+        current.elapsedMs = current.startedAt
+          ? Math.max(0, Date.now() - Date.parse(current.startedAt))
+          : 0;
+        this.flushTaskUpsert(current);
+      })
+      .catch((err) => {
+        const current = this.store.getTask(task.id);
+        if (!current) return;
+        const errTime = new Date().toISOString();
+        const msg = err instanceof Error ? err.message : String(err);
+        current.status = 'failed';
+        current.errorMessage = `内部执行异常: ${msg}`;
+        current.finishedAt = errTime;
+        current.updatedAt = errTime;
+        current.elapsedMs = current.startedAt
+          ? Math.max(0, Date.now() - Date.parse(current.startedAt))
+          : 0;
+        current.process = {
+          ...(current.process ?? createIdleProcessState()),
+          phase: 'exited',
+          cleanExit: false,
+          exitedAt: errTime,
+          lastEventAt: errTime,
+        };
+        this.appendLog(current, `[internal-error] ${msg}`);
+        this.flushTaskUpsert(current);
+      })
+      .finally(() => {
+        this.activeHandles.delete(task.id);
+        if (!this.shuttingDown) {
+          this.pumpQueue();
         }
-      } else {
-        status = 'failed';
-        current.events.push({
-          id: `ev_${Date.now()}_err`,
-          kind: 'error',
-          timestamp: endTime,
-          text: res.errorMessage || 'Codex 执行失败',
-        });
-        try {
-          current.files = await this.git.collectDiffs(current.cwd);
-        } catch {
-          // ignore
-        }
-      }
-
-      current.status = status;
-      current.finishedAt = new Date().toISOString();
-      current.updatedAt = current.finishedAt;
-      current.elapsedMs = Date.now() - Date.parse(current.startedAt!);
-      this.store.upsertTask(current);
-      this.pumpQueue();
-    });
+      });
   }
 
   private appendLog(task: BridgeTask, line: string): void {
