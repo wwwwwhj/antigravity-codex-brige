@@ -274,6 +274,22 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     assert.equal(guarded.dispatchTask(t2.id).status, 'started');
   });
 
+  it('retains active tasks when history reaches capacity', async () => {
+    const { dataDir, repoA } = makeTempDirs();
+    const store = new BridgeStore(dataDir);
+    const scheduler = new BridgeScheduler(store, new ControllableRunner(), new FakeGitHelper());
+    const task = await scheduler.pushDraft({ title: 'A', prompt: 'P', cwd: repoA, conversationId: 'a', conversationTitle: 'A' });
+    scheduler.dispatchTask(task.id);
+    for (let i = 0; i < 100; i++) {
+      store.upsertTask({ ...task, id: String(i), status: 'waiting_approval' });
+    }
+    assert.equal(store.getTasks().length, 101);
+    assert.equal(store.getTask(task.id)?.status, 'working');
+    store.upsertTask({ ...task, id: '0', status: 'done' });
+    assert.equal(store.getTasks().length, 100);
+    assert.equal(store.getTask('0'), undefined);
+  });
+
   it('enforces local hourly soft cap', async () => {
     const { dataDir, repoA } = makeTempDirs();
     const store = new BridgeStore(dataDir);

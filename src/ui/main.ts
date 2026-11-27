@@ -1314,6 +1314,7 @@ function wireEvents(): void {
 app.ontoolresult = (result) => {
   const payload = (result?.structuredContent ?? null) as ToolStructuredPayload | null;
   if (payload) applyPayload(payload);
+  void callAppTool('app_get_state');
 };
 
 app.onhostcontextchanged = (ctx) => {

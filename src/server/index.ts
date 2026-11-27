@@ -1,4 +1,6 @@
 import fs from 'node:fs';
+import net from 'node:net';
+import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -51,6 +53,24 @@ function loadAppHtml(): string {
 }
 
 const dataDir = resolveDataDir();
+fs.mkdirSync(dataDir, { recursive: true });
+const canonicalDir = fs.realpathSync.native(dataDir);
+const dirId = createHash('sha256')
+  .update(process.platform === 'win32' ? canonicalDir.toLowerCase() : canonicalDir)
+  .digest('hex').slice(0, 32);
+const pipeName = 'codex-bridge-' + dirId;
+const endpoint = process.platform === 'win32' ? '\\\\.\\pipe\\' + pipeName
+  : process.platform === 'linux' ? '\0' + pipeName : path.join(os.tmpdir(), pipeName + '.sock');
+// Acquire ownership before startup recovery can modify another server's tasks.
+const owner = net.createServer(socket => socket.destroy());
+await new Promise<void>((resolve, reject) => {
+  owner.once('error', reject);
+  owner.listen(endpoint, resolve);
+}).catch((error: NodeJS.ErrnoException) => {
+  if (error.code === 'EADDRINUSE') throw new Error(`数据目录已由另一个服务占用: ${dataDir}`);
+  throw error;
+});
+owner.unref();
 const store = new BridgeStore(dataDir);
 const runner = new CodexCliRunner();
 const git = new LocalGitHelper();
@@ -372,7 +392,6 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           },
         ],
         structuredContent: {
-          snapshot: snap,
           focusTaskId,
           currentConversationId,
           currentConversationTitle,
@@ -394,14 +413,14 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         ephemeral: typeof args.ephemeral === 'boolean' ? args.ephemeral : undefined,
       });
 
-      return snapshotResult(
-        `已推送草稿「${task.title}」(task_id=${task.id}, project=${task.project}, branch=${task.branch}, sandbox=${task.sandbox}) 至 Codex Bridge 面板，等待用户手动确认后派发。`,
-        {
+      return {
+        content: [{ type: 'text', text: `已推送草稿「${task.title}」(task_id=${task.id}, project=${task.project}, branch=${task.branch}, sandbox=${task.sandbox}) 至 Codex Bridge 面板，等待用户手动确认后派发。` }],
+        structuredContent: {
           focusTaskId: task.id,
           currentConversationId: task.conversationId,
           currentConversationTitle: task.conversationTitle,
         },
-      );
+      };
     }
 
     case 'get_codex_task': {

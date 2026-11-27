@@ -136,7 +136,13 @@ export class BridgeStore {
       this.tasks.unshift(task);
     }
     if (this.tasks.length > MAX_STORED_TASKS) {
-      this.tasks = this.tasks.slice(0, MAX_STORED_TASKS);
+      let excess = this.tasks.length - MAX_STORED_TASKS;
+      for (let i = this.tasks.length - 1; i >= 0 && excess > 0; i--) {
+        if (['done', 'failed', 'aborted'].includes(this.tasks[i].status)) {
+          this.tasks.splice(i, 1);
+          excess--;
+        }
+      }
     }
     this.saveTasks();
   }
