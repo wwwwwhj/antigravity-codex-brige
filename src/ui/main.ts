@@ -1,0 +1,1338 @@
+import {
+  App,
+  applyDocumentTheme,
+  applyHostStyleVariables,
+} from '@modelcontextprotocol/ext-apps';
+import { z } from 'zod';
+import type {
+  BridgeSettings,
+  BridgeSnapshot,
+  BridgeTask,
+  SandboxMode,
+  TaskStatus,
+  TemplateSuite,
+} from '../shared/types.ts';
+
+interface ToolStructuredPayload {
+  snapshot?: BridgeSnapshot;
+  focusTaskId?: string;
+  currentConversationId?: string;
+  currentConversationTitle?: string;
+  dispatch?: {
+    ok: boolean;
+    status: string;
+    message: string;
+  };
+}
+
+const app = new App({ name: 'Codex Bridge', version: '0.1.0' }, {});
+
+const uiState = {
+  snapshot: null as BridgeSnapshot | null,
+  selectedTaskId: null as string | null,
+  currentConversationId: null as string | null,
+  currentConversationTitle: null as string | null,
+  viewportMode: 'wide' as 'wide' | 'medium' | 'narrow',
+  leftOpen: true,
+  inspectorOpen: true,
+  inspectorTab: 'diff' as 'diff' | 'templates' | 'settings',
+  searchQuery: '',
+  collapsedProjects: {} as Record<string, boolean>,
+  expandedLogs: {} as Record<string, boolean>,
+  activeSuiteId: '',
+  showNewSuite: false,
+  editingTemplateId: null as string | null,
+  followupDrafts: {} as Record<string, string>,
+  draftEditTimer: null as ReturnType<typeof setTimeout> | null,
+  pollTimer: null as ReturnType<typeof setTimeout> | null,
+  pollInFlight: false,
+  manualDraftModalCwd: null as string | null,
+  canSendMessage: false,
+};
+
+const STATUS_META: Record<TaskStatus, { label: string; cn: string; dot: string; pill: string }> = {
+  waiting_approval: { label: 'WAITING', cn: '待确认', dot: 'dot-warn', pill: 'pill-warn' },
+  queued: { label: 'QUEUED', cn: '排队中', dot: 'dot-info', pill: 'pill-info' },
+  working: { label: 'WORKING', cn: '执行中', dot: 'dot-info', pill: 'pill-solid-info' },
+  done: { label: 'DONE', cn: '已完成', dot: 'dot-ok', pill: 'pill-ok' },
+  failed: { label: 'FAILED', cn: '失败', dot: 'dot-danger', pill: 'pill-danger' },
+  aborted: { label: 'ABORTED', cn: '已中止', dot: 'dot-muted', pill: '' },
+};
+
+function esc(str: unknown): string {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function formatDuration(ms: number): string {
+  const sec = Math.max(0, ms) / 1000;
+  if (sec < 60) return `${sec.toFixed(1)}s`;
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  return `${m}m${s}s`;
+}
+
+function formatClock(iso: string): string {
+  try {
+    const d = new Date(iso);
+    return d.toTimeString().slice(0, 5);
+  } catch {
+    return '';
+  }
+}
+
+function showToast(msg: string): void {
+  const box = document.getElementById('toast')!;
+  document.getElementById('toast-text')!.textContent = msg;
+  box.classList.remove('hidden');
+  clearTimeout((window as unknown as { _toastT?: number })._toastT);
+  (window as unknown as { _toastT?: number })._toastT = window.setTimeout(() => {
+    box.classList.add('hidden');
+  }, 4200);
+}
+
+function hideToast(): void {
+  document.getElementById('toast')!.classList.add('hidden');
+}
+
+function getTasks(): BridgeTask[] {
+  return uiState.snapshot?.tasks ?? [];
+}
+
+function getSelectedTask(): BridgeTask | null {
+  const tasks = getTasks();
+  if (tasks.length === 0) return null;
+  if (uiState.selectedTaskId) {
+    const found = tasks.find((t) => t.id === uiState.selectedTaskId);
+    if (found) return found;
+  }
+  uiState.selectedTaskId = tasks[0].id;
+  return tasks[0];
+}
+
+function getSuites(): TemplateSuite[] {
+  return uiState.snapshot?.suites ?? [];
+}
+
+function getActiveSuite(): TemplateSuite | null {
+  const suites = getSuites();
+  if (suites.length === 0) return null;
+  const found = suites.find((s) => s.id === uiState.activeSuiteId);
+  if (found) return found;
+  uiState.activeSuiteId = suites[0].id;
+  return suites[0];
+}
+
+// ==================== SERVER CALLS ====================
+async function callAppTool(
+  name: string,
+  args: Record<string, unknown> = {},
+): Promise<ToolStructuredPayload | null> {
+  try {
+    const res = await app.callServerTool({ name, arguments: args });
+    const payload = (res?.structuredContent ?? null) as ToolStructuredPayload | null;
+    if (payload) applyPayload(payload);
+    return payload;
+  } catch (err) {
+    showToast(`操作失败: ${err instanceof Error ? err.message : String(err)}`);
+    return null;
+  }
+}
+
+function applyPayload(payload: ToolStructuredPayload): void {
+  if (payload.currentConversationId) {
+    uiState.currentConversationId = payload.currentConversationId;
+  }
+  if (payload.currentConversationTitle) {
+    uiState.currentConversationTitle = payload.currentConversationTitle;
+  }
+  if (payload.snapshot) {
+    uiState.snapshot = payload.snapshot;
+    if (!uiState.activeSuiteId && payload.snapshot.suites.length > 0) {
+      uiState.activeSuiteId = payload.snapshot.suites[0].id;
+    }
+  }
+  if (payload.focusTaskId) {
+    uiState.selectedTaskId = payload.focusTaskId;
+    if (uiState.viewportMode === 'narrow') {
+      uiState.leftOpen = false;
+    }
+  }
+  if (payload.dispatch && !payload.dispatch.ok) {
+    showToast(payload.dispatch.message);
+  }
+  renderAll();
+  schedulePollingIfNeeded();
+}
+
+function schedulePollingIfNeeded(): void {
+  if (uiState.pollTimer) {
+    clearTimeout(uiState.pollTimer);
+    uiState.pollTimer = null;
+  }
+  const snap = uiState.snapshot;
+  if (!snap) return;
+  const hasActive = snap.runningCount > 0 || snap.queuedCount > 0;
+  if (!hasActive) return;
+
+  uiState.pollTimer = setTimeout(async () => {
+    if (uiState.pollInFlight) return;
+    uiState.pollInFlight = true;
+    try {
+      await callAppTool('app_get_state', {});
+    } finally {
+      uiState.pollInFlight = false;
+    }
+  }, 1200);
+}
+
+// ==================== RESPONSIVE ORCA LAYOUT ====================
+function syncViewport(isInitial = false): void {
+  const shell = document.getElementById('app-shell');
+  const w = shell?.clientWidth || window.innerWidth;
+  const next: 'wide' | 'medium' | 'narrow' = w >= 1000 ? 'wide' : w >= 660 ? 'medium' : 'narrow';
+  const changed = next !== uiState.viewportMode;
+  uiState.viewportMode = next;
+
+  if (isInitial || changed) {
+    if (next === 'wide') {
+      uiState.leftOpen = true;
+      uiState.inspectorOpen = true;
+    } else if (next === 'medium') {
+      uiState.leftOpen = true;
+      uiState.inspectorOpen = false;
+    } else {
+      uiState.leftOpen = false;
+      uiState.inspectorOpen = false;
+    }
+  }
+  applyPaneClasses();
+}
+
+function applyPaneClasses(): void {
+  const left = document.getElementById('left-rail')!;
+  const right = document.getElementById('right-inspector')!;
+  const backdrop = document.getElementById('drawer-backdrop')!;
+  const topSlot = document.getElementById('slot-pill-top')!;
+
+  const leftOverlay = uiState.viewportMode === 'narrow';
+  const rightOverlay = uiState.viewportMode !== 'wide';
+
+  left.classList.toggle('hidden', !uiState.leftOpen);
+  left.classList.toggle('is-overlay', leftOverlay && uiState.leftOpen);
+
+  right.classList.toggle('hidden', !uiState.inspectorOpen);
+  right.classList.toggle('is-overlay', rightOverlay && uiState.inspectorOpen);
+
+  const anyOverlay = (leftOverlay && uiState.leftOpen) || (rightOverlay && uiState.inspectorOpen);
+  backdrop.classList.toggle('hidden', !anyOverlay);
+
+  topSlot.classList.toggle('hidden', uiState.leftOpen && !leftOverlay);
+}
+
+function closeOverlays(): void {
+  if (uiState.viewportMode === 'narrow') uiState.leftOpen = false;
+  if (uiState.viewportMode !== 'wide') uiState.inspectorOpen = false;
+  applyPaneClasses();
+  renderTopButtons();
+}
+
+function toggleLeft(): void {
+  uiState.leftOpen = !uiState.leftOpen;
+  if (uiState.leftOpen && uiState.viewportMode === 'narrow') uiState.inspectorOpen = false;
+  applyPaneClasses();
+  renderTopButtons();
+}
+
+function openInspector(tab: 'diff' | 'templates' | 'settings', toggleIfSame = false): void {
+  if (toggleIfSame && uiState.inspectorOpen && uiState.inspectorTab === tab) {
+    uiState.inspectorOpen = false;
+  } else {
+    uiState.inspectorOpen = true;
+    uiState.inspectorTab = tab;
+    if (uiState.viewportMode === 'narrow') uiState.leftOpen = false;
+  }
+  applyPaneClasses();
+  renderTopButtons();
+  renderInspector();
+}
+
+// ==================== CLIENT-SIDE GUARD PREVIEW ====================
+function computeGuard(task: BridgeTask): { blocked: boolean; canQueue: boolean; reason: string } {
+  const snap = uiState.snapshot;
+  if (!snap) return { blocked: false, canQueue: false, reason: '' };
+  const { settings, hourlyCounter, tasks } = snap;
+
+  if (!snap.codexBinary.found) {
+    return {
+      blocked: true,
+      canQueue: false,
+      reason: '未检测到本地 codex.exe，请在「设置」中指定路径。',
+    };
+  }
+  if (hourlyCounter.count >= settings.hourlyCap) {
+    return {
+      blocked: true,
+      canQueue: false,
+      reason: `已达本地每小时派发上限（${hourlyCounter.count}/${settings.hourlyCap}）`,
+    };
+  }
+  const working = tasks.filter((t) => t.status === 'working');
+  if (settings.workspaceWriteLock && task.sandbox === 'workspace-write') {
+    const conflict = working.find(
+      (w) =>
+        w.id !== task.id &&
+        w.sandbox === 'workspace-write' &&
+        w.cwd.toLowerCase() === task.cwd.toLowerCase(),
+    );
+    if (conflict) {
+      return {
+        blocked: true,
+        canQueue: settings.overflowPolicy === 'queue',
+        reason: `同目录写保护：${task.project} 正被「${conflict.conversationTitle}」写入中`,
+      };
+    }
+  }
+  if (working.length >= settings.maxConcurrent) {
+    const who = working.map((w) => `「${w.conversationTitle}」`).join('、');
+    return {
+      blocked: true,
+      canQueue: settings.overflowPolicy === 'queue',
+      reason: `已达全局最大并发上限（${working.length}/${settings.maxConcurrent}），当前占用：${who}`,
+    };
+  }
+  return { blocked: false, canQueue: false, reason: '' };
+}
+
+// ==================== RENDER ====================
+function renderAll(): void {
+  applyPaneClasses();
+  renderConcurrencyPills();
+  renderTopButtons();
+  renderOrcaTree();
+  renderStage();
+  renderComposer();
+  renderInspector();
+}
+
+function renderConcurrencyPills(): void {
+  const snap = uiState.snapshot;
+  const run = snap?.runningCount ?? 0;
+  const max = snap?.settings.maxConcurrent ?? 1;
+  const activeCount = getTasks().filter((t) =>
+    ['working', 'waiting_approval', 'queued'].includes(t.status),
+  ).length;
+  document.getElementById('left-active-count')!.textContent = String(activeCount);
+
+  const pillLeft = document.getElementById('slot-pill-left')!;
+  const pillTop = document.getElementById('slot-pill-top')!;
+  pillLeft.textContent = `${run}/${max}`;
+  pillTop.textContent = `槽位 ${run}/${max}`;
+
+  const extraCls = run >= max ? 'pill-warn' : run > 0 ? 'pill-info' : 'pill-ok';
+  pillLeft.className = `pill mono ${extraCls}`;
+  const hideTop = uiState.leftOpen && uiState.viewportMode !== 'narrow';
+  pillTop.className = `pill mono ${extraCls} ${hideTop ? 'hidden' : ''}`;
+}
+
+function renderTopButtons(): void {
+  const task = getSelectedTask();
+  (['diff', 'templates', 'settings'] as const).forEach((tab) => {
+    const b = document.getElementById(`btn-ins-${tab}`)!;
+    const active = uiState.inspectorOpen && uiState.inspectorTab === tab;
+    b.style.borderColor = active ? 'var(--border-info)' : '';
+    b.style.fontWeight = active ? '600' : '';
+  });
+  document.getElementById('btn-ins-diff')!.textContent =
+    task && task.files.length > 0 ? `变更(${task.files.length})` : '变更';
+}
+
+function renderOrcaTree(): void {
+  const tree = document.getElementById('orca-tree')!;
+  const tasks = getTasks();
+  const q = uiState.searchQuery.trim().toLowerCase();
+  const filtered = tasks.filter(
+    (t) =>
+      !q ||
+      t.title.toLowerCase().includes(q) ||
+      t.project.toLowerCase().includes(q) ||
+      t.branch.toLowerCase().includes(q) ||
+      t.conversationTitle.toLowerCase().includes(q),
+  );
+
+  if (filtered.length === 0) {
+    tree.innerHTML = `<div class="empty-box">暂无任务草稿。<br/>在 Antigravity 聊天中说「推一条 Codex 草稿」或点击下方「+ 新建手动草稿」。</div>`;
+    return;
+  }
+
+  const byProject = new Map<string, { cwd: string; branches: Map<string, BridgeTask[]> }>();
+  for (const t of filtered) {
+    let proj = byProject.get(t.project);
+    if (!proj) {
+      proj = { cwd: t.cwd, branches: new Map() };
+      byProject.set(t.project, proj);
+    }
+    const list = proj.branches.get(t.branch) ?? [];
+    list.push(t);
+    proj.branches.set(t.branch, list);
+  }
+
+  const parts: string[] = [];
+  for (const [projName, data] of byProject.entries()) {
+    const collapsed = !!uiState.collapsedProjects[projName];
+    const total = Array.from(data.branches.values()).reduce((sum, arr) => sum + arr.length, 0);
+
+    let branchesHtml = '';
+    if (!collapsed) {
+      const branchParts: string[] = [];
+      for (const [branch, sessions] of data.branches.entries()) {
+        const itemsHtml = sessions
+          .map((t) => {
+            const sel = t.id === uiState.selectedTaskId;
+            const sm = STATUS_META[t.status];
+            const isCur =
+              uiState.currentConversationId && t.conversationId === uiState.currentConversationId;
+            return `
+              <button class="task-item ${sel ? 'selected' : ''}" data-select-task="${esc(t.id)}">
+                <div class="row min-w-0">
+                  <span class="dot ${sm.dot}"></span>
+                  <span class="truncate" style="flex:1;font-size:12px;font-weight:500">${esc(t.title)}</span>
+                  <span class="mono shrink-0" style="font-size:11px;color:var(--text-secondary)">
+                    ${t.status === 'working' ? formatDuration(t.elapsedMs) : sm.cn}
+                  </span>
+                </div>
+                <div class="row-between" style="padding-left:13px;font-size:11px;color:var(--text-secondary)">
+                  <span class="truncate">${esc(t.conversationTitle)}${isCur ? ' · 当前' : ''}</span>
+                  <span class="mono shrink-0" style="opacity:0.75">#${esc(t.conversationId.slice(-4))}</span>
+                </div>
+              </button>
+            `;
+          })
+          .join('');
+        branchParts.push(`
+          <div class="stack-sm">
+            <div class="branch-label mono"><span>⎇</span><span class="truncate">${esc(branch)}</span></div>
+            <div class="stack-sm">${itemsHtml}</div>
+          </div>
+        `);
+      }
+      branchesHtml = `<div class="branch-group">${branchParts.join('')}</div>`;
+    }
+
+    parts.push(`
+      <div class="stack-sm">
+        <div class="proj-header">
+          <button class="row min-w-0" data-toggle-proj="${esc(projName)}" style="flex:1;text-align:left">
+            <span class="mono" style="color:var(--text-secondary)">${collapsed ? '▸' : '▾'}</span>
+            <span class="mono truncate">${esc(projName)}</span>
+            <span class="mono" style="font-size:11px;color:var(--text-tertiary);font-weight:400">${total}</span>
+          </button>
+          <button class="btn-ghost" data-add-proj-cwd="${esc(data.cwd)}" title="在此项目新建草稿">+</button>
+        </div>
+        ${branchesHtml}
+      </div>
+    `);
+  }
+
+  tree.innerHTML = parts.join('');
+}
+
+function renderStage(): void {
+  const task = getSelectedTask();
+  const subbar = document.getElementById('stage-subbar')!;
+  const stream = document.getElementById('timeline-stream')!;
+  const composerWrap = document.getElementById('composer-wrap')!;
+
+  if (!task) {
+    document.getElementById('stage-dot')!.className = 'dot dot-muted';
+    document.getElementById('stage-title')!.textContent = 'Codex Bridge';
+    subbar.classList.add('hidden');
+    composerWrap.classList.add('hidden');
+
+    const bin = uiState.snapshot?.codexBinary;
+    stream.innerHTML = `
+      <div class="empty-box" style="margin-top:24px">
+        <div style="font-weight:600;color:var(--text-primary);margin-bottom:6px">Codex Bridge 编排台就绪</div>
+        <div style="margin-bottom:10px">
+          本机 Codex CLI：${
+            bin?.found
+              ? `<span style="color:var(--text-success)">${esc(bin.version || '已检测到')} (${esc(bin.source)})</span>`
+              : `<span style="color:var(--text-warning)">未检测到，请点右上角「限流 / 设置」配置路径</span>`
+          }
+        </div>
+        <div>在 Antigravity 对话中让助手把固定规格任务推到草稿箱，或点击「项目 → + 新建手动草稿」开始。</div>
+      </div>
+    `;
+    return;
+  }
+
+  subbar.classList.remove('hidden');
+  composerWrap.classList.remove('hidden');
+
+  const sm = STATUS_META[task.status];
+  const isCross = Boolean(
+    uiState.currentConversationId &&
+      task.conversationId !== 'manual' &&
+      task.conversationId !== uiState.currentConversationId,
+  );
+
+  document.getElementById('stage-dot')!.className = `dot ${sm.dot}`;
+  document.getElementById('stage-title')!.textContent = task.title;
+  const pill = document.getElementById('stage-state-pill')!;
+  pill.textContent = sm.label;
+  pill.className = `pill mono ${sm.pill}`;
+  document.getElementById('stage-conv-name')!.textContent =
+    `${task.conversationTitle} (#${task.conversationId.slice(-4)})`;
+  document.getElementById('stage-cross-badge')!.classList.toggle('hidden', !isCross);
+  document.getElementById('stage-repo-branch')!.textContent = `${task.project} ⎇ ${task.branch}`;
+  document.getElementById('stage-timer')!.textContent = formatDuration(task.elapsedMs);
+
+  let html = `
+    <div class="card">
+      <div class="card-head">
+        <div class="row min-w-0">
+          <span style="font-weight:600" class="shrink-0">派单规格</span>
+          <span class="pill truncate">${esc(task.templateName || '自由指令')}</span>
+        </div>
+        <div class="row shrink-0">
+          <span class="mono" style="font-size:11px;color:var(--text-secondary)">${esc(task.sandbox)}</span>
+          <button class="btn-ghost" data-delete-task="${esc(task.id)}" title="删除任务" style="font-size:11px">删除</button>
+        </div>
+      </div>
+      <div class="card-body">
+        <div style="font-size:11px;color:var(--text-secondary)" class="mono truncate" title="${esc(task.cwd)}">
+          cwd: ${esc(task.cwd)}
+        </div>
+        <pre class="pre-block">${esc(task.draftPrompt || '(请在下方输入固定指令)')}</pre>
+        ${
+          task.verifyCommand
+            ? `<div class="row-between" style="padding-top:6px;border-top:1px solid var(--border-secondary);font-size:12px">
+                <span style="color:var(--text-secondary)" class="shrink-0">验收命令</span>
+                <code class="mono truncate">${esc(task.verifyCommand)}</code>
+              </div>`
+            : ''
+        }
+      </div>
+    </div>
+  `;
+
+  for (const ev of task.events) {
+    if (ev.kind === 'spec') continue;
+    if (ev.kind === 'followup') {
+      html += `
+        <div style="padding:4px 0 4px 10px;border-left:2px solid var(--border-info)">
+          <div style="font-size:11px;color:var(--text-secondary)">resume 返工 · ${formatClock(ev.timestamp)}</div>
+          <div style="font-size:12px;margin-top:2px">${esc(ev.text)}</div>
+        </div>
+      `;
+    } else if (ev.kind === 'codex') {
+      html += `
+        <div class="card">
+          <div class="card-head">
+            <div class="row">
+              <span class="dot dot-ok"></span>
+              <span style="font-weight:600">Codex CLI 完成</span>
+            </div>
+            <span class="mono" style="font-size:11px;color:var(--text-secondary)">${esc(ev.sessionId || '')} · ${formatClock(ev.timestamp)}</span>
+          </div>
+          <div class="card-body">
+            <pre class="pre-block">${esc(ev.text)}</pre>
+            ${
+              task.verifyResult
+                ? `<div style="padding:6px 8px;border-radius:6px;background:var(--bg-primary);border:1px solid ${task.verifyResult.passed ? 'var(--border-success)' : 'var(--border-danger)'}" class="stack-sm">
+                    <div class="row-between" style="font-size:12px">
+                      <span style="font-weight:600;color:${task.verifyResult.passed ? 'var(--text-success)' : 'var(--text-danger)'}">${task.verifyResult.passed ? 'VERIFY PASS' : 'VERIFY FAIL'}</span>
+                      <code class="mono truncate">${esc(task.verifyResult.command)}</code>
+                    </div>
+                    ${task.verifyResult.output ? `<pre class="code-box" style="border-top:none;padding:4px 0;max-height:110px">${esc(task.verifyResult.output)}</pre>` : ''}
+                  </div>`
+                : ''
+            }
+            ${
+              task.files.length > 0
+                ? `<div class="row-between" style="font-size:12px">
+                    <span style="color:var(--text-secondary)">检测到 ${task.files.length} 个改动文件</span>
+                    <button class="link-btn" data-open-diff="1">在右侧检视 Diff →</button>
+                  </div>`
+                : ''
+            }
+          </div>
+        </div>
+      `;
+    } else if (ev.kind === 'error') {
+      html += `<div class="banner banner-danger">${esc(ev.text)}</div>`;
+    } else {
+      html += `<div class="banner">${esc(ev.text)}</div>`;
+    }
+  }
+
+  if (task.status === 'working') {
+    html += `
+      <div class="card" style="border-color:var(--border-info)">
+        <div class="card-body">
+          <div class="row-between">
+            <div class="row">
+              <span class="dot dot-info"></span>
+              <span style="font-weight:600;font-size:12px">本机官方 Codex CLI 执行中...</span>
+            </div>
+            <span class="mono" style="font-size:11px;color:var(--text-secondary)">${esc(task.codexSessionId || 'starting')}</span>
+          </div>
+          <div style="font-size:12px;color:var(--text-secondary)">实时同步 JSONL 事件流中；受全局并发限制保护。</div>
+        </div>
+      </div>
+    `;
+  } else if (task.status === 'queued') {
+    html += `
+      <div class="card" style="border-color:var(--border-info)">
+        <div class="card-body row-between">
+          <div class="row min-w-0">
+            <span class="dot dot-info"></span>
+            <span class="truncate" style="font-size:12px">已进入本地等待队列，槽位释放后自动启动</span>
+          </div>
+          <button class="link-btn shrink-0" data-cancel-task="${esc(task.id)}">取消排队</button>
+        </div>
+      </div>
+    `;
+  } else if (task.status === 'waiting_approval') {
+    html += `<div class="banner">等待人工确认：在下方可直接微调指令、切换权限或模板，点击「确认并派发」才会真正运行本地 Codex CLI。</div>`;
+  }
+
+  if (task.logs) {
+    const open = !!uiState.expandedLogs[task.id];
+    html += `
+      <div class="card">
+        <button class="card-head" style="width:100%" data-toggle-log="${esc(task.id)}">
+          <span class="mono" style="color:var(--text-secondary)">codex exec --json 日志流</span>
+          <span style="color:var(--text-secondary)">${open ? '收起' : '展开'}</span>
+        </button>
+        <pre class="code-box ${open ? '' : 'hidden'}">${esc(task.logs)}</pre>
+      </div>
+    `;
+  }
+
+  stream.innerHTML = html;
+}
+
+function renderComposer(): void {
+  const task = getSelectedTask();
+  if (!task) return;
+
+  const tSelect = document.getElementById('composer-template-select') as HTMLSelectElement;
+  const suites = getSuites();
+  tSelect.innerHTML =
+    `<option value="">套用模板...</option>` +
+    suites
+      .map(
+        (s) =>
+          `<optgroup label="${esc(s.name)}">${s.templates
+            .map(
+              (t) =>
+                `<option value="${esc(t.id)}" ${t.id === task.templateId ? 'selected' : ''}>${esc(t.name)}</option>`,
+            )
+            .join('')}</optgroup>`,
+      )
+      .join('');
+
+  const permBtn = document.getElementById('composer-perm-btn')!;
+  permBtn.textContent = task.sandbox === 'read-only' ? '只读沙箱' : '允许改文件';
+  permBtn.style.borderColor =
+    task.sandbox === 'workspace-write' ? 'var(--border-warning)' : 'var(--border-primary)';
+
+  const ephBtn = document.getElementById('composer-ephemeral-btn')!;
+  ephBtn.textContent = task.ephemeral ? '临时(不留历史)' : '保留会话';
+
+  const isResume = task.status === 'done' && Boolean(task.codexSessionId) && !task.ephemeral;
+  document.getElementById('composer-mode-badge')!.textContent = isResume ? 'resume' : 'exec';
+
+  const ta = document.getElementById('composer-input') as HTMLTextAreaElement;
+  const desired = isResume ? (uiState.followupDrafts[task.id] ?? '') : task.draftPrompt;
+  if (document.activeElement !== ta && ta.value !== desired) {
+    ta.value = desired;
+  }
+  ta.placeholder = isResume
+    ? '输入补充返工意见（走 codex exec resume 延续本会话）...'
+    : '微调固定指令内容后，点击右侧「确认并派发」...';
+
+  document.getElementById('composer-cli-hint')!.textContent = isResume
+    ? `codex exec resume ${task.codexSessionId} --json`
+    : `codex exec --sandbox ${task.sandbox}${task.ephemeral ? ' --ephemeral' : ''} -C ${task.cwd}`;
+
+  const guard = computeGuard(task);
+  const guardEl = document.getElementById('composer-guard')!;
+  const btn = document.getElementById('btn-primary-action') as HTMLButtonElement;
+  const handoffBtn = document.getElementById('btn-handoff')!;
+  handoffBtn.classList.toggle('hidden', task.status !== 'done' || !uiState.canSendMessage);
+
+  if (task.status === 'working') {
+    guardEl.classList.add('hidden');
+    btn.disabled = false;
+    btn.textContent = '中止';
+    btn.className = 'btn-danger';
+  } else if (task.status === 'queued') {
+    guardEl.classList.add('hidden');
+    btn.disabled = false;
+    btn.textContent = '取消排队';
+    btn.className = 'btn';
+  } else if (guard.blocked && !guard.canQueue) {
+    document.getElementById('composer-guard-text')!.textContent = guard.reason;
+    guardEl.classList.remove('hidden');
+    btn.disabled = true;
+    btn.textContent = '已达上限';
+    btn.className = 'btn';
+  } else if (guard.blocked && guard.canQueue) {
+    document.getElementById('composer-guard-text')!.textContent = `${guard.reason}（将自动排队）`;
+    guardEl.classList.remove('hidden');
+    btn.disabled = false;
+    btn.textContent = '加入队列';
+    btn.className = 'btn-primary';
+  } else {
+    guardEl.classList.add('hidden');
+    btn.disabled = false;
+    btn.textContent = isResume ? '发送返工' : '确认并派发';
+    btn.className = 'btn-primary';
+  }
+}
+
+function renderInspector(): void {
+  if (!uiState.inspectorOpen) return;
+
+  (['diff', 'templates', 'settings'] as const).forEach((t) => {
+    document.getElementById(`ins-tab-${t}`)!.classList.toggle('active', uiState.inspectorTab === t);
+  });
+
+  const body = document.getElementById('inspector-body')!;
+  const task = getSelectedTask();
+  const snap = uiState.snapshot;
+
+  if (uiState.inspectorTab === 'diff') {
+    if (!task || task.files.length === 0) {
+      body.innerHTML = `<div class="empty-box">当前线程暂无文件变更。<br/>派发允许改文件的任务完成后，这里将展示真实 <span class="mono">git diff</span>。</div>`;
+      return;
+    }
+    body.innerHTML = `
+      <div class="row-between" style="font-size:12px;color:var(--text-secondary)">
+        <span>改动文件 (${task.files.length})</span>
+        <span class="mono">${esc(task.project)}</span>
+      </div>
+      ${task.files
+        .map(
+          (f) => `
+        <div class="card">
+          <div class="card-head">
+            <button class="link-btn mono truncate" data-open-file="${esc(f.absPath)}" title="在侧边栏打开源文件">${esc(f.path)}</button>
+            <span class="mono shrink-0" style="font-size:11px">
+              <span style="color:var(--text-success)">+${f.additions}</span>
+              <span style="color:var(--text-danger);margin-left:4px">-${f.deletions}</span>
+            </span>
+          </div>
+          <pre class="code-box">${esc(f.diff || '(binary or empty diff)')}</pre>
+        </div>
+      `,
+        )
+        .join('')}
+    `;
+  } else if (uiState.inspectorTab === 'templates') {
+    const suites = getSuites();
+    const active = getActiveSuite();
+    body.innerHTML = `
+      <div class="stack-sm">
+        <div class="row-between">
+          <span style="font-weight:600;font-size:12px">模板套装 (${suites.length})</span>
+          <button class="link-btn" data-toggle-new-suite="1">+ 新建套装</button>
+        </div>
+        ${
+          uiState.showNewSuite
+            ? `<div class="row">
+                <input id="new-suite-name" class="input" placeholder="套装名称..." />
+                <button class="btn-primary shrink-0" data-create-suite="1">创建</button>
+              </div>`
+            : ''
+        }
+        <div class="row" style="flex-wrap:wrap">
+          ${suites
+            .map(
+              (s) => `
+            <div class="pill ${s.id === active?.id ? 'pill-solid-info' : ''}" style="padding:2px 8px">
+              <button data-select-suite="${esc(s.id)}" style="color:inherit">${esc(s.name)}</button>
+              ${suites.length > 1 ? `<button data-delete-suite="${esc(s.id)}" style="color:inherit;opacity:0.75;margin-left:3px">×</button>` : ''}
+            </div>
+          `,
+            )
+            .join('')}
+        </div>
+      </div>
+
+      <div class="divider"></div>
+
+      ${
+        active
+          ? `
+        <div class="row-between">
+          <span style="font-size:12px;color:var(--text-secondary)" class="truncate">${esc(active.name)}</span>
+          <button class="btn shrink-0" data-open-tpl-editor="__new__">+ 模板</button>
+        </div>
+        ${
+          uiState.editingTemplateId
+            ? (() => {
+                const editing =
+                  uiState.editingTemplateId === '__new__'
+                    ? null
+                    : active.templates.find((x) => x.id === uiState.editingTemplateId) ?? null;
+                return `
+                  <div class="card" style="border-color:var(--border-info)">
+                    <div class="card-body">
+                      <input id="ed-tpl-name" class="input" placeholder="模板名称" value="${esc(editing?.name || '')}" />
+                      <select id="ed-tpl-sandbox" class="select">
+                        <option value="workspace-write" ${editing?.sandbox !== 'read-only' ? 'selected' : ''}>允许改文件 (workspace-write)</option>
+                        <option value="read-only" ${editing?.sandbox === 'read-only' ? 'selected' : ''}>只读分析 (read-only)</option>
+                      </select>
+                      <textarea id="ed-tpl-prompt" class="textarea" rows="4" placeholder="固定指令与约束...">${esc(editing?.prompt || '')}</textarea>
+                      <input id="ed-tpl-verify" class="input mono" placeholder="默认验收命令（可选）" value="${esc(editing?.verifyCommand || '')}" />
+                      <div class="row" style="justify-content:flex-end">
+                        <button class="btn" data-close-tpl-editor="1">取消</button>
+                        <button class="btn-primary" data-save-tpl="1">保存</button>
+                      </div>
+                    </div>
+                  </div>
+                `;
+              })()
+            : ''
+        }
+        <div class="stack-sm">
+          ${
+            active.templates.length === 0
+              ? `<div class="empty-box">此套装暂无模板</div>`
+              : active.templates
+                  .map(
+                    (t) => `
+              <div class="card">
+                <div class="card-body" style="gap:4px">
+                  <div class="row-between">
+                    <span style="font-weight:600;font-size:12px" class="truncate">${esc(t.name)}</span>
+                    <div class="row shrink-0">
+                      <button class="link-btn" data-apply-tpl="${esc(t.id)}">套用</button>
+                      <button class="btn-ghost" data-open-tpl-editor="${esc(t.id)}" style="font-size:11px">改</button>
+                      <button class="btn-ghost" data-delete-tpl="${esc(t.id)}" style="font-size:11px;color:var(--text-danger)">删</button>
+                    </div>
+                  </div>
+                  <div style="font-size:11px;color:var(--text-secondary)" class="truncate">${esc(t.prompt)}</div>
+                  ${t.verifyCommand ? `<div class="mono truncate" style="font-size:11px;color:var(--text-tertiary)">验收: ${esc(t.verifyCommand)}</div>` : ''}
+                </div>
+              </div>
+            `,
+                  )
+                  .join('')
+          }
+        </div>
+      `
+          : ''
+      }
+    `;
+  } else {
+    const s = snap?.settings;
+    const bin = snap?.codexBinary;
+    const hourly = snap?.hourlyCounter;
+    if (!s || !bin || !hourly) {
+      body.innerHTML = `<div class="empty-box">正在加载设置...</div>`;
+      return;
+    }
+
+    body.innerHTML = `
+      <div class="stack">
+        <div style="font-weight:600;font-size:12px">全局最大派发数量与安全限流</div>
+
+        <div class="card">
+          <div class="card-body row-between">
+            <div>
+              <div style="font-weight:500;font-size:12px">最大同时运行 Codex 数</div>
+              <div style="font-size:11px;color:var(--text-secondary)">跨项目全局生效，推荐 1</div>
+            </div>
+            <div class="row">
+              <button class="btn" data-adj-concurrent="-1">-</button>
+              <span class="mono" style="min-width:20px;text-align:center;font-weight:600">${s.maxConcurrent}</span>
+              <button class="btn" data-adj-concurrent="1">+</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="stack-sm">
+          <div style="font-size:12px;font-weight:500">超出并发上限时</div>
+          <div class="grid-2">
+            <button class="card" data-set-policy="block" style="text-align:left;padding:8px;border-color:${s.overflowPolicy === 'block' ? 'var(--border-info)' : 'var(--border-primary)'}">
+              <div style="font-weight:600;font-size:12px">严格阻止</div>
+              <div style="font-size:11px;color:var(--text-secondary)">锁定派发按钮</div>
+            </button>
+            <button class="card" data-set-policy="queue" style="text-align:left;padding:8px;border-color:${s.overflowPolicy === 'queue' ? 'var(--border-info)' : 'var(--border-primary)'}">
+              <div style="font-weight:600;font-size:12px">本地排队</div>
+              <div style="font-size:11px;color:var(--text-secondary)">释放后顺位跑</div>
+            </button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-body stack">
+            <div class="row-between">
+              <div>
+                <div style="font-weight:500;font-size:12px">同目录写保护锁</div>
+                <div style="font-size:11px;color:var(--text-secondary)">禁止同仓库并发改文件</div>
+              </div>
+              <button class="pill ${s.workspaceWriteLock ? 'pill-solid-info' : ''}" data-toggle-wslock="1">
+                ${s.workspaceWriteLock ? '已开启' : '已关闭'}
+              </button>
+            </div>
+
+            <div class="divider"></div>
+
+            <div class="row-between">
+              <div>
+                <div style="font-weight:500;font-size:12px">默认临时会话 (--ephemeral)</div>
+                <div style="font-size:11px;color:var(--text-secondary)">不写入 Codex Desktop 历史</div>
+              </div>
+              <button class="pill ${s.defaultEphemeral ? 'pill-solid-info' : ''}" data-toggle-ephemeral-def="1">
+                ${s.defaultEphemeral ? '开启' : '关闭'}
+              </button>
+            </div>
+
+            <div class="divider"></div>
+
+            <div class="row-between" style="font-size:12px">
+              <span style="color:var(--text-secondary)">单次超时上限</span>
+              <select id="set-timeout-min" class="select" style="width:auto;padding:2px 6px">
+                <option value="5" ${s.timeoutMinutes === 5 ? 'selected' : ''}>5 分钟</option>
+                <option value="10" ${s.timeoutMinutes === 10 ? 'selected' : ''}>10 分钟</option>
+                <option value="20" ${s.timeoutMinutes === 20 ? 'selected' : ''}>20 分钟</option>
+                <option value="30" ${s.timeoutMinutes === 30 ? 'selected' : ''}>30 分钟</option>
+              </select>
+            </div>
+
+            <div class="row-between" style="font-size:12px">
+              <span style="color:var(--text-secondary)">本小时本地派发计数</span>
+              <div class="row">
+                <span class="mono">${hourly.count}/${s.hourlyCap}</span>
+                <button class="link-btn" data-reset-hourly="1">重置</button>
+              </div>
+            </div>
+
+            <div class="row-between" style="font-size:12px">
+              <span style="color:var(--text-secondary)">每小时软上限</span>
+              <select id="set-hourly-cap" class="select" style="width:auto;padding:2px 6px">
+                <option value="10" ${s.hourlyCap === 10 ? 'selected' : ''}>10 次/时</option>
+                <option value="20" ${s.hourlyCap === 20 ? 'selected' : ''}>20 次/时</option>
+                <option value="40" ${s.hourlyCap === 40 ? 'selected' : ''}>40 次/时</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-body stack-sm">
+            <div class="row-between">
+              <span style="font-weight:600;font-size:12px">本地官方 Codex CLI</span>
+              <button class="link-btn" data-detect-codex="1">重新探测</button>
+            </div>
+            <div style="font-size:11px;color:${bin.found ? 'var(--text-success)' : 'var(--text-danger)'}">
+              ${bin.found ? `已就绪 · ${esc(bin.version || 'codex')} (${esc(bin.source)})` : '未检测到本地 codex 可执行文件'}
+            </div>
+            ${bin.path ? `<div class="mono truncate" style="font-size:11px;color:var(--text-secondary)" title="${esc(bin.path)}">${esc(bin.path)}</div>` : ''}
+            <div class="row" style="margin-top:4px">
+              <input id="set-codex-path" class="input mono" placeholder="留空自动探测，或填绝对路径..." value="${esc(s.codexPath)}" />
+              <button class="btn shrink-0" data-save-codex-path="1">保存</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+}
+
+// ==================== EVENT WIRING ====================
+async function openWorkspaceFile(absPath: string): Promise<void> {
+  const normalized = absPath.replace(/\\/g, '/');
+  const uri = normalized.startsWith('/') ? `file://${normalized}` : `file:///${normalized}`;
+  try {
+    await app.request(
+      {
+        method: 'com.google.antigravity/toggle-aux-pane',
+        params: { tabType: 'fileView', uri },
+      } as unknown as Parameters<typeof app.request>[0],
+      z.object({ isError: z.boolean().optional() }).passthrough(),
+    );
+  } catch {
+    showToast(`文件路径: ${absPath}`);
+  }
+}
+
+function wireEvents(): void {
+  document.getElementById('drawer-backdrop')!.addEventListener('click', closeOverlays);
+  document.getElementById('btn-toggle-left')!.addEventListener('click', toggleLeft);
+  document.getElementById('btn-close-left')!.addEventListener('click', toggleLeft);
+  document.getElementById('btn-close-right')!.addEventListener('click', () => {
+    uiState.inspectorOpen = false;
+    applyPaneClasses();
+    renderTopButtons();
+  });
+
+  document.getElementById('slot-pill-left')!.addEventListener('click', () => openInspector('settings'));
+  document.getElementById('slot-pill-top')!.addEventListener('click', () => openInspector('settings'));
+  document.getElementById('btn-left-settings')!.addEventListener('click', () => openInspector('settings'));
+  document.getElementById('composer-guard-btn')!.addEventListener('click', () => openInspector('settings'));
+  document.getElementById('toast-close')!.addEventListener('click', hideToast);
+
+  document.getElementById('btn-ins-diff')!.addEventListener('click', () => openInspector('diff', true));
+  document.getElementById('btn-ins-templates')!.addEventListener('click', () => openInspector('templates', true));
+  document.getElementById('btn-ins-settings')!.addEventListener('click', () => openInspector('settings', true));
+  document.getElementById('ins-tab-diff')!.addEventListener('click', () => openInspector('diff'));
+  document.getElementById('ins-tab-templates')!.addEventListener('click', () => openInspector('templates'));
+  document.getElementById('ins-tab-settings')!.addEventListener('click', () => openInspector('settings'));
+
+  document.getElementById('search-input')!.addEventListener('input', (e) => {
+    uiState.searchQuery = (e.target as HTMLInputElement).value;
+    renderOrcaTree();
+  });
+
+  document.getElementById('btn-new-manual')!.addEventListener('click', async () => {
+    const existingCwd = getSelectedTask()?.cwd || '';
+    const cwd = window.prompt('请输入目标项目目录绝对路径（例如 E:\\codespace\\my-app）：', existingCwd);
+    if (!cwd || !cwd.trim()) return;
+    await callAppTool('app_create_draft', {
+      cwd: cwd.trim(),
+      title: '新建 Codex 固定任务',
+      prompt: '',
+      conversation_id: uiState.currentConversationId || 'manual',
+      conversation_title: uiState.currentConversationTitle || '手动创建',
+      sandbox: 'read-only',
+    });
+  });
+
+  // Composer controls
+  document.getElementById('composer-template-select')!.addEventListener('change', async (e) => {
+    const tplId = (e.target as HTMLSelectElement).value;
+    const task = getSelectedTask();
+    if (!tplId || !task || task.status === 'working') return;
+    const tpl = getSuites()
+      .flatMap((s) => s.templates)
+      .find((t) => t.id === tplId);
+    if (!tpl) return;
+    await callAppTool('app_update_draft', {
+      task_id: task.id,
+      template_id: tpl.id,
+      template_name: tpl.name,
+      sandbox: tpl.sandbox,
+      verify_command: tpl.verifyCommand,
+      prompt: tpl.prompt,
+      ...(typeof tpl.ephemeral === 'boolean' ? { ephemeral: tpl.ephemeral } : {}),
+    });
+    showToast(`已套用模板「${tpl.name}」`);
+  });
+
+  document.getElementById('composer-perm-btn')!.addEventListener('click', async () => {
+    const task = getSelectedTask();
+    if (!task || task.status === 'working') return;
+    const next: SandboxMode = task.sandbox === 'read-only' ? 'workspace-write' : 'read-only';
+    await callAppTool('app_update_draft', { task_id: task.id, sandbox: next });
+  });
+
+  document.getElementById('composer-ephemeral-btn')!.addEventListener('click', async () => {
+    const task = getSelectedTask();
+    if (!task || task.status === 'working') return;
+    await callAppTool('app_update_draft', { task_id: task.id, ephemeral: !task.ephemeral });
+  });
+
+  document.getElementById('composer-input')!.addEventListener('input', (e) => {
+    const task = getSelectedTask();
+    if (!task) return;
+    const val = (e.target as HTMLTextAreaElement).value;
+    const isResume = task.status === 'done' && Boolean(task.codexSessionId) && !task.ephemeral;
+    if (isResume) {
+      uiState.followupDrafts[task.id] = val;
+      return;
+    }
+    task.draftPrompt = val;
+    if (uiState.draftEditTimer) clearTimeout(uiState.draftEditTimer);
+    uiState.draftEditTimer = setTimeout(() => {
+      void callAppTool('app_update_draft', { task_id: task.id, prompt: val });
+    }, 500);
+  });
+
+  document.getElementById('btn-primary-action')!.addEventListener('click', async () => {
+    const task = getSelectedTask();
+    if (!task) return;
+    if (task.status === 'working' || task.status === 'queued') {
+      await callAppTool('app_cancel_task', { task_id: task.id });
+      return;
+    }
+    const isResume = task.status === 'done' && Boolean(task.codexSessionId) && !task.ephemeral;
+    if (isResume) {
+      const followup = (uiState.followupDrafts[task.id] ?? '').trim();
+      if (!followup) {
+        showToast('请先在输入框填写 resume 返工意见');
+        return;
+      }
+      uiState.followupDrafts[task.id] = '';
+      await callAppTool('app_dispatch_task', { task_id: task.id, followup_prompt: followup });
+    } else {
+      // Flush latest prompt before dispatching
+      const ta = document.getElementById('composer-input') as HTMLTextAreaElement;
+      if (ta.value !== task.draftPrompt) {
+        await callAppTool('app_update_draft', { task_id: task.id, prompt: ta.value });
+      }
+      await callAppTool('app_dispatch_task', { task_id: task.id });
+    }
+  });
+
+  document.getElementById('btn-handoff')!.addEventListener('click', async () => {
+    const task = getSelectedTask();
+    if (!task) return;
+    if (
+      uiState.currentConversationId &&
+      task.conversationId !== 'manual' &&
+      task.conversationId !== uiState.currentConversationId
+    ) {
+      showToast(
+        `防串台提醒：该任务来自「${task.conversationTitle} (#${task.conversationId.slice(-4)})」，请切回原会话再回传。`,
+      );
+      return;
+    }
+    try {
+      await app.sendMessage({
+        role: 'user',
+        content: [
+          {
+            type: 'text',
+            text: `Codex Bridge 任务已完成（task_id: ${task.id}，项目：${task.project}，改动 ${task.files.length} 个文件）。请调用 get_codex_task 审查这次改动并告诉我结论。`,
+          },
+        ],
+      });
+      showToast('已发回当前 Antigravity 对话请求审查');
+    } catch (err) {
+      showToast(`无法发送消息: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  });
+
+  // Delegated click handlers for dynamic trees, stream, and inspector
+  document.getElementById('orca-tree')!.addEventListener('click', async (e) => {
+    const target = (e.target as HTMLElement).closest('button');
+    if (!target) return;
+    if (target.dataset.selectTask) {
+      uiState.selectedTaskId = target.dataset.selectTask;
+      if (uiState.viewportMode === 'narrow') uiState.leftOpen = false;
+      renderAll();
+    } else if (target.dataset.toggleProj) {
+      const p = target.dataset.toggleProj;
+      uiState.collapsedProjects[p] = !uiState.collapsedProjects[p];
+      renderOrcaTree();
+    } else if (target.dataset.addProjCwd) {
+      await callAppTool('app_create_draft', {
+        cwd: target.dataset.addProjCwd,
+        title: '新建固定任务草稿',
+        prompt: '',
+        conversation_id: uiState.currentConversationId || 'manual',
+        conversation_title: uiState.currentConversationTitle || '手动创建',
+        sandbox: 'read-only',
+      });
+    }
+  });
+
+  document.getElementById('timeline-stream')!.addEventListener('click', async (e) => {
+    const target = (e.target as HTMLElement).closest('button');
+    if (!target) return;
+    if (target.dataset.toggleLog) {
+      const id = target.dataset.toggleLog;
+      uiState.expandedLogs[id] = !uiState.expandedLogs[id];
+      renderStage();
+    } else if (target.dataset.openDiff) {
+      openInspector('diff');
+    } else if (target.dataset.cancelTask) {
+      await callAppTool('app_cancel_task', { task_id: target.dataset.cancelTask });
+    } else if (target.dataset.deleteTask) {
+      await callAppTool('app_delete_task', { task_id: target.dataset.deleteTask });
+    }
+  });
+
+  document.getElementById('inspector-body')!.addEventListener('click', async (e) => {
+    const target = (e.target as HTMLElement).closest('button');
+    if (!target) return;
+
+    if (target.dataset.openFile) {
+      await openWorkspaceFile(target.dataset.openFile);
+      return;
+    }
+
+    // Templates actions
+    if (target.dataset.toggleNewSuite) {
+      uiState.showNewSuite = !uiState.showNewSuite;
+      renderInspector();
+    } else if (target.dataset.createSuite) {
+      const inp = document.getElementById('new-suite-name') as HTMLInputElement | null;
+      const name = inp?.value.trim();
+      if (!name) return;
+      const next: TemplateSuite[] = [
+        ...getSuites(),
+        { id: `suite_${Date.now()}`, name, templates: [] },
+      ];
+      uiState.activeSuiteId = next[next.length - 1].id;
+      uiState.showNewSuite = false;
+      await callAppTool('app_save_suites', { suites: next });
+    } else if (target.dataset.selectSuite) {
+      uiState.activeSuiteId = target.dataset.selectSuite;
+      uiState.editingTemplateId = null;
+      renderInspector();
+    } else if (target.dataset.deleteSuite) {
+      const suites = getSuites().filter((s) => s.id !== target.dataset.deleteSuite);
+      if (suites.length === 0) return;
+      uiState.activeSuiteId = suites[0].id;
+      await callAppTool('app_save_suites', { suites });
+    } else if (target.dataset.openTplEditor) {
+      uiState.editingTemplateId = target.dataset.openTplEditor;
+      renderInspector();
+    } else if (target.dataset.closeTplEditor) {
+      uiState.editingTemplateId = null;
+      renderInspector();
+    } else if (target.dataset.saveTpl) {
+      const name = (document.getElementById('ed-tpl-name') as HTMLInputElement)?.value.trim();
+      const sandbox = (document.getElementById('ed-tpl-sandbox') as HTMLSelectElement)
+        ?.value as SandboxMode;
+      const prompt = (document.getElementById('ed-tpl-prompt') as HTMLTextAreaElement)?.value.trim();
+      const verifyCommand = (
+        document.getElementById('ed-tpl-verify') as HTMLInputElement
+      )?.value.trim();
+      if (!name || !prompt) {
+        showToast('模板名称和指令内容不能为空');
+        return;
+      }
+      const suites = structuredClone(getSuites());
+      const active = suites.find((s) => s.id === uiState.activeSuiteId);
+      if (!active) return;
+      if (uiState.editingTemplateId === '__new__') {
+        active.templates.push({
+          id: `tpl_${Date.now()}`,
+          name,
+          sandbox,
+          prompt,
+          verifyCommand,
+        });
+      } else {
+        const idx = active.templates.findIndex((t) => t.id === uiState.editingTemplateId);
+        if (idx >= 0) {
+          active.templates[idx] = {
+            ...active.templates[idx],
+            name,
+            sandbox,
+            prompt,
+            verifyCommand,
+          };
+        }
+      }
+      uiState.editingTemplateId = null;
+      await callAppTool('app_save_suites', { suites });
+      showToast(`已保存模板「${name}」`);
+    } else if (target.dataset.deleteTpl) {
+      const suites = structuredClone(getSuites());
+      const active = suites.find((s) => s.id === uiState.activeSuiteId);
+      if (!active) return;
+      active.templates = active.templates.filter((t) => t.id !== target.dataset.deleteTpl);
+      await callAppTool('app_save_suites', { suites });
+    } else if (target.dataset.applyTpl) {
+      const task = getSelectedTask();
+      const tpl = getActiveSuite()?.templates.find((t) => t.id === target.dataset.applyTpl);
+      if (!task || !tpl) return;
+      await callAppTool('app_update_draft', {
+        task_id: task.id,
+        template_id: tpl.id,
+        template_name: tpl.name,
+        sandbox: tpl.sandbox,
+        verify_command: tpl.verifyCommand,
+        prompt: tpl.prompt,
+      });
+      if (uiState.viewportMode !== 'wide') uiState.inspectorOpen = false;
+      renderAll();
+      showToast(`已套用模板「${tpl.name}」`);
+    }
+
+    // Settings actions
+    const curSettings = uiState.snapshot?.settings;
+    if (!curSettings) return;
+    if (target.dataset.adjConcurrent) {
+      const delta = Number(target.dataset.adjConcurrent);
+      const next = Math.max(1, Math.min(5, curSettings.maxConcurrent + delta));
+      await callAppTool('app_save_settings', { settings: { maxConcurrent: next } as Partial<BridgeSettings> });
+    } else if (target.dataset.setPolicy) {
+      await callAppTool('app_save_settings', {
+        settings: { overflowPolicy: target.dataset.setPolicy },
+      });
+    } else if (target.dataset.toggleWslock) {
+      await callAppTool('app_save_settings', {
+        settings: { workspaceWriteLock: !curSettings.workspaceWriteLock },
+      });
+    } else if (target.dataset.toggleEphemeralDef) {
+      await callAppTool('app_save_settings', {
+        settings: { defaultEphemeral: !curSettings.defaultEphemeral },
+      });
+    } else if (target.dataset.resetHourly) {
+      await callAppTool('app_reset_hourly', {});
+      showToast('已重置本小时本地计数');
+    } else if (target.dataset.detectCodex) {
+      await callAppTool('app_detect_codex', {});
+      showToast('已重新探测本地 Codex CLI');
+    } else if (target.dataset.saveCodexPath) {
+      const p = (document.getElementById('set-codex-path') as HTMLInputElement)?.value.trim() ?? '';
+      await callAppTool('app_save_settings', { settings: { codexPath: p } });
+      showToast('已保存 Codex 路径并重新探测');
+    }
+  });
+
+  document.getElementById('inspector-body')!.addEventListener('change', async (e) => {
+    const el = e.target as HTMLSelectElement;
+    if (el.id === 'set-timeout-min') {
+      await callAppTool('app_save_settings', {
+        settings: { timeoutMinutes: Number(el.value) },
+      });
+    } else if (el.id === 'set-hourly-cap') {
+      await callAppTool('app_save_settings', {
+        settings: { hourlyCap: Number(el.value) },
+      });
+    }
+  });
+}
+
+// ==================== BOOTSTRAP ====================
+app.ontoolresult = (result) => {
+  const payload = (result?.structuredContent ?? null) as ToolStructuredPayload | null;
+  if (payload) applyPayload(payload);
+};
+
+app.onhostcontextchanged = (ctx) => {
+  if (ctx.theme) applyDocumentTheme(ctx.theme);
+  if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+};
+
+async function init(): Promise<void> {
+  wireEvents();
+
+  const ro = new ResizeObserver(() => {
+    syncViewport(false);
+    renderConcurrencyPills();
+    renderTopButtons();
+  });
+  ro.observe(document.getElementById('app-shell')!);
+  syncViewport(true);
+
+  await app.connect();
+  const ctx = app.getHostContext();
+  if (ctx?.theme) applyDocumentTheme(ctx.theme);
+  if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+
+  const caps = app.getHostCapabilities();
+  uiState.canSendMessage = Boolean(caps?.message);
+
+  if (!uiState.snapshot) {
+    await callAppTool('app_get_state', {});
+  } else {
+    renderAll();
+  }
+}
+
+void init();

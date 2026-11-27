@@ -1,0 +1,23 @@
+{
+  "name": "antigravity-codex-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Orca-style Antigravity MCP App plugin for orchestrating local official Codex CLI tasks with manual approval, multi-set templates, cross-project session attribution, and global concurrency limits.",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "install-plugin": "node scripts/build.mjs && node scripts/install-plugin.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test tests/*.test.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.1",
+    "@modelcontextprotocol/sdk": "^1.12.1",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "esbuild": "^0.25.4",
+    "typescript": "^5.8.3"
+  }
+}

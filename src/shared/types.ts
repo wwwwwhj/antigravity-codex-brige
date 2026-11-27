@@ -1,0 +1,113 @@
+export type SandboxMode = 'read-only' | 'workspace-write';
+
+export type TaskStatus =
+  | 'waiting_approval'
+  | 'queued'
+  | 'working'
+  | 'done'
+  | 'failed'
+  | 'aborted';
+
+export type OverflowPolicy = 'block' | 'queue';
+
+export interface DiffFileEntry {
+  path: string;
+  absPath: string;
+  status: string;
+  additions: number;
+  deletions: number;
+  diff: string;
+}
+
+export interface VerifyResult {
+  command: string;
+  passed: boolean;
+  exitCode: number | null;
+  output: string;
+  durationMs: number;
+}
+
+export interface TaskEvent {
+  id: string;
+  kind: 'spec' | 'followup' | 'codex' | 'error' | 'system';
+  timestamp: string;
+  text: string;
+  sessionId?: string;
+}
+
+export interface BridgeTask {
+  id: string;
+  conversationId: string;
+  conversationTitle: string;
+  project: string;
+  cwd: string;
+  branch: string;
+  templateId: string;
+  templateName: string;
+  title: string;
+  draftPrompt: string;
+  verifyCommand: string;
+  sandbox: SandboxMode;
+  ephemeral: boolean;
+  codexSessionId: string | null;
+  status: TaskStatus;
+  createdAt: string;
+  updatedAt: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+  elapsedMs: number;
+  events: TaskEvent[];
+  logs: string;
+  lastMessage: string;
+  errorMessage: string | null;
+  verifyResult: VerifyResult | null;
+  files: DiffFileEntry[];
+}
+
+export interface InstructionTemplate {
+  id: string;
+  name: string;
+  sandbox: SandboxMode;
+  verifyCommand: string;
+  prompt: string;
+  ephemeral?: boolean;
+}
+
+export interface TemplateSuite {
+  id: string;
+  name: string;
+  templates: InstructionTemplate[];
+}
+
+export interface BridgeSettings {
+  maxConcurrent: number;
+  overflowPolicy: OverflowPolicy;
+  workspaceWriteLock: boolean;
+  timeoutMinutes: number;
+  hourlyCap: number;
+  defaultEphemeral: boolean;
+  codexPath: string;
+}
+
+export interface HourlyCounterState {
+  windowStartIso: string;
+  count: number;
+}
+
+export interface CodexBinaryInfo {
+  found: boolean;
+  path: string | null;
+  source: 'custom' | 'path' | 'codex-desktop' | 'missing';
+  version: string | null;
+}
+
+export interface BridgeSnapshot {
+  tasks: BridgeTask[];
+  suites: TemplateSuite[];
+  settings: BridgeSettings;
+  hourlyCounter: HourlyCounterState;
+  codexBinary: CodexBinaryInfo;
+  runningCount: number;
+  queuedCount: number;
+  serverTime: string;
+}
