@@ -3,7 +3,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
-import { buildCodexArgs, parseCodexJsonlLine } from '../src/server/codex-runner.ts';
+import {
+  buildCodexArgs,
+  findNewestCodexInDir,
+  parseCodexJsonlLine,
+} from '../src/server/codex-runner.ts';
 import type {
   AgentRunner,
   RunnerExecutionOptions,
@@ -194,6 +198,23 @@ describe('Codex JSONL parser and CLI arg builder', () => {
       'thr_456',
       '-',
     ]);
+  });
+
+  it('prefers the newest versioned Codex Desktop binary in bin subdirectories', () => {
+    const binDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-bin-'));
+    try {
+      const legacy = path.join(binDir, 'codex.exe');
+      const newerDir = path.join(binDir, '05cc0fd428644ef6');
+      const newer = path.join(newerDir, 'codex.exe');
+      fs.mkdirSync(newerDir, { recursive: true });
+      fs.writeFileSync(legacy, 'old');
+      fs.writeFileSync(newer, 'new');
+      fs.utimesSync(legacy, new Date('2026-05-09T00:00:00Z'), new Date('2026-05-09T00:00:00Z'));
+      fs.utimesSync(newer, new Date('2026-11-25T00:00:00Z'), new Date('2026-11-25T00:00:00Z'));
+      assert.equal(findNewestCodexInDir(binDir, 'codex.exe'), newer);
+    } finally {
+      fs.rmSync(binDir, { recursive: true, force: true });
+    }
   });
 });
 

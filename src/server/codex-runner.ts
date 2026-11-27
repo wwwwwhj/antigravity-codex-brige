@@ -213,18 +213,48 @@ function findInPath(): string | null {
   }
 }
 
-function findBundledDesktopBinary(): string | null {
-  const candidates: string[] = [];
-  if (process.platform === 'win32') {
-    const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
-    candidates.push(path.join(localAppData, 'OpenAI', 'Codex', 'bin', 'codex.exe'));
-  } else if (process.platform === 'darwin') {
-    candidates.push('/Applications/Codex.app/Contents/Resources/codex');
-    candidates.push(path.join(os.homedir(), 'Applications', 'Codex.app', 'Contents', 'Resources', 'codex'));
+export function findNewestCodexInDir(binDir: string, exeName = 'codex.exe'): string | null {
+  if (!fs.existsSync(binDir)) return null;
+  const found: Array<{ file: string; mtimeMs: number }> = [];
+  const pushIfFile = (file: string) => {
+    try {
+      const st = fs.statSync(file);
+      if (st.isFile()) found.push({ file, mtimeMs: st.mtimeMs });
+    } catch {
+      // ignore unreadable entry
+    }
+  };
+
+  pushIfFile(path.join(binDir, exeName));
+  try {
+    for (const entry of fs.readdirSync(binDir, { withFileTypes: true })) {
+      if (entry.isDirectory()) {
+        pushIfFile(path.join(binDir, entry.name, exeName));
+      }
+    }
+  } catch {
+    // ignore readdir failure
   }
 
-  for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) return candidate;
+  if (found.length === 0) return null;
+  found.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return found[0].file;
+}
+
+function findBundledDesktopBinary(): string | null {
+  if (process.platform === 'win32') {
+    const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+    const binDir = path.join(localAppData, 'OpenAI', 'Codex', 'bin');
+    return findNewestCodexInDir(binDir, 'codex.exe');
+  }
+  if (process.platform === 'darwin') {
+    const candidates = [
+      '/Applications/Codex.app/Contents/Resources/codex',
+      path.join(os.homedir(), 'Applications', 'Codex.app', 'Contents', 'Resources', 'codex'),
+    ];
+    for (const candidate of candidates) {
+      if (fs.existsSync(candidate)) return candidate;
+    }
   }
   return null;
 }
