@@ -38,7 +38,7 @@ const htmlTemplate = fs.readFileSync(path.join(root, 'src', 'ui', 'index.html'),
 const safeJs = jsBundle.replace(/<\/script>/gi, '<\\/script>');
 const finalHtml = htmlTemplate.replace(
   '<!-- SCRIPT_PLACEHOLDER -->',
-  `<script>\n${safeJs}\n</script>`,
+  () => `<script>\n${safeJs}\n</script>`,
 );
 
 fs.writeFileSync(path.join(distDir, 'app.html'), finalHtml, 'utf8');
