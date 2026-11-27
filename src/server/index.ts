@@ -244,6 +244,8 @@ const TOOLS = [
       properties: {
         task_id: { type: 'string' },
         followup_prompt: { type: 'string' },
+        approved_command: { type: 'string' },
+        approved_cwd: { type: 'string' },
       },
     },
     _meta: { ui: { visibility: ['app'] } },
@@ -497,7 +499,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     }
 
     case 'app_delete_task': {
-      scheduler.deleteTask(String(args.task_id || ''));
+      if (!scheduler.deleteTask(String(args.task_id || ''))) throw new Error('任务不存在或仍在执行，请刷新后重试');
       return snapshotResult('deleted');
     }
 
@@ -505,6 +507,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       const res = scheduler.dispatchTask(
         String(args.task_id || ''),
         typeof args.followup_prompt === 'string' ? args.followup_prompt : undefined,
+        typeof args.approved_command === 'string' ? args.approved_command : undefined,
+        typeof args.approved_cwd === 'string' ? args.approved_cwd : undefined,
       );
       return snapshotResult(res.message, { dispatch: res });
     }

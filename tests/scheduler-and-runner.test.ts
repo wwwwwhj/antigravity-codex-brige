@@ -231,7 +231,19 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
       workspaceWriteLock: true,
     });
 
-    const t1 = await scheduler.pushDraft({
+    fs.mkdirSync(path.join(repoA, '.git'));
+    const nested = path.join(repoA, 'src');
+    fs.mkdirSync(nested);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const git = new FakeGitHelper();
+    git.runVerifyCommand = async (_cwd, command) => {
+      await gate;
+      return { command, passed: true, exitCode: 0, output: 'ok', durationMs: 1 };
+    };
+    const guarded = new BridgeScheduler(store, runner, git);
+    const t1 = await guarded.pushDraft({
+      verifyCommand: 'npm test',
       title: 'Write 1',
       prompt: 'Edit 1',
       cwd: repoA,
@@ -242,17 +254,24 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     const t2 = await scheduler.pushDraft({
       title: 'Write 2',
       prompt: 'Edit 2',
-      cwd: repoA,
+      cwd: nested,
       conversationId: 'conv_2',
       conversationTitle: 'Conv 2',
       sandbox: 'workspace-write',
     });
 
-    assert.equal(scheduler.dispatchTask(t1.id).status, 'started');
-    const blocked = scheduler.dispatchTask(t2.id);
+    assert.equal(guarded.dispatchTask(t1.id).status, 'blocked');
+    assert.equal(guarded.dispatchTask(t1.id, undefined, 'npm test', repoA).status, 'started');
+    runner.runs[0].finish({});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(guarded.deleteTask(t1.id), false);
+    const blocked = guarded.dispatchTask(t2.id);
     assert.equal(blocked.ok, false);
     assert.equal(blocked.status, 'blocked');
     assert.match(blocked.message, /同目录写保护/);
+    release();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(guarded.dispatchTask(t2.id).status, 'started');
   });
 
   it('enforces local hourly soft cap', async () => {

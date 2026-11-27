@@ -53,7 +53,15 @@ export interface DispatchResponse {
 }
 
 function normalizeCwdKey(cwd: string): string {
-  const resolved = path.resolve(cwd);
+  let resolved = fs.existsSync(cwd) ? fs.realpathSync.native(cwd) : path.resolve(cwd);
+  // Linked worktrees use a .git file and keep independent locks.
+  for (let dir = resolved; ; dir = path.dirname(dir)) {
+    if (fs.existsSync(path.join(dir, '.git'))) {
+      resolved = dir;
+      break;
+    }
+    if (dir === path.dirname(dir)) break;
+  }
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
@@ -162,8 +170,8 @@ export class BridgeScheduler {
     if (!task) {
       throw new Error(`Task not found: ${input.taskId}`);
     }
-    if (task.status === 'working') {
-      throw new Error('任务正在执行中，无法修改草稿');
+    if (task.status === 'working' || task.status === 'queued') {
+      throw new Error('请先取消执行或排队，再修改草稿');
     }
 
     if (typeof input.title === 'string') task.title = input.title;
@@ -178,6 +186,7 @@ export class BridgeScheduler {
     if (typeof input.cwd === 'string' && input.cwd.trim()) {
       const resolvedCwd = path.resolve(input.cwd.trim());
       const repo = await this.git.inspectRepoMeta(resolvedCwd);
+      if (this.store.getTask(task.id) !== task || ['working', 'queued'].includes(task.status)) throw new Error('任务状态已改变，请刷新');
       task.cwd = resolvedCwd;
       task.project = repo.project;
       task.branch = repo.branch;
@@ -191,7 +200,7 @@ export class BridgeScheduler {
     const task = this.store.getTask(taskId);
     if (!task) return false;
     if (task.status === 'working') {
-      this.cancelTask(taskId);
+      return false;
     } else if (task.status === 'queued') {
       this.removeFromQueue(taskId);
     }
@@ -212,12 +221,12 @@ export class BridgeScheduler {
 
     const workingTasks = this.store.getTasks().filter((t) => t.status === 'working');
 
-    if (settings.workspaceWriteLock && task.sandbox === 'workspace-write') {
+    if (settings.workspaceWriteLock && (task.sandbox === 'workspace-write' || task.verifyCommand)) {
       const targetKey = normalizeCwdKey(task.cwd);
       const conflict = workingTasks.find(
         (w) =>
           w.id !== task.id &&
-          w.sandbox === 'workspace-write' &&
+          (w.sandbox === 'workspace-write' || Boolean(w.verifyCommand)) &&
           normalizeCwdKey(w.cwd) === targetKey,
       );
       if (conflict) {
@@ -241,7 +250,7 @@ export class BridgeScheduler {
     return { blocked: false, canQueue: false, reason: '' };
   }
 
-  dispatchTask(taskId: string, followupPrompt?: string): DispatchResponse {
+  dispatchTask(taskId: string, followupPrompt?: string, approvedCommand?: string, approvedCwd?: string): DispatchResponse {
     const task = this.store.getTask(taskId);
     if (!task) {
       return { ok: false, status: 'error', message: `未找到任务: ${taskId}` };
@@ -256,6 +265,10 @@ export class BridgeScheduler {
         message: `工作目录不存在: ${task.cwd}`,
         task,
       };
+    }
+
+    if (task.verifyCommand && (approvedCommand !== task.verifyCommand || approvedCwd !== task.cwd)) {
+      return { ok: false, status: 'blocked', message: '请确认在宿主机执行的验收命令及目录', task };
     }
 
     const isResume = Boolean(followupPrompt && followupPrompt.trim() && task.codexSessionId);
@@ -405,14 +418,10 @@ export class BridgeScheduler {
       if (res.sessionId) current.codexSessionId = res.sessionId;
       current.lastMessage = res.lastMessage || current.lastMessage;
       current.errorMessage = res.errorMessage;
-      current.finishedAt = endTime;
-      current.updatedAt = endTime;
-      current.elapsedMs = current.startedAt
-        ? Math.max(0, Date.parse(endTime) - Date.parse(current.startedAt))
-        : 0;
+      let status: BridgeTask['status'];
 
       if (res.aborted) {
-        current.status = 'aborted';
+        status = 'aborted';
         current.events.push({
           id: `ev_${Date.now()}_abort`,
           kind: 'system',
@@ -420,7 +429,7 @@ export class BridgeScheduler {
           text: '已手动中止 Codex 进程。',
         });
       } else if (res.success) {
-        current.status = 'done';
+        status = 'done';
         current.events.push({
           id: `ev_${Date.now()}_done`,
           kind: 'codex',
@@ -449,7 +458,7 @@ export class BridgeScheduler {
           );
         }
       } else {
-        current.status = 'failed';
+        status = 'failed';
         current.events.push({
           id: `ev_${Date.now()}_err`,
           kind: 'error',
@@ -463,6 +472,10 @@ export class BridgeScheduler {
         }
       }
 
+      current.status = status;
+      current.finishedAt = new Date().toISOString();
+      current.updatedAt = current.finishedAt;
+      current.elapsedMs = Date.now() - Date.parse(current.startedAt!);
       this.store.upsertTask(current);
       this.pumpQueue();
     });

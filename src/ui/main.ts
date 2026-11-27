@@ -1064,6 +1064,18 @@ function wireEvents(): void {
       await callAppTool('app_cancel_task', { task_id: task.id });
       return;
     }
+    const approval = { approved_command: task.verifyCommand, approved_cwd: task.cwd };
+    if (task.verifyCommand) {
+      const dialog = document.createElement('dialog');
+      dialog.innerHTML = '<p>验收命令将在宿主机以当前用户权限运行，可修改沙箱外的文件。</p><pre></pre><form method="dialog"><button autofocus>取消</button> <button value="approve">允许并派发</button></form>';
+      dialog.querySelector('pre')!.textContent = task.cwd + '\n' + task.verifyCommand;
+      document.body.append(dialog);
+      const closed = new Promise<void>(resolve => dialog.addEventListener('close', () => resolve(), { once: true }));
+      dialog.showModal();
+      await closed;
+      dialog.remove();
+      if (dialog.returnValue !== 'approve') return;
+    }
     const isResume = task.status === 'done' && Boolean(task.codexSessionId) && !task.ephemeral;
     if (isResume) {
       const followup = (uiState.followupDrafts[task.id] ?? '').trim();
@@ -1072,14 +1084,14 @@ function wireEvents(): void {
         return;
       }
       uiState.followupDrafts[task.id] = '';
-      await callAppTool('app_dispatch_task', { task_id: task.id, followup_prompt: followup });
+      await callAppTool('app_dispatch_task', { task_id: task.id, ...approval, followup_prompt: followup });
     } else {
       // Flush latest prompt before dispatching
       const ta = document.getElementById('composer-input') as HTMLTextAreaElement;
       if (ta.value !== task.draftPrompt) {
         await callAppTool('app_update_draft', { task_id: task.id, prompt: ta.value });
       }
-      await callAppTool('app_dispatch_task', { task_id: task.id });
+      await callAppTool('app_dispatch_task', { task_id: task.id, ...approval });
     }
   });
 
