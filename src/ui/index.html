@@ -331,6 +331,7 @@
       border-radius: 10px;
       overflow: hidden;
     }
+    .stream > .card { flex-shrink: 0; }
     .card-head {
       padding: 7px 10px;
       border-bottom: 1px solid var(--border-secondary);
@@ -364,6 +365,14 @@
       overflow-x: auto;
       white-space: pre;
       max-height: 220px;
+    }
+    .execution-log {
+      min-width: 0;
+      border-top: 1px solid var(--border-secondary);
+    }
+    .execution-log > summary {
+      padding: 6px 0;
+      cursor: pointer;
     }
     .banner {
       padding: 8px 10px;
@@ -594,9 +603,8 @@
               <select id="composer-model-select" class="select mono" style="width:auto;max-width:138px;padding:2px 6px" title="指定 Codex 模型（留空跟随 ~/.codex/config.toml）"></select>
               <select id="composer-effort-select" class="select mono" style="width:auto;max-width:96px;padding:2px 6px" title="指定思考强度 (model_reasoning_effort)"></select>
               <button id="composer-perm-btn" class="btn" style="padding:2px 7px"></button>
-              <button id="composer-ephemeral-btn" class="btn" style="padding:2px 7px" title="切换是否写入 Codex Desktop 历史"></button>
+              <button id="composer-ephemeral-btn" class="btn" style="padding:2px 7px" title="仅控制 Codex 历史；Bridge 仍保留本地任务与日志"></button>
             </div>
-            <span id="composer-mode-badge" class="pill mono"></span>
           </div>
 
           <textarea id="composer-input" class="composer-textarea" rows="3" placeholder="微调指令后点击确认派发..."></textarea>

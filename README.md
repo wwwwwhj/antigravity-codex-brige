@@ -14,7 +14,8 @@ An Orca-style **Antigravity MCP App Plugin** for orchestrating your local offici
   - Overflow policy (`block` or local FIFO `queue`).
   - Per-workspace write lock (prevents two write tasks from modifying the same repo concurrently).
   - Local timeout & hourly soft cap (zero external billing/quota API calls).
-- **Zero Credential Proxying**: Invokes your official local `codex.exe` (`codex exec --json` / `codex exec resume`), automatically detecting `PATH` or Codex Desktop's bundled `%LOCALAPPDATA%\OpenAI\Codex\bin\codex.exe`.
+- **Zero Credential Proxying**: Invokes your official local `codex.exe` (`codex exec --json`), automatically detecting `PATH` or Codex Desktop's bundled `%LOCALAPPDATA%\OpenAI\Codex\bin\codex.exe`.
+- **Independent Runs**: Every dispatch starts a new Codex session with the full task prompt. Re-dispatching does not inherit conversation context or undo changes already in the workspace.
 
 ## Development & Installation
 
@@ -34,7 +35,7 @@ If startup reports `Failed to load bridge data`, back up the named JSON file, re
 
 ## Architecture
 
-- `src/server/codex-runner.ts` — `AgentRunner` interface + `CodexCliRunner` (V1 using `codex exec --json`, `resume`, `-o`, stdin prompt; extensible to `codex app-server` or ACP in V2).
+- `src/server/codex-runner.ts` — `AgentRunner` interface + `CodexCliRunner` (`codex exec --json`, `-o`, stdin prompt).
 - `src/server/scheduler.ts` — Global concurrency cap, queue pump, workspace write lock, and verification runner.
 - `src/server/git-utils.ts` — Local `git status` / `git diff` collector and verification command runner.
 - `src/server/store.ts` — Atomic JSON persistence in `${PLUGIN_DATA}`.

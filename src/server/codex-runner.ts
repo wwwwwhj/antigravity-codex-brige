@@ -29,7 +29,6 @@ export interface RunnerExecutionOptions {
   model?: string;
   reasoningEffort?: ReasoningEffort;
   ephemeral: boolean;
-  resumeSessionId?: string | null;
   timeoutMs: number;
   postTurnGraceMs?: number;
   exitCloseGraceMs?: number;
@@ -163,26 +162,9 @@ export function buildCodexArgs(params: {
   reasoningEffort?: ReasoningEffort;
   ephemeral: boolean;
   outputFile: string;
-  resumeSessionId?: string | null;
 }): string[] {
   const model = (params.model || '').trim();
   const effort = params.reasoningEffort || '';
-
-  if (params.resumeSessionId) {
-    const args = [
-      'exec',
-      'resume',
-      '--json',
-      '--skip-git-repo-check',
-      '-o',
-      params.outputFile,
-    ];
-    if (model) args.push('-m', model);
-    if (effort) args.push('-c', `model_reasoning_effort=${effort}`);
-    if (params.ephemeral) args.push('--ephemeral');
-    args.push(params.resumeSessionId, '-');
-    return args;
-  }
 
   const args = [
     'exec',
@@ -334,7 +316,7 @@ export class CodexCliRunner implements AgentRunner {
           exitCode: null,
           exitSignal: null,
           cleanExit: false,
-          sessionId: options.resumeSessionId ?? null,
+          sessionId: null,
           lastMessage: '',
           errorMessage:
             '未找到本机官方 codex 可执行文件。请在「设置」中指定 codex.exe 路径，或安装官方 Codex CLI / Codex Desktop。',
@@ -354,7 +336,6 @@ export class CodexCliRunner implements AgentRunner {
       reasoningEffort: options.reasoningEffort,
       ephemeral: options.ephemeral,
       outputFile,
-      resumeSessionId: options.resumeSessionId,
     });
 
     const postTurnGraceMs = options.postTurnGraceMs ?? DEFAULT_POST_TURN_GRACE_MS;
@@ -388,7 +369,7 @@ export class CodexCliRunner implements AgentRunner {
           exitCode: null,
           exitSignal: null,
           cleanExit: false,
-          sessionId: options.resumeSessionId ?? null,
+          sessionId: null,
           lastMessage: '',
           errorMessage: `启动 Codex CLI 失败: ${err instanceof Error ? err.message : String(err)}`,
         });
@@ -400,7 +381,7 @@ export class CodexCliRunner implements AgentRunner {
       options.onActivity?.(new Date().toISOString(), 'running');
       options.onLogLine?.(`[process.spawn] pid=${childPid ?? 'unknown'}`);
 
-      let sessionId: string | null = options.resumeSessionId ?? null;
+      let sessionId: string | null = null;
       let lastAgentMessage = '';
       let failedMessage: string | null = null;
       let stdoutBuf = '';

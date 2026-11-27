@@ -358,14 +358,13 @@ const TOOLS = [
   {
     name: 'app_dispatch_approved_task',
     title: 'Dispatch Task to Codex',
-    description: 'Internal UI tool triggered only by explicit user button click to launch or resume Codex CLI.',
+    description: 'Internal UI tool triggered only by explicit user button click to start a new Codex CLI run.',
     inputSchema: {
       type: 'object',
-      required: ['task_id'],
+      required: ['task_id', 'draft_prompt'],
       properties: {
         task_id: { type: 'string' },
         draft_prompt: { type: 'string' },
-        followup_prompt: { type: 'string' },
         approved_command: { type: 'string' },
         approved_cwd: { type: 'string' },
       },
@@ -650,18 +649,14 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     }
 
     case 'app_dispatch_approved_task': {
-      const draftPrompt = typeof args.draft_prompt === 'string' ? args.draft_prompt : undefined;
-      const followupPrompt = typeof args.followup_prompt === 'string' ? args.followup_prompt : undefined;
-      if ((draftPrompt === undefined) === (followupPrompt === undefined)) {
-        throw new Error('派发时必须提供本次确认的固定指令或返工指令');
+      if (typeof args.draft_prompt !== 'string') {
+        throw new Error('派发时必须提供本次确认的完整指令');
       }
-      const res = scheduler.dispatchTask(
-        String(args.task_id || ''),
-        followupPrompt,
-        typeof args.approved_command === 'string' ? args.approved_command : undefined,
-        typeof args.approved_cwd === 'string' ? args.approved_cwd : undefined,
-        draftPrompt,
-      );
+      const res = scheduler.dispatchTask(String(args.task_id || ''), {
+        draftPrompt: args.draft_prompt,
+        approvedCommand: typeof args.approved_command === 'string' ? args.approved_command : undefined,
+        approvedCwd: typeof args.approved_cwd === 'string' ? args.approved_cwd : undefined,
+      });
       return snapshotResult(res.message, { dispatch: res });
     }
 

@@ -49,7 +49,7 @@ export interface VerifyResult {
 
 export interface TaskEvent {
   id: string;
-  kind: 'spec' | 'followup' | 'codex' | 'error' | 'system';
+  kind: 'spec' | 'followup' | 'run' | 'codex' | 'error' | 'system';
   timestamp: string;
   text: string;
   sessionId?: string;

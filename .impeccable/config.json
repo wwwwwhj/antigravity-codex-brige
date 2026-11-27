@@ -1,0 +1,17 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "cramped-padding",
+        "value": "*",
+        "files": [
+          "src/ui/index.html"
+        ],
+        "createdAt": "2026-11-27T09:14:53.062Z",
+        "reason": "Agent: the flagged 42px topbar centers its controls; 1200px and 390px browser screenshots show visible clearance before the bottom border, not flush content."
+      }
+    ]
+  }
+}

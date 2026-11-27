@@ -75,7 +75,7 @@ class ControllableRunner implements AgentRunner {
           exitCode: 0,
           exitSignal: null,
           cleanExit: true,
-          sessionId: options.resumeSessionId || 'sess_test_1',
+          sessionId: `sess_test_${fakePid}`,
           lastMessage: 'done',
           errorMessage: null,
           ...partial,
@@ -134,7 +134,7 @@ describe('Codex JSONL parser and CLI arg builder', () => {
     assert.equal(fail.failedMessage, 'sandbox denied');
   });
 
-  it('builds official exec and resume CLI args using stdin prompt', () => {
+  it('builds official exec CLI args using stdin prompt', () => {
     const execArgs = buildCodexArgs({
       sandbox: 'workspace-write',
       cwd: 'E:\\repo',
@@ -152,24 +152,6 @@ describe('Codex JSONL parser and CLI arg builder', () => {
       '-o',
       'C:\\tmp\\out.txt',
       '--ephemeral',
-      '-',
-    ]);
-
-    const resumeArgs = buildCodexArgs({
-      sandbox: 'workspace-write',
-      cwd: 'E:\\repo',
-      ephemeral: false,
-      outputFile: 'C:\\tmp\\out.txt',
-      resumeSessionId: 'thr_123',
-    });
-    assert.deepEqual(resumeArgs, [
-      'exec',
-      'resume',
-      '--json',
-      '--skip-git-repo-check',
-      '-o',
-      'C:\\tmp\\out.txt',
-      'thr_123',
       '-',
     ]);
 
@@ -198,30 +180,6 @@ describe('Codex JSONL parser and CLI arg builder', () => {
       '-',
     ]);
 
-    const customResumeArgs = buildCodexArgs({
-      sandbox: 'workspace-write',
-      cwd: 'E:\\repo',
-      model: 'gpt-5.3-codex',
-      reasoningEffort: 'xhigh',
-      ephemeral: true,
-      outputFile: 'C:\\tmp\\out.txt',
-      resumeSessionId: 'thr_456',
-    });
-    assert.deepEqual(customResumeArgs, [
-      'exec',
-      'resume',
-      '--json',
-      '--skip-git-repo-check',
-      '-o',
-      'C:\\tmp\\out.txt',
-      '-m',
-      'gpt-5.3-codex',
-      '-c',
-      'model_reasoning_effort=xhigh',
-      '--ephemeral',
-      'thr_456',
-      '-',
-    ]);
   });
 
   it('prefers the newest versioned Codex Desktop binary in bin subdirectories', () => {
@@ -315,7 +273,7 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     assert.equal(scheduler.getTask(t2.id)?.status, 'working');
   });
 
-  it('runs the approved prompt and never reuses a cancelled queued followup', async (t) => {
+  it('runs the approved prompt and never reuses a cancelled queued prompt', async (t) => {
     const { dataDir, repoA } = makeTempDirs();
     t.after(() => fs.rmSync(path.dirname(dataDir), { recursive: true, force: true }));
     const store = new BridgeStore(dataDir);
@@ -326,7 +284,7 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     const task = await scheduler.pushDraft({ ...draft, ephemeral: false });
     const blocker = await scheduler.pushDraft(draft);
 
-    assert.equal(scheduler.dispatchTask(task.id, undefined, undefined, undefined, 'NEW').status, 'started');
+    assert.equal(scheduler.dispatchTask(task.id, { draftPrompt: 'NEW' }).status, 'started');
     assert.equal(runner.runs[0].options.prompt, 'NEW');
     const savedTasks = JSON.parse(fs.readFileSync(path.join(dataDir, 'tasks.json'), 'utf8'));
     assert.equal(savedTasks.find(({ id }: { id: string }) => id === task.id).draftPrompt, 'NEW');
@@ -334,17 +292,52 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     await new Promise((resolve) => setImmediate(resolve));
 
     assert.equal(scheduler.dispatchTask(blocker.id).status, 'started');
-    assert.equal(scheduler.dispatchTask(task.id, 'CANCELLED').status, 'queued');
+    assert.equal(scheduler.dispatchTask(task.id, { draftPrompt: 'CANCELLED' }).status, 'queued');
     assert.equal(scheduler.cancelTask(task.id).ok, true);
+    assert.equal(scheduler.getTask(task.id)?.status, 'done');
     await scheduler.updateDraft({ taskId: task.id, ephemeral: true });
-    assert.equal(scheduler.dispatchTask(task.id, undefined, undefined, undefined, '  FRESH  ').status, 'queued');
+    assert.equal(scheduler.dispatchTask(task.id, { draftPrompt: '  FRESH  ' }).status, 'queued');
     runner.runs[1].finish({});
     await new Promise((resolve) => setImmediate(resolve));
 
     assert.equal(runner.runs.length, 3);
     assert.equal(runner.runs[2].options.prompt, 'FRESH');
-    assert.equal(runner.runs[2].options.resumeSessionId, null);
     assert.equal(runner.runs[2].options.ephemeral, true);
+  });
+
+  it('starts re-dispatch with current settings and persists logs for both sessions', async (t) => {
+    const { dataDir, repoA, repoB } = makeTempDirs();
+    t.after(() => fs.rmSync(path.dirname(dataDir), { recursive: true, force: true }));
+    const runner = new ControllableRunner();
+    const scheduler = new BridgeScheduler(new BridgeStore(dataDir), runner, new FakeGitHelper());
+    const task = await scheduler.pushDraft({
+      title: 'Task', prompt: 'First', cwd: repoA, sandbox: 'workspace-write', conversationId: 'conv', conversationTitle: 'Conv',
+    });
+    assert.equal(scheduler.dispatchTask(task.id).status, 'started');
+    runner.runs[0].options.onLogLine?.('a'.repeat(12_000) + 'first output');
+    runner.runs[0].finish({ sessionId: 'first-session' });
+    await new Promise((resolve) => setImmediate(resolve));
+
+    await scheduler.updateDraft({ taskId: task.id, cwd: repoB, sandbox: 'read-only' });
+    assert.equal(scheduler.dispatchTask(task.id, { draftPrompt: 'Second' }).status, 'started');
+    assert.equal(scheduler.getTask(task.id)?.codexSessionId, null);
+    assert.equal(runner.runs[1].options.cwd, repoB);
+    assert.equal(runner.runs[1].options.sandbox, 'read-only');
+    assert.equal(runner.runs[1].options.prompt, 'Second');
+    runner.runs[1].options.onSessionId?.('second-session');
+    runner.runs[1].options.onLogLine?.('b'.repeat(12_000) + 'second output');
+    const live = scheduler.getTask(task.id)!.events.filter((event) => event.kind === 'run');
+    assert.equal(live.length, 2);
+    assert.notEqual(live[0].id, live[1].id);
+    assert.deepEqual(live.map(({ sessionId }) => sessionId), ['first-session', 'second-session']);
+    assert.match(live[0].text, /first output$/);
+    assert.match(live[1].text, /^b+second output$/);
+    assert.equal(live[0].text.length + live[1].text.length, 24_000);
+    runner.runs[1].finish({ sessionId: 'second-session' });
+    await new Promise((resolve) => setImmediate(resolve));
+
+    const persisted = new BridgeStore(dataDir).getTask(task.id)!.events.filter((event) => event.kind === 'run');
+    assert.deepEqual(persisted, live);
   });
 
   it('enforces same-workspace write lock even when maxConcurrent=2', async () => {
@@ -388,7 +381,7 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     });
 
     assert.equal(guarded.dispatchTask(t1.id).status, 'blocked');
-    assert.equal(guarded.dispatchTask(t1.id, undefined, 'npm test', repoA).status, 'started');
+    assert.equal(guarded.dispatchTask(t1.id, { approvedCommand: 'npm test', approvedCwd: repoA }).status, 'started');
     runner.runs[0].finish({});
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(guarded.deleteTask(t1.id), false);
@@ -541,7 +534,7 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
       verifyCommand: 'npm test',
     });
 
-    assert.equal(scheduler.dispatchTask(t1.id, undefined, 'npm test', repoA).status, 'started');
+    assert.equal(scheduler.dispatchTask(t1.id, { approvedCommand: 'npm test', approvedCwd: repoA }).status, 'started');
     runner.runs[0].finish({});
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(scheduler.getTask(t1.id)?.status, 'working');
@@ -556,7 +549,7 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     git.runVerifyCommand = async () => {
       throw new Error('boom');
     };
-    assert.equal(scheduler.dispatchTask(t1.id, undefined, 'npm test', repoA).status, 'started');
+    assert.equal(scheduler.dispatchTask(t1.id, { approvedCommand: 'npm test', approvedCwd: repoA }).status, 'started');
     runner.runs[1].finish({});
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(scheduler.getTask(t1.id)?.status, 'done');

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
@@ -7,6 +8,7 @@ import type {
   CodexBinaryInfo,
   ReasoningEffort,
   SandboxMode,
+  TaskEvent,
   TemplateSuite,
 } from '../shared/types.ts';
 import { normalizeReasoningEffort } from '../shared/default-presets.ts';
@@ -82,7 +84,7 @@ export class BridgeScheduler {
   private readonly runner: AgentRunner;
   private readonly git: GitHelper;
   private readonly activeHandles = new Map<string, ActiveExecutionControl>();
-  private readonly queue = new Map<string, { prompt: string; resumeSessionId: string | null }>();
+  private readonly queue = new Map<string, { prompt: string; previousStatus: BridgeTask['status'] }>();
   private cachedBinary: CodexBinaryInfo;
   private logFlushTimer: ReturnType<typeof setTimeout> | null = null;
   private shuttingDown = false;
@@ -282,10 +284,11 @@ export class BridgeScheduler {
 
   dispatchTask(
     taskId: string,
-    followupPrompt?: string,
-    approvedCommand?: string,
-    approvedCwd?: string,
-    draftPrompt?: string,
+    { draftPrompt, approvedCommand, approvedCwd }: {
+      draftPrompt?: string;
+      approvedCommand?: string;
+      approvedCwd?: string;
+    } = {},
   ): DispatchResponse {
     const task = this.store.getTask(taskId);
     if (!task) {
@@ -310,11 +313,7 @@ export class BridgeScheduler {
       return { ok: false, status: 'blocked', message: '请确认在宿主机执行的验收命令及目录', task };
     }
 
-    const resumeSessionId = followupPrompt !== undefined && !task.ephemeral ? task.codexSessionId : null;
-    if (followupPrompt !== undefined && !resumeSessionId) {
-      return { ok: false, status: 'error', message: '当前任务没有可继续的 Codex 会话', task };
-    }
-    const promptToRun = (followupPrompt ?? draftPrompt ?? task.draftPrompt).trim();
+    const promptToRun = (draftPrompt ?? task.draftPrompt).trim();
     if (!promptToRun) {
       return { ok: false, status: 'error', message: '指令内容不能为空', task };
     }
@@ -336,10 +335,11 @@ export class BridgeScheduler {
     }
 
     if (guard.blocked) {
+      const previousStatus = task.status;
       task.status = 'queued';
       task.updatedAt = new Date().toISOString();
       this.store.upsertTask(task);
-      this.queue.set(task.id, { prompt: promptToRun, resumeSessionId });
+      this.queue.set(task.id, { prompt: promptToRun, previousStatus });
       return {
         ok: true,
         status: 'queued',
@@ -348,11 +348,11 @@ export class BridgeScheduler {
       };
     }
 
-    this.startExecution(task, promptToRun, resumeSessionId);
+    this.startExecution(task, promptToRun);
     return {
       ok: true,
       status: 'started',
-      message: resumeSessionId ? '已启动 Codex resume 返工任务' : '已派发给本地官方 Codex CLI',
+      message: '已派发给本地官方 Codex CLI',
       task,
     };
   }
@@ -364,8 +364,8 @@ export class BridgeScheduler {
     }
 
     if (task.status === 'queued') {
+      task.status = this.queue.get(taskId)?.previousStatus ?? 'waiting_approval';
       this.queue.delete(taskId);
-      task.status = task.codexSessionId ? 'done' : 'waiting_approval';
       task.updatedAt = new Date().toISOString();
       this.store.upsertTask(task);
       return { ok: true, status: 'started', message: '已移出等待队列', task };
@@ -456,7 +456,7 @@ export class BridgeScheduler {
     this.store.upsertTask(task);
   }
 
-  private startExecution(task: BridgeTask, prompt: string, resumeSessionId: string | null): void {
+  private startExecution(task: BridgeTask, prompt: string): void {
     this.queue.delete(task.id);
     const settings = this.store.getSettings();
     const now = new Date().toISOString();
@@ -466,8 +466,11 @@ export class BridgeScheduler {
     task.startedAt = now;
     task.finishedAt = null;
     task.elapsedMs = 0;
+    task.codexSessionId = null;
+    task.lastMessage = '';
     task.errorMessage = null;
     task.verifyResult = null;
+    task.files = [];
     task.updatedAt = now;
     task.process = {
       pid: null,
@@ -478,15 +481,13 @@ export class BridgeScheduler {
       lastEventAt: now,
       exitedAt: null,
     };
-    if (resumeSessionId) {
-      task.events.push({
-        id: `ev_${Date.now()}_fu`,
-        kind: 'followup',
-        timestamp: now,
-        text: prompt,
-      });
-    }
-    this.appendLog(task, `--- ${resumeSessionId ? 'resume' : 'exec'} (${now}) ---`);
+    const run: TaskEvent = {
+      id: randomUUID(),
+      kind: 'run',
+      timestamp: now,
+      text: '',
+    };
+    task.events.push(run);
     this.flushTaskUpsert(task);
 
     let cancelRequested = false;
@@ -509,7 +510,6 @@ export class BridgeScheduler {
       model: task.model || undefined,
       reasoningEffort: task.reasoningEffort || undefined,
       ephemeral: task.ephemeral,
-      resumeSessionId,
       timeoutMs: settings.timeoutMinutes * 60 * 1000,
       customCodexPath: settings.codexPath,
       onSpawn: (pid) => {
@@ -527,6 +527,7 @@ export class BridgeScheduler {
       onSessionId: (sid) => {
         const current = this.store.getTask(task.id);
         if (!current) return;
+        run.sessionId = sid;
         current.codexSessionId = sid;
         current.updatedAt = new Date().toISOString();
         this.flushTaskUpsert(current);
@@ -543,7 +544,7 @@ export class BridgeScheduler {
       onLogLine: (line) => {
         const current = this.store.getTask(task.id);
         if (!current) return;
-        this.appendLog(current, line);
+        this.appendLog(current, run, line);
         this.scheduleSaveTasks();
       },
       onExit: (info) => {
@@ -572,7 +573,10 @@ export class BridgeScheduler {
         if (!current) return;
 
         const endTime = new Date().toISOString();
-        if (res.sessionId) current.codexSessionId = res.sessionId;
+        if (res.sessionId) {
+          run.sessionId = res.sessionId;
+          current.codexSessionId = res.sessionId;
+        }
         current.lastMessage = res.lastMessage || current.lastMessage;
         current.errorMessage = res.errorMessage;
         current.process = {
@@ -621,7 +625,7 @@ export class BridgeScheduler {
               phase: 'verifying',
               lastEventAt: new Date().toISOString(),
             };
-            this.appendLog(current, `[verify] running: ${current.verifyCommand}`);
+            this.appendLog(current, run, `[verify] running: ${current.verifyCommand}`);
             this.scheduleSaveTasks();
             verifyAbort = new AbortController();
             try {
@@ -633,6 +637,7 @@ export class BridgeScheduler {
               );
               this.appendLog(
                 current,
+                run,
                 `[verify] ${current.verifyResult.passed ? 'PASS' : 'FAIL'} (exit ${current.verifyResult.exitCode})`,
               );
             } catch (err) {
@@ -644,7 +649,7 @@ export class BridgeScheduler {
                 output: `Verification runner error: ${msg}`,
                 durationMs: 0,
               };
-              this.appendLog(current, `[verify] ERROR: ${msg}`);
+              this.appendLog(current, run, `[verify] ERROR: ${msg}`);
             } finally {
               verifyAbort = null;
               current.process = {
@@ -706,7 +711,7 @@ export class BridgeScheduler {
           exitedAt: errTime,
           lastEventAt: errTime,
         };
-        this.appendLog(current, `[internal-error] ${msg}`);
+        this.appendLog(current, run, `[internal-error] ${msg}`);
         this.flushTaskUpsert(current);
       })
       .finally(() => {
@@ -717,9 +722,15 @@ export class BridgeScheduler {
       });
   }
 
-  private appendLog(task: BridgeTask, line: string): void {
-    const next = task.logs ? `${task.logs}\n${line}` : line;
-    task.logs = next.length > MAX_LOG_CHARS ? next.slice(-MAX_LOG_CHARS) : next;
+  private appendLog(task: BridgeTask, run: TaskEvent, line: string): void {
+    run.text = (run.text ? `${run.text}\n${line}` : line).slice(-MAX_LOG_CHARS);
+    let remaining = MAX_LOG_CHARS;
+    for (let index = task.events.length - 1; index >= 0; index--) {
+      const event = task.events[index];
+      if (event.kind !== 'run') continue;
+      if (event.text.length > remaining) event.text = event.text.slice(event.text.length - remaining);
+      remaining -= event.text.length;
+    }
   }
 
   pumpQueue(): void {
@@ -731,7 +742,7 @@ export class BridgeScheduler {
       }
       const guard = this.evaluateGuard(task);
       if (!guard.blocked) {
-        this.startExecution(task, pending.prompt, pending.resumeSessionId);
+        this.startExecution(task, pending.prompt);
       }
     }
   }

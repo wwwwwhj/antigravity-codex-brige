@@ -37,4 +37,4 @@ Then call `open_codex_bridge` with `focus_task_id` (and `conversation_id` / `con
 When the user clicks **「回传审查」** or asks you to review a completed Codex task:
 1. Call `get_codex_task` with the `task_id`.
 2. Inspect the real local `git diff`, verification command status, and Codex summary.
-3. Either approve and proceed with the next creative step, or push a clear follow-up suggestion (the user can also click **「发送返工」** in the panel to run `codex exec resume`).
+3. If changes are needed, write a complete new instruction that states what to fix and what to keep. The user can edit the instruction and click **「重新派发」**. Each dispatch starts a new `codex exec` session in the current workspace; it neither inherits prior conversation context nor reverts existing changes.

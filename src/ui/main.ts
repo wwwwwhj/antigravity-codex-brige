@@ -10,6 +10,7 @@ import type {
   BridgeTask,
   ReasoningEffort,
   SandboxMode,
+  TaskEvent,
   TaskStatus,
   TemplateSuite,
 } from '../shared/types.ts';
@@ -18,6 +19,7 @@ import {
   REASONING_EFFORT_OPTIONS,
   normalizeReasoningEffort,
 } from '../shared/default-presets.ts';
+import { timelineWithLogs } from './timeline-logs.ts';
 
 interface ToolStructuredPayload {
   snapshot?: BridgeSnapshot;
@@ -49,7 +51,6 @@ const uiState = {
   activeSuiteId: '',
   showNewSuite: false,
   editingTemplateId: null as string | null,
-  followupDrafts: {} as Record<string, string>,
   draftEdit: null as { taskId: string; prompt: string; timer: ReturnType<typeof setTimeout> } | null,
   pollTimer: null as ReturnType<typeof setTimeout> | null,
   pollInFlight: false,
@@ -496,6 +497,35 @@ function renderProcessBadge(task: BridgeTask): string {
   return '';
 }
 
+function renderExecutionLog(taskId: string, run?: TaskEvent, label = '执行日志'): string {
+  if (!run?.text) return '';
+  const key = `${taskId}:${run.id}`;
+  return `
+    <details class="execution-log" data-execution-log="${esc(key)}" ${uiState.expandedLogs[key] ? 'open' : ''}>
+      <summary class="link-btn">${label}</summary>
+      <pre class="code-box" tabindex="0">${esc(run.text)}</pre>
+    </details>
+  `;
+}
+
+function renderRunRecord(taskId: string, run: TaskEvent, text: string, failed = false): string {
+  return `
+    <div class="card">
+      <div class="card-head">
+        <div class="row min-w-0">
+          <span class="dot ${failed ? 'dot-danger' : 'dot-muted'}"></span>
+          <span>${failed ? 'Codex CLI 执行失败' : 'Codex CLI 执行记录'}</span>
+        </div>
+        <span class="mono shrink-0">${formatClock(run.timestamp)}</span>
+      </div>
+      <div class="card-body">
+        ${text ? `<div class="pre-block">${esc(text)}</div>` : ''}
+        ${renderExecutionLog(taskId, run)}
+      </div>
+    </div>
+  `;
+}
+
 function renderStage(): void {
   const task = getSelectedTask();
   const subbar = document.getElementById('stage-subbar')!;
@@ -546,6 +576,7 @@ function renderStage(): void {
   document.getElementById('stage-repo-branch')!.textContent = `${task.project} ⎇ ${task.branch}`;
   document.getElementById('stage-timer')!.textContent = formatDuration(task.elapsedMs);
 
+  const { events, unassignedLogs } = timelineWithLogs(task);
   let html = `
     <div class="card">
       <div class="card-head">
@@ -576,20 +607,33 @@ function renderStage(): void {
               </div>`
             : ''
         }
+        ${unassignedLogs ? renderExecutionLog(
+          task.id, { id: 'legacy-unassigned', kind: 'run', text: unassignedLogs, timestamp: task.createdAt },
+          '无法关联轮次的旧日志',
+        ) : ''}
       </div>
     </div>
   `;
 
-  for (const ev of task.events) {
+  let run: TaskEvent | undefined;
+  let hasCurrentResult = false;
+  for (const ev of events) {
     if (ev.kind === 'spec') continue;
+    if (ev.kind === 'run' || ev.kind === 'followup') {
+      if (run) html += renderRunRecord(task.id, run, '');
+      run = ev.kind === 'run' ? ev : undefined;
+      if (ev.kind === 'run') continue;
+    }
     if (ev.kind === 'followup') {
       html += `
         <div style="padding:4px 0 4px 10px;border-left:2px solid var(--border-info)">
-          <div style="font-size:11px;color:var(--text-secondary)">resume 返工 · ${formatClock(ev.timestamp)}</div>
+          <div style="font-size:11px;color:var(--text-secondary)">历史返工 · ${formatClock(ev.timestamp)}</div>
           <div style="font-size:12px;margin-top:2px">${esc(ev.text)}</div>
         </div>
       `;
     } else if (ev.kind === 'codex') {
+      const isCurrent = !task.startedAt || (run ? run.timestamp === task.startedAt : ev.timestamp >= task.startedAt);
+      hasCurrentResult ||= isCurrent;
       html += `
         <div class="card">
           <div class="card-head">
@@ -597,12 +641,12 @@ function renderStage(): void {
               <span class="dot dot-ok"></span>
               <span style="font-weight:600">Codex CLI 完成</span>
             </div>
-            <span class="mono" style="font-size:11px;color:var(--text-secondary)">${esc(ev.sessionId || '')} · ${formatClock(ev.timestamp)}</span>
+            <span class="mono truncate" style="font-size:11px;color:var(--text-secondary)" title="${esc(ev.sessionId || '')}">${esc(ev.sessionId || '')} · ${formatClock(ev.timestamp)}</span>
           </div>
           <div class="card-body">
             <pre class="pre-block">${esc(ev.text)}</pre>
             ${
-              task.verifyResult
+              isCurrent && task.verifyResult
                 ? `<div style="padding:6px 8px;border-radius:6px;background:var(--bg-primary);border:1px solid ${task.verifyResult.passed ? 'var(--border-success)' : 'var(--border-danger)'}" class="stack-sm">
                     <div class="row-between" style="font-size:12px">
                       <span style="font-weight:600;color:${task.verifyResult.passed ? 'var(--text-success)' : 'var(--text-danger)'}">${task.verifyResult.passed ? 'VERIFY PASS' : 'VERIFY FAIL'}</span>
@@ -613,16 +657,22 @@ function renderStage(): void {
                 : ''
             }
             ${
-              task.files.length > 0
+              isCurrent && task.files.length > 0
                 ? `<div class="row-between" style="font-size:12px">
                     <span style="color:var(--text-secondary)">检测到 ${task.files.length} 个改动文件</span>
                     <button class="link-btn" data-open-diff="1">在右侧检视 Diff →</button>
                   </div>`
                 : ''
             }
+            ${renderExecutionLog(task.id, run)}
           </div>
         </div>
       `;
+      run = undefined;
+    } else if (run) {
+      hasCurrentResult ||= run.timestamp === task.startedAt;
+      html += renderRunRecord(task.id, run, ev.text, ev.kind === 'error');
+      run = undefined;
     } else if (ev.kind === 'error') {
       html += `<div class="banner banner-danger">${esc(ev.text)}</div>`;
     } else {
@@ -630,7 +680,7 @@ function renderStage(): void {
     }
   }
 
-  if (task.status === 'working') {
+  if (task.status === 'working' && !hasCurrentResult) {
     html += `
       <div class="card" style="border-color:var(--border-info)">
         <div class="card-body">
@@ -639,13 +689,18 @@ function renderStage(): void {
               <span class="dot dot-info"></span>
               <span style="font-weight:600;font-size:12px">本机官方 Codex CLI 执行中...</span>
             </div>
-            <span class="mono" style="font-size:11px;color:var(--text-secondary)">${esc(task.codexSessionId || 'starting')}</span>
+            <span class="mono truncate" style="font-size:11px;color:var(--text-secondary)">${esc((run ? run.sessionId : task.codexSessionId) || 'starting')}</span>
           </div>
           <div style="font-size:12px;color:var(--text-secondary)">实时同步 JSONL 事件流中；受全局并发限制保护。</div>
+          ${renderExecutionLog(task.id, run)}
         </div>
       </div>
     `;
-  } else if (task.status === 'queued') {
+  } else if (run) {
+    html += renderRunRecord(task.id, run, task.errorMessage || '', task.status === 'failed');
+  }
+
+  if (task.status === 'queued') {
     html += `
       <div class="card" style="border-color:var(--border-info)">
         <div class="card-body row-between">
@@ -659,19 +714,6 @@ function renderStage(): void {
     `;
   } else if (task.status === 'waiting_approval') {
     html += `<div class="banner">等待人工确认：在下方可直接微调指令、切换权限或模板，点击「确认并派发」才会真正运行本地 Codex CLI。</div>`;
-  }
-
-  if (task.logs) {
-    const open = !!uiState.expandedLogs[task.id];
-    html += `
-      <div class="card">
-        <button class="card-head" style="width:100%" data-toggle-log="${esc(task.id)}">
-          <span class="mono" style="color:var(--text-secondary)">codex exec --json 日志流</span>
-          <span style="color:var(--text-secondary)">${open ? '收起' : '展开'}</span>
-        </button>
-        <pre class="code-box ${open ? '' : 'hidden'}">${esc(task.logs)}</pre>
-      </div>
-    `;
   }
 
   stream.innerHTML = html;
@@ -735,27 +777,21 @@ function renderComposer(): void {
 
   const ephBtn = document.getElementById('composer-ephemeral-btn') as HTMLButtonElement;
   ephBtn.disabled = locked;
-  ephBtn.textContent = task.ephemeral ? '临时(不留历史)' : '保留会话';
-
-  const isResume = task.status === 'done' && Boolean(task.codexSessionId) && !task.ephemeral;
-  document.getElementById('composer-mode-badge')!.textContent = isResume ? 'resume' : 'exec';
+  ephBtn.textContent = task.ephemeral ? '不存 Codex 历史' : '保存 Codex 历史';
 
   const ta = document.getElementById('composer-input') as HTMLTextAreaElement;
   const pending = uiState.draftEdit?.taskId === task.id ? uiState.draftEdit.prompt : undefined;
-  const desired = isResume ? (uiState.followupDrafts[task.id] ?? '') : pending ?? task.draftPrompt;
+  const desired = pending ?? task.draftPrompt;
   if (ta.dataset.taskId !== task.id || (document.activeElement !== ta && ta.value !== desired)) {
     ta.dataset.taskId = task.id;
     ta.value = desired;
   }
-  ta.placeholder = isResume
-    ? '输入补充返工意见（走 codex exec resume 延续本会话）...'
-    : '微调固定指令内容后，点击右侧「确认并派发」...';
+  ta.placeholder = '填写完整任务指令；每次派发都启动新的 Codex 会话。';
 
   const modelFlag = curModel ? ` -m ${curModel}` : '';
   const effortFlag = curEffort ? ` -c model_reasoning_effort=${curEffort}` : '';
-  document.getElementById('composer-cli-hint')!.textContent = isResume
-    ? `codex exec resume${modelFlag}${effortFlag} ${task.codexSessionId} --json`
-    : `codex exec --sandbox ${task.sandbox}${modelFlag}${effortFlag}${task.ephemeral ? ' --ephemeral' : ''} -C ${task.cwd}`;
+  document.getElementById('composer-cli-hint')!.textContent =
+    `codex exec --sandbox ${task.sandbox}${modelFlag}${effortFlag}${task.ephemeral ? ' --ephemeral' : ''} -C ${task.cwd}`;
 
   const guard = computeGuard(task);
   const guardEl = document.getElementById('composer-guard')!;
@@ -788,7 +824,7 @@ function renderComposer(): void {
   } else {
     guardEl.classList.add('hidden');
     btn.disabled = false;
-    btn.textContent = isResume ? '发送返工' : '确认并派发';
+    btn.textContent = task.startedAt ? '重新派发' : '确认并派发';
     btn.className = 'btn-primary';
   }
 }
@@ -1270,11 +1306,6 @@ function wireEvents(): void {
     const task = getSelectedTask();
     if (!task || task.status === 'working' || task.status === 'queued') return;
     const val = (e.target as HTMLTextAreaElement).value;
-    const isResume = task.status === 'done' && Boolean(task.codexSessionId) && !task.ephemeral;
-    if (isResume) {
-      uiState.followupDrafts[task.id] = val;
-      return;
-    }
     task.draftPrompt = val;
     clearTimeout(uiState.draftEdit?.timer);
     const timer = setTimeout(async () => {
@@ -1296,14 +1327,8 @@ function wireEvents(): void {
       await callAppTool('app_cancel_task', { task_id: task.id });
       return;
     }
-    const isResume = task.status === 'done' && Boolean(task.codexSessionId) && !task.ephemeral;
-    const followup = isResume ? (uiState.followupDrafts[task.id] ?? '').trim() : '';
-    if (isResume && !followup) {
-      showToast('请先在输入框填写 resume 返工意见');
-      return;
-    }
     const prompt = (document.getElementById('composer-input') as HTMLTextAreaElement).value;
-    if (!isResume && !prompt.trim()) {
+    if (!prompt.trim()) {
       showToast('指令内容不能为空');
       return;
     }
@@ -1326,18 +1351,11 @@ function wireEvents(): void {
       dialog.remove();
       if (decision !== 'approve' || getSelectedTask()?.id !== task.id) return;
     }
-    if (isResume) {
-      const result = await callAppTool('app_dispatch_approved_task', { task_id: task.id, ...approval, followup_prompt: followup });
-      if (result?.dispatch?.ok && uiState.followupDrafts[task.id]?.trim() === followup) {
-        delete uiState.followupDrafts[task.id];
-      }
-    } else {
-      const edit = uiState.draftEdit?.taskId === task.id ? uiState.draftEdit : null;
-      clearTimeout(edit?.timer);
-      const result = await callAppTool('app_dispatch_approved_task', { task_id: task.id, ...approval, draft_prompt: prompt });
-      const saved = result?.snapshot?.tasks.some((updated) => updated.id === task.id && updated.draftPrompt === prompt);
-      if (edit && edit === uiState.draftEdit && saved) discardDraftEdit(task.id);
-    }
+    const edit = uiState.draftEdit?.taskId === task.id ? uiState.draftEdit : null;
+    clearTimeout(edit?.timer);
+    const result = await callAppTool('app_dispatch_approved_task', { task_id: task.id, ...approval, draft_prompt: prompt });
+    const saved = result?.snapshot?.tasks.some((updated) => updated.id === task.id && updated.draftPrompt === prompt);
+    if (edit && edit === uiState.draftEdit && saved) discardDraftEdit(task.id);
   });
 
   document.getElementById('btn-handoff')!.addEventListener('click', async () => {
@@ -1393,14 +1411,17 @@ function wireEvents(): void {
     }
   });
 
-  document.getElementById('timeline-stream')!.addEventListener('click', async (e) => {
+  const timeline = document.getElementById('timeline-stream')!;
+  timeline.addEventListener('toggle', (e) => {
+    const details = e.target as HTMLDetailsElement;
+    if (details.dataset.executionLog && details.isConnected) {
+      uiState.expandedLogs[details.dataset.executionLog] = details.open;
+    }
+  }, true);
+  timeline.addEventListener('click', async (e) => {
     const target = (e.target as HTMLElement).closest('button');
     if (!target) return;
-    if (target.dataset.toggleLog) {
-      const id = target.dataset.toggleLog;
-      uiState.expandedLogs[id] = !uiState.expandedLogs[id];
-      renderStage();
-    } else if (target.dataset.openDiff) {
+    if (target.dataset.openDiff) {
       openInspector('diff');
     } else if (target.dataset.cancelTask) {
       await callAppTool('app_cancel_task', { task_id: target.dataset.cancelTask });
