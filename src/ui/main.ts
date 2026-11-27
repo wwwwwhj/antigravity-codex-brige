@@ -648,9 +648,12 @@ function renderComposer(): void {
 
   const mSelect = document.getElementById('composer-model-select') as HTMLSelectElement;
   const curModel = (task.model || '').trim();
+  const configuredModels = Array.isArray(uiState.snapshot?.settings.modelOptions)
+    ? uiState.snapshot.settings.modelOptions
+    : [...MODEL_PRESETS];
   const modelChoices = Array.from(
     new Set([
-      ...MODEL_PRESETS,
+      ...configuredModels,
       ...(uiState.snapshot?.settings.defaultModel ? [uiState.snapshot.settings.defaultModel] : []),
       ...(curModel ? [curModel] : []),
     ]),
@@ -661,7 +664,7 @@ function renderComposer(): void {
     modelChoices
       .map((m) => `<option value="${esc(m)}" ${m === curModel ? 'selected' : ''}>${esc(m)}</option>`)
       .join('') +
-    `<option value="__custom__">自定义模型...</option>`;
+    `<option value="__manage__">管理模型列表...</option>`;
 
   const eSelect = document.getElementById('composer-effort-select') as HTMLSelectElement;
   const curEffort = normalizeReasoningEffort(task.reasoningEffort);
@@ -829,7 +832,22 @@ function renderInspector(): void {
                         <option value="read-only" ${editing?.sandbox === 'read-only' ? 'selected' : ''}>只读分析 (read-only)</option>
                       </select>
                       <div class="grid-2">
-                        <input id="ed-tpl-model" class="input mono" list="codex-model-presets" placeholder="模型（可选，留空默认）" value="${esc(editing?.model || '')}" />
+                        <select id="ed-tpl-model" class="select mono">
+                          <option value="" ${!(editing?.model || '').trim() ? 'selected' : ''}>默认模型</option>
+                          ${Array.from(
+                            new Set([
+                              ...(Array.isArray(snap?.settings.modelOptions)
+                                ? snap.settings.modelOptions
+                                : MODEL_PRESETS),
+                              ...((editing?.model || '').trim() ? [(editing?.model || '').trim()] : []),
+                            ]),
+                          )
+                            .map(
+                              (m) =>
+                                `<option value="${esc(m)}" ${m === (editing?.model || '').trim() ? 'selected' : ''}>${esc(m)}</option>`,
+                            )
+                            .join('')}
+                        </select>
                         <select id="ed-tpl-effort" class="select mono">
                           ${REASONING_EFFORT_OPTIONS.map(
                             (opt) =>
@@ -837,9 +855,6 @@ function renderInspector(): void {
                           ).join('')}
                         </select>
                       </div>
-                      <datalist id="codex-model-presets">
-                        ${MODEL_PRESETS.map((m) => `<option value="${esc(m)}"></option>`).join('')}
-                      </datalist>
                       <textarea id="ed-tpl-prompt" class="textarea" rows="4" placeholder="固定指令与约束...">${esc(editing?.prompt || '')}</textarea>
                       <input id="ed-tpl-verify" class="input mono" placeholder="默认验收命令（可选）" value="${esc(editing?.verifyCommand || '')}" />
                       <div class="row" style="justify-content:flex-end">
@@ -951,15 +966,50 @@ function renderInspector(): void {
             <div class="divider"></div>
 
             <div class="stack-sm">
-              <div style="font-weight:500;font-size:12px">默认模型与思考强度</div>
-              <div style="font-size:11px;color:var(--text-secondary)">新建草稿默认继承；留空则沿用 ~/.codex/config.toml</div>
-              <div class="row">
-                <input id="set-default-model" class="input mono" list="codex-model-presets-settings" placeholder="默认跟随 config.toml..." value="${esc(s.defaultModel || '')}" />
-                <button class="btn shrink-0" data-save-default-model="1">保存</button>
+              <div class="row-between">
+                <div style="font-weight:500;font-size:12px">可用模型列表</div>
+                <button class="link-btn" data-reset-models="1">恢复默认</button>
               </div>
-              <datalist id="codex-model-presets-settings">
-                ${MODEL_PRESETS.map((m) => `<option value="${esc(m)}"></option>`).join('')}
-              </datalist>
+              <div style="font-size:11px;color:var(--text-secondary)">供派发栏与模板下拉选用；留空默认模型将沿用 ~/.codex/config.toml</div>
+              <div class="row" style="flex-wrap:wrap">
+                ${(() => {
+                  const list = Array.isArray(s.modelOptions) ? s.modelOptions : [...MODEL_PRESETS];
+                  if (list.length === 0) {
+                    return `<span style="font-size:11px;color:var(--text-tertiary)">暂无自定义模型，点击下方添加</span>`;
+                  }
+                  return list
+                    .map(
+                      (m) => `
+                        <div class="pill mono" style="padding:2px 7px">
+                          <span>${esc(m)}</span>
+                          <button data-remove-model="${esc(m)}" title="移除模型" style="color:inherit;opacity:0.75;margin-left:3px">×</button>
+                        </div>
+                      `,
+                    )
+                    .join('');
+                })()}
+              </div>
+              <div class="row">
+                <input id="set-add-model" class="input mono" placeholder="添加模型名，如 gpt-5.4..." />
+                <button class="btn shrink-0" data-add-model="1">添加</button>
+              </div>
+              <div class="row-between" style="font-size:12px;margin-top:2px">
+                <span style="color:var(--text-secondary)">默认模型</span>
+                <select id="set-default-model" class="select mono" style="width:auto;max-width:155px;padding:2px 6px">
+                  <option value="" ${!(s.defaultModel || '').trim() ? 'selected' : ''}>跟随 config.toml</option>
+                  ${Array.from(
+                    new Set([
+                      ...(Array.isArray(s.modelOptions) ? s.modelOptions : MODEL_PRESETS),
+                      ...((s.defaultModel || '').trim() ? [(s.defaultModel || '').trim()] : []),
+                    ]),
+                  )
+                    .map(
+                      (m) =>
+                        `<option value="${esc(m)}" ${m === (s.defaultModel || '').trim() ? 'selected' : ''}>${esc(m)}</option>`,
+                    )
+                    .join('')}
+                </select>
+              </div>
               <div class="row-between" style="font-size:12px">
                 <span style="color:var(--text-secondary)">默认思考强度</span>
                 <select id="set-default-effort" class="select mono" style="width:auto;padding:2px 6px">
@@ -1109,26 +1159,31 @@ function wireEvents(): void {
     const sel = e.target as HTMLSelectElement;
     const task = getSelectedTask();
     if (!task || task.status === 'working' || task.status === 'queued') return;
-    let nextModel = sel.value;
-    if (nextModel === '__custom__') {
-      const entered = window.prompt(
-        '请输入 Codex 模型名称（例如 gpt-5.4、gpt-5.3-codex；留空使用 config.toml 默认）：',
-        task.model || '',
-      );
-      if (entered === null) {
-        renderComposer();
-        return;
-      }
-      nextModel = entered.trim();
+    if (sel.value === '__manage__') {
+      renderComposer();
+      openInspector('settings');
+      return;
     }
-    await callAppTool('app_update_draft', { task_id: task.id, model: nextModel });
+    const nextModel = sel.value.trim();
+    const res = await callAppTool('app_update_draft', { task_id: task.id, model: nextModel });
+    const updated = res?.snapshot?.tasks.find((t) => t.id === task.id);
+    if (updated && (updated.model || '') !== nextModel) {
+      showToast('后台 MCP 服务仍为旧版本，请在 MCP Servers 设置中重启 codex_bridge');
+    }
   });
 
   document.getElementById('composer-effort-select')!.addEventListener('change', async (e) => {
     const task = getSelectedTask();
     if (!task || task.status === 'working' || task.status === 'queued') return;
     const nextEffort = normalizeReasoningEffort((e.target as HTMLSelectElement).value);
-    await callAppTool('app_update_draft', { task_id: task.id, reasoning_effort: nextEffort });
+    const res = await callAppTool('app_update_draft', {
+      task_id: task.id,
+      reasoning_effort: nextEffort,
+    });
+    const updated = res?.snapshot?.tasks.find((t) => t.id === task.id);
+    if (updated && normalizeReasoningEffort(updated.reasoningEffort) !== nextEffort) {
+      showToast('后台 MCP 服务仍为旧版本，请在 MCP Servers 设置中重启 codex_bridge');
+    }
   });
 
   document.getElementById('composer-perm-btn')!.addEventListener('click', async () => {
@@ -1310,7 +1365,7 @@ function wireEvents(): void {
       const name = (document.getElementById('ed-tpl-name') as HTMLInputElement)?.value.trim();
       const sandbox = (document.getElementById('ed-tpl-sandbox') as HTMLSelectElement)
         ?.value as SandboxMode;
-      const model = (document.getElementById('ed-tpl-model') as HTMLInputElement)?.value.trim() ?? '';
+      const model = (document.getElementById('ed-tpl-model') as HTMLSelectElement)?.value.trim() ?? '';
       const reasoningEffort: ReasoningEffort = normalizeReasoningEffort(
         (document.getElementById('ed-tpl-effort') as HTMLSelectElement)?.value,
       );
@@ -1403,14 +1458,55 @@ function wireEvents(): void {
     } else if (target.dataset.detectCodex) {
       await callAppTool('app_detect_codex', {});
       showToast('已重新探测本地 Codex CLI');
-    } else if (target.dataset.saveDefaultModel) {
-      const m = (document.getElementById('set-default-model') as HTMLInputElement)?.value.trim() ?? '';
-      await callAppTool('app_save_settings', { settings: { defaultModel: m } });
-      showToast(m ? `已保存默认模型：${m}` : '已恢复跟随 config.toml 默认模型');
+    } else if (target.dataset.addModel) {
+      const inp = document.getElementById('set-add-model') as HTMLInputElement | null;
+      const val = inp?.value.trim() ?? '';
+      if (!val) return;
+      const curList = Array.isArray(curSettings.modelOptions)
+        ? curSettings.modelOptions
+        : [...MODEL_PRESETS];
+      if (curList.includes(val)) {
+        showToast(`模型「${val}」已在列表中`);
+        return;
+      }
+      const nextList = [...curList, val];
+      const res = await callAppTool('app_save_settings', {
+        settings: { modelOptions: nextList },
+      });
+      if (res && !Array.isArray(res.snapshot?.settings.modelOptions)) {
+        showToast('后台 MCP 服务仍为旧版本，请在 MCP Servers 设置中重启 codex_bridge');
+      } else {
+        showToast(`已添加模型「${val}」`);
+      }
+    } else if (target.dataset.removeModel) {
+      const targetModel = target.dataset.removeModel;
+      const curList = Array.isArray(curSettings.modelOptions)
+        ? curSettings.modelOptions
+        : [...MODEL_PRESETS];
+      const nextList = curList.filter((m) => m !== targetModel);
+      const patch: Partial<BridgeSettings> = { modelOptions: nextList };
+      if ((curSettings.defaultModel || '').trim() === targetModel) {
+        patch.defaultModel = '';
+      }
+      await callAppTool('app_save_settings', { settings: patch });
+      showToast(`已移除模型「${targetModel}」`);
+    } else if (target.dataset.resetModels) {
+      await callAppTool('app_save_settings', {
+        settings: { modelOptions: [...MODEL_PRESETS] },
+      });
+      showToast('已恢复默认模型列表');
     } else if (target.dataset.saveCodexPath) {
       const p = (document.getElementById('set-codex-path') as HTMLInputElement)?.value.trim() ?? '';
       await callAppTool('app_save_settings', { settings: { codexPath: p } });
       showToast('已保存 Codex 路径并重新探测');
+    }
+  });
+
+  document.getElementById('inspector-body')!.addEventListener('keydown', (e) => {
+    const target = e.target as HTMLElement;
+    if (e.key === 'Enter' && target.id === 'set-add-model') {
+      e.preventDefault();
+      (document.querySelector('[data-add-model="1"]') as HTMLButtonElement | null)?.click();
     }
   });
 
@@ -1424,10 +1520,22 @@ function wireEvents(): void {
       await callAppTool('app_save_settings', {
         settings: { hourlyCap: Number(el.value) },
       });
-    } else if (el.id === 'set-default-effort') {
-      await callAppTool('app_save_settings', {
-        settings: { defaultReasoningEffort: normalizeReasoningEffort(el.value) },
+    } else if (el.id === 'set-default-model') {
+      const m = el.value.trim();
+      const res = await callAppTool('app_save_settings', {
+        settings: { defaultModel: m },
       });
+      if (res && (res.snapshot?.settings.defaultModel || '') !== m) {
+        showToast('后台 MCP 服务仍为旧版本，请在 MCP Servers 设置中重启 codex_bridge');
+      }
+    } else if (el.id === 'set-default-effort') {
+      const eff = normalizeReasoningEffort(el.value);
+      const res = await callAppTool('app_save_settings', {
+        settings: { defaultReasoningEffort: eff },
+      });
+      if (res && normalizeReasoningEffort(res.snapshot?.settings.defaultReasoningEffort) !== eff) {
+        showToast('后台 MCP 服务仍为旧版本，请在 MCP Servers 设置中重启 codex_bridge');
+      }
     }
   });
 }

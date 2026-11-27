@@ -379,9 +379,13 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     const runner = new ControllableRunner();
     const scheduler = new BridgeScheduler(store, runner, new FakeGitHelper());
     scheduler.saveSettings({
+      modelOptions: [' gpt-5.4 ', 'gpt-5.3-codex', 'gpt-5.4', ''],
       defaultModel: 'gpt-5.4',
       defaultReasoningEffort: 'medium',
     });
+    assert.deepEqual(store.getSettings().modelOptions, ['gpt-5.4', 'gpt-5.3-codex']);
+    const reloaded = new BridgeStore(dataDir);
+    assert.deepEqual(reloaded.getSettings().modelOptions, ['gpt-5.4', 'gpt-5.3-codex']);
 
     const inherited = await scheduler.pushDraft({
       title: 'Inherited',

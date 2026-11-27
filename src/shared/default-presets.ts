@@ -30,6 +30,20 @@ export function normalizeReasoningEffort(value: unknown): ReasoningEffort {
   }
 }
 
+export function normalizeModelOptions(value: unknown, fallback: readonly string[] = MODEL_PRESETS): string[] {
+  if (!Array.isArray(value)) return [...fallback];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
 export const DEFAULT_SETTINGS: BridgeSettings = {
   maxConcurrent: 1,
   overflowPolicy: 'block',
@@ -37,6 +51,7 @@ export const DEFAULT_SETTINGS: BridgeSettings = {
   timeoutMinutes: 10,
   hourlyCap: 20,
   defaultEphemeral: false,
+  modelOptions: [...MODEL_PRESETS],
   defaultModel: '',
   defaultReasoningEffort: '',
   codexPath: '',

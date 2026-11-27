@@ -9,6 +9,7 @@ import type {
 import {
   DEFAULT_SETTINGS,
   DEFAULT_SUITES,
+  normalizeModelOptions,
   normalizeReasoningEffort,
 } from '../shared/default-presets.ts';
 
@@ -51,6 +52,7 @@ export class BridgeStore {
     this.settings = {
       ...DEFAULT_SETTINGS,
       ...loadedSettings,
+      modelOptions: normalizeModelOptions(loadedSettings.modelOptions),
       defaultModel:
         typeof loadedSettings.defaultModel === 'string' ? loadedSettings.defaultModel.trim() : '',
       defaultReasoningEffort: normalizeReasoningEffort(loadedSettings.defaultReasoningEffort),
@@ -201,6 +203,7 @@ export class BridgeStore {
     next.overflowPolicy = next.overflowPolicy === 'queue' ? 'queue' : 'block';
     next.workspaceWriteLock = Boolean(next.workspaceWriteLock);
     next.defaultEphemeral = Boolean(next.defaultEphemeral);
+    next.modelOptions = normalizeModelOptions(next.modelOptions, this.settings.modelOptions);
     next.defaultModel = typeof next.defaultModel === 'string' ? next.defaultModel.trim() : '';
     next.defaultReasoningEffort = normalizeReasoningEffort(next.defaultReasoningEffort);
     next.codexPath = typeof next.codexPath === 'string' ? next.codexPath.trim() : '';

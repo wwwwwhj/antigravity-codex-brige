@@ -92,6 +92,7 @@ export interface BridgeSettings {
   timeoutMinutes: number;
   hourlyCap: number;
   defaultEphemeral: boolean;
+  modelOptions: string[];
   defaultModel: string;
   defaultReasoningEffort: ReasoningEffort;
   codexPath: string;
