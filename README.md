@@ -30,6 +30,8 @@ npm test
 npm run install-plugin
 ```
 
+If startup reports `Failed to load bridge data`, back up the named JSON file, repair it or restore a known-good copy, then restart the bridge. The bridge does not replace unreadable or invalid JSON with defaults.
+
 ## Architecture
 
 - `src/server/codex-runner.ts` — `AgentRunner` interface + `CodexCliRunner` (V1 using `codex exec --json`, `resume`, `-o`, stdin prompt; extensible to `codex app-server` or ACP in V2).

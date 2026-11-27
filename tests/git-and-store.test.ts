@@ -1,0 +1,65 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { it } from 'node:test';
+import { LocalGitHelper } from '../src/server/git-utils.ts';
+import { BridgeStore } from '../src/server/store.ts';
+
+it('reviews literal Unicode paths and renames from a repository subdirectory', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-diff-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const subdir = path.join(root, 'src');
+  fs.mkdirSync(subdir);
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: root, stdio: 'pipe' });
+  const tracked = 'src/[中文] #%.txt';
+  const oldPath = 'src/旧名.txt';
+  const renamed = 'src/新名 #%.txt';
+  const untracked = process.platform === 'win32' ? 'src/新文件.txt' : 'src/新\t文件 -> 草稿.txt';
+  git('init', '--quiet');
+  git('config', 'core.quotepath', 'true');
+  git('config', 'core.autocrlf', 'false');
+  git('config', 'diff.renames', 'true');
+  fs.writeFileSync(path.join(root, tracked), 'before\n');
+  fs.writeFileSync(path.join(root, oldPath), 'original line\n'.repeat(10));
+  git('add', '--all');
+  git('-c', 'user.name=Bridge Test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'base');
+  fs.writeFileSync(path.join(root, tracked), 'after\n');
+  git('mv', '--', oldPath, renamed);
+  fs.appendFileSync(path.join(root, renamed), 'added after rename\n');
+  fs.writeFileSync(path.join(root, untracked), 'untracked preview');
+
+  const files = await new LocalGitHelper().collectDiffs(subdir);
+  const byPath = new Map(files.map((file) => [file.path, file]));
+  assert.deepEqual([...byPath.keys()].sort(), [tracked, renamed, untracked].sort());
+  for (const file of files) assert.equal(file.absPath, path.join(root, file.path));
+  const modified = byPath.get(tracked)!;
+  assert.deepEqual([modified.additions, modified.deletions], [1, 1]);
+  assert.match(modified.diff, /\+after/);
+  const moved = byPath.get(renamed)!;
+  assert.deepEqual([moved.status, moved.additions, moved.deletions], ['RM', 1, 0]);
+  assert.match(moved.diff, /rename from/);
+  assert.match(moved.diff, /\+added after rename/);
+  assert.match(byPath.get(untracked)!.diff, /\+untracked preview/);
+});
+
+it('preserves persisted files when startup encounters corrupt JSON', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-corrupt-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const tasks = path.join(dir, 'tasks.json');
+  const hourly = path.join(dir, 'hourly.json');
+  const templates = path.join(dir, 'templates.json');
+  const expiredCounter = '{"windowStartIso":"2000-01-01T00:00:00Z","count":4}';
+  fs.writeFileSync(hourly, expiredCounter);
+  fs.writeFileSync(tasks, '[{"id":"unfinished"');
+  assert.throws(() => new BridgeStore(dir), /tasks\.json \(invalid JSON\)/);
+  assert.equal(fs.readFileSync(tasks, 'utf8'), '[{"id":"unfinished"');
+  assert.equal(fs.readFileSync(hourly, 'utf8'), expiredCounter);
+  assert.equal(fs.existsSync(templates), false);
+
+  fs.writeFileSync(tasks, '[]');
+  fs.writeFileSync(templates, '{"incomplete":');
+  assert.throws(() => new BridgeStore(dir), /templates\.json \(invalid JSON\)/);
+  assert.equal(fs.readFileSync(templates, 'utf8'), '{"incomplete":');
+});

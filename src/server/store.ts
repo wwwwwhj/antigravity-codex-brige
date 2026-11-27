@@ -46,13 +46,18 @@ function normalizeProcessState(raw: unknown): ProcessState {
   };
 }
 
-function readJsonSafe<T>(filePath: string, fallback: T): T {
+function readJson<T>(filePath: string, fallback: T): T {
   try {
-    if (!fs.existsSync(filePath)) return structuredClone(fallback);
     const raw = fs.readFileSync(filePath, 'utf8');
-    return JSON.parse(raw) as T;
-  } catch {
-    return structuredClone(fallback);
+    const value: unknown = JSON.parse(raw);
+    if (!value || typeof value !== 'object' || Array.isArray(value) !== Array.isArray(fallback)) {
+      throw new Error('unexpected JSON structure');
+    }
+    return value as T;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return structuredClone(fallback);
+    const reason = err instanceof SyntaxError ? 'invalid JSON' : (err as Error).message;
+    throw new Error(`Failed to load bridge data: ${filePath} (${reason})`, { cause: err });
   }
 }
 
@@ -95,7 +100,7 @@ export class BridgeStore {
     this.dataDir = dataDir;
     fs.mkdirSync(dataDir, { recursive: true });
 
-    const loadedSettings = readJsonSafe<Partial<BridgeSettings>>(
+    const loadedSettings = readJson<Partial<BridgeSettings>>(
       this.settingsPath,
       DEFAULT_SETTINGS,
     );
@@ -108,19 +113,14 @@ export class BridgeStore {
       defaultReasoningEffort: normalizeReasoningEffort(loadedSettings.defaultReasoningEffort),
     };
 
-    const loadedSuites = readJsonSafe<TemplateSuite[] | null>(this.templatesPath, null);
-    this.suites =
-      Array.isArray(loadedSuites) && loadedSuites.length > 0
-        ? loadedSuites
-        : structuredClone(DEFAULT_SUITES);
+    this.suites = readJson(this.templatesPath, DEFAULT_SUITES);
 
-    this.hourlyCounter = readJsonSafe<HourlyCounterState>(this.hourlyPath, {
+    this.hourlyCounter = readJson<HourlyCounterState>(this.hourlyPath, {
       windowStartIso: new Date().toISOString(),
       count: 0,
     });
-    this.normalizeHourlyWindow();
 
-    const loadedTasks = readJsonSafe<BridgeTask[]>(this.tasksPath, []);
+    const loadedTasks = readJson<BridgeTask[]>(this.tasksPath, []);
     const now = new Date().toISOString();
     // Clean up any stale in-flight tasks from a previous server crash/restart
     this.tasks = loadedTasks.map((t) => {
@@ -167,6 +167,7 @@ export class BridgeStore {
       return normalized;
     });
 
+    this.normalizeHourlyWindow();
     this.persistAll();
   }
 
@@ -193,15 +194,16 @@ export class BridgeStore {
     this.saveHourly();
   }
 
-  private normalizeHourlyWindow(nowMs = Date.now()): void {
+  private normalizeHourlyWindow(nowMs = Date.now()): boolean {
     const startMs = Date.parse(this.hourlyCounter.windowStartIso);
     if (!Number.isFinite(startMs) || nowMs - startMs >= HOUR_MS) {
       this.hourlyCounter = {
         windowStartIso: new Date(nowMs).toISOString(),
         count: 0,
       };
-      this.saveHourly();
+      return true;
     }
+    return false;
   }
 
   getTasks(): BridgeTask[] {
@@ -290,7 +292,7 @@ export class BridgeStore {
   }
 
   getHourlyCounter(nowMs = Date.now()): HourlyCounterState {
-    this.normalizeHourlyWindow(nowMs);
+    if (this.normalizeHourlyWindow(nowMs)) this.saveHourly();
     return this.hourlyCounter;
   }
 

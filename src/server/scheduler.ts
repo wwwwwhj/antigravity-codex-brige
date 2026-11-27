@@ -82,7 +82,7 @@ export class BridgeScheduler {
   private readonly runner: AgentRunner;
   private readonly git: GitHelper;
   private readonly activeHandles = new Map<string, ActiveExecutionControl>();
-  private readonly queueOrder: string[] = [];
+  private readonly queue = new Map<string, { prompt: string; resumeSessionId: string | null }>();
   private cachedBinary: CodexBinaryInfo;
   private logFlushTimer: ReturnType<typeof setTimeout> | null = null;
   private shuttingDown = false;
@@ -232,7 +232,7 @@ export class BridgeScheduler {
     if (task.status === 'working') {
       return false;
     } else if (task.status === 'queued') {
-      this.removeFromQueue(taskId);
+      this.queue.delete(taskId);
     }
     return this.store.deleteTask(taskId);
   }
@@ -280,13 +280,22 @@ export class BridgeScheduler {
     return { blocked: false, canQueue: false, reason: '' };
   }
 
-  dispatchTask(taskId: string, followupPrompt?: string, approvedCommand?: string, approvedCwd?: string): DispatchResponse {
+  dispatchTask(
+    taskId: string,
+    followupPrompt?: string,
+    approvedCommand?: string,
+    approvedCwd?: string,
+    draftPrompt?: string,
+  ): DispatchResponse {
     const task = this.store.getTask(taskId);
     if (!task) {
       return { ok: false, status: 'error', message: `未找到任务: ${taskId}` };
     }
     if (task.status === 'working') {
       return { ok: false, status: 'error', message: '任务已在执行中', task };
+    }
+    if (task.status === 'queued') {
+      return { ok: false, status: 'error', message: '任务已在排队中', task };
     }
     if (!fs.existsSync(task.cwd)) {
       return {
@@ -301,39 +310,23 @@ export class BridgeScheduler {
       return { ok: false, status: 'blocked', message: '请确认在宿主机执行的验收命令及目录', task };
     }
 
-    const isResume = Boolean(followupPrompt && followupPrompt.trim() && task.codexSessionId);
-    const promptToRun = isResume ? followupPrompt!.trim() : task.draftPrompt.trim();
+    const resumeSessionId = followupPrompt !== undefined && !task.ephemeral ? task.codexSessionId : null;
+    if (followupPrompt !== undefined && !resumeSessionId) {
+      return { ok: false, status: 'error', message: '当前任务没有可继续的 Codex 会话', task };
+    }
+    const promptToRun = (followupPrompt ?? draftPrompt ?? task.draftPrompt).trim();
     if (!promptToRun) {
       return { ok: false, status: 'error', message: '指令内容不能为空', task };
     }
 
-    // Store pending followup on task if queued
-    if (isResume) {
-      task.events.push({
-        id: `ev_${Date.now()}_fu`,
-        kind: 'followup',
-        timestamp: new Date().toISOString(),
-        text: promptToRun,
-      });
-    }
-
     const guard = this.evaluateGuard(task);
-    if (guard.blocked) {
-      if (guard.canQueue) {
-        task.status = 'queued';
-        task.updatedAt = new Date().toISOString();
-        if (!this.queueOrder.includes(task.id)) {
-          this.queueOrder.push(task.id);
-        }
-        this.store.upsertTask(task);
-        return {
-          ok: true,
-          status: 'queued',
-          message: `${guard.reason} 已加入本地等待队列。`,
-          task,
-        };
-      }
-      if (isResume) task.events.pop();
+    const draftChanged = draftPrompt !== undefined && draftPrompt !== task.draftPrompt;
+    if (draftChanged) {
+      task.draftPrompt = draftPrompt;
+      task.updatedAt = new Date().toISOString();
+    }
+    if (guard.blocked && !guard.canQueue) {
+      if (draftChanged) this.flushTaskUpsert(task);
       return {
         ok: false,
         status: 'blocked',
@@ -342,11 +335,24 @@ export class BridgeScheduler {
       };
     }
 
-    this.startExecution(task, promptToRun, isResume);
+    if (guard.blocked) {
+      task.status = 'queued';
+      task.updatedAt = new Date().toISOString();
+      this.store.upsertTask(task);
+      this.queue.set(task.id, { prompt: promptToRun, resumeSessionId });
+      return {
+        ok: true,
+        status: 'queued',
+        message: `${guard.reason} 已加入本地等待队列。`,
+        task,
+      };
+    }
+
+    this.startExecution(task, promptToRun, resumeSessionId);
     return {
       ok: true,
       status: 'started',
-      message: isResume ? '已启动 Codex resume 返工任务' : '已派发给本地官方 Codex CLI',
+      message: resumeSessionId ? '已启动 Codex resume 返工任务' : '已派发给本地官方 Codex CLI',
       task,
     };
   }
@@ -358,7 +364,7 @@ export class BridgeScheduler {
     }
 
     if (task.status === 'queued') {
-      this.removeFromQueue(taskId);
+      this.queue.delete(taskId);
       task.status = task.codexSessionId ? 'done' : 'waiting_approval';
       task.updatedAt = new Date().toISOString();
       this.store.upsertTask(task);
@@ -400,7 +406,7 @@ export class BridgeScheduler {
       }
     }
     this.activeHandles.clear();
-    this.queueOrder.length = 0;
+    this.queue.clear();
     try {
       this.store.saveTasks();
     } catch {
@@ -450,13 +456,8 @@ export class BridgeScheduler {
     this.store.upsertTask(task);
   }
 
-  private removeFromQueue(taskId: string): void {
-    const idx = this.queueOrder.indexOf(taskId);
-    if (idx >= 0) this.queueOrder.splice(idx, 1);
-  }
-
-  private startExecution(task: BridgeTask, prompt: string, isResume: boolean): void {
-    this.removeFromQueue(task.id);
+  private startExecution(task: BridgeTask, prompt: string, resumeSessionId: string | null): void {
+    this.queue.delete(task.id);
     const settings = this.store.getSettings();
     const now = new Date().toISOString();
 
@@ -477,7 +478,15 @@ export class BridgeScheduler {
       lastEventAt: now,
       exitedAt: null,
     };
-    this.appendLog(task, `--- ${isResume ? 'resume' : 'exec'} (${now}) ---`);
+    if (resumeSessionId) {
+      task.events.push({
+        id: `ev_${Date.now()}_fu`,
+        kind: 'followup',
+        timestamp: now,
+        text: prompt,
+      });
+    }
+    this.appendLog(task, `--- ${resumeSessionId ? 'resume' : 'exec'} (${now}) ---`);
     this.flushTaskUpsert(task);
 
     let cancelRequested = false;
@@ -500,7 +509,7 @@ export class BridgeScheduler {
       model: task.model || undefined,
       reasoningEffort: task.reasoningEffort || undefined,
       ephemeral: task.ephemeral,
-      resumeSessionId: isResume ? task.codexSessionId : null,
+      resumeSessionId,
       timeoutMs: settings.timeoutMinutes * 60 * 1000,
       customCodexPath: settings.codexPath,
       onSpawn: (pid) => {
@@ -714,22 +723,15 @@ export class BridgeScheduler {
   }
 
   pumpQueue(): void {
-    if (this.queueOrder.length === 0) return;
-    const candidates = [...this.queueOrder];
-    for (const taskId of candidates) {
+    for (const [taskId, pending] of this.queue) {
       const task = this.store.getTask(taskId);
       if (!task || task.status !== 'queued') {
-        this.removeFromQueue(taskId);
+        this.queue.delete(taskId);
         continue;
       }
       const guard = this.evaluateGuard(task);
       if (!guard.blocked) {
-        const lastEvent = task.events[task.events.length - 1];
-        const isResume = Boolean(
-          lastEvent && lastEvent.kind === 'followup' && task.codexSessionId,
-        );
-        const prompt = isResume ? lastEvent.text : task.draftPrompt;
-        this.startExecution(task, prompt, isResume);
+        this.startExecution(task, pending.prompt, pending.resumeSessionId);
       }
     }
   }

@@ -315,6 +315,38 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     assert.equal(scheduler.getTask(t2.id)?.status, 'working');
   });
 
+  it('runs the approved prompt and never reuses a cancelled queued followup', async (t) => {
+    const { dataDir, repoA } = makeTempDirs();
+    t.after(() => fs.rmSync(path.dirname(dataDir), { recursive: true, force: true }));
+    const store = new BridgeStore(dataDir);
+    const runner = new ControllableRunner();
+    const scheduler = new BridgeScheduler(store, runner, new FakeGitHelper());
+    scheduler.saveSettings({ maxConcurrent: 1, overflowPolicy: 'queue' });
+    const draft = { title: 'Task', prompt: 'OLD', cwd: repoA, conversationId: 'conv', conversationTitle: 'Conv' };
+    const task = await scheduler.pushDraft({ ...draft, ephemeral: false });
+    const blocker = await scheduler.pushDraft(draft);
+
+    assert.equal(scheduler.dispatchTask(task.id, undefined, undefined, undefined, 'NEW').status, 'started');
+    assert.equal(runner.runs[0].options.prompt, 'NEW');
+    const savedTasks = JSON.parse(fs.readFileSync(path.join(dataDir, 'tasks.json'), 'utf8'));
+    assert.equal(savedTasks.find(({ id }: { id: string }) => id === task.id).draftPrompt, 'NEW');
+    runner.runs[0].finish({ sessionId: 'previous-session' });
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.equal(scheduler.dispatchTask(blocker.id).status, 'started');
+    assert.equal(scheduler.dispatchTask(task.id, 'CANCELLED').status, 'queued');
+    assert.equal(scheduler.cancelTask(task.id).ok, true);
+    await scheduler.updateDraft({ taskId: task.id, ephemeral: true });
+    assert.equal(scheduler.dispatchTask(task.id, undefined, undefined, undefined, '  FRESH  ').status, 'queued');
+    runner.runs[1].finish({});
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.equal(runner.runs.length, 3);
+    assert.equal(runner.runs[2].options.prompt, 'FRESH');
+    assert.equal(runner.runs[2].options.resumeSessionId, null);
+    assert.equal(runner.runs[2].options.ephemeral, true);
+  });
+
   it('enforces same-workspace write lock even when maxConcurrent=2', async () => {
     const { dataDir, repoA } = makeTempDirs();
     const store = new BridgeStore(dataDir);

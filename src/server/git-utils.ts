@@ -69,43 +69,40 @@ export class LocalGitHelper implements GitHelper {
     const normalized = path.resolve(cwd);
     if (!fs.existsSync(normalized)) return [];
 
-    const statusRes = await runGit(normalized, ['status', '--porcelain', '-uall']);
-    if (!statusRes.ok || !statusRes.stdout.trim()) return [];
+    const rootRes = await runGit(normalized, ['rev-parse', '--show-toplevel']);
+    if (!rootRes.ok) return [];
+    const root = rootRes.stdout.replace(/\r?\n$/, '');
+    const statusRes = await runGit(root, ['status', '--porcelain=v1', '-z', '-uall']);
+    if (!statusRes.ok || !statusRes.stdout) return [];
 
-    const numstatRes = await runGit(normalized, ['diff', '--numstat', 'HEAD']);
+    const numstatRes = await runGit(root, ['diff', '--numstat', '-z', 'HEAD']);
     const statMap = new Map<string, { additions: number; deletions: number }>();
     if (numstatRes.ok) {
-      for (const line of numstatRes.stdout.split(/\r?\n/)) {
-        if (!line.trim()) continue;
-        const parts = line.split('\t');
-        if (parts.length >= 3) {
-          const additions = parts[0] === '-' ? 0 : Number.parseInt(parts[0], 10) || 0;
-          const deletions = parts[1] === '-' ? 0 : Number.parseInt(parts[1], 10) || 0;
-          const filePath = parts[parts.length - 1].trim();
-          statMap.set(filePath, { additions, deletions });
-        }
+      const fields = numstatRes.stdout.split('\0').values();
+      for (const field of fields) {
+        const match = /^(\d+|-)\t(\d+|-)\t([\s\S]*)$/.exec(field);
+        if (!match) continue;
+        const [, added, deleted, ordinaryPath] = match;
+        if (!ordinaryPath) fields.next();
+        const filePath = ordinaryPath || fields.next().value;
+        if (filePath) statMap.set(filePath, {
+          additions: Number(added) || 0,
+          deletions: Number(deleted) || 0,
+        });
       }
     }
-
-    const lines = statusRes.stdout
-      .split(/\r?\n/)
-      .filter((l) => l.length >= 4)
-      .slice(0, MAX_FILES);
 
     const results: DiffFileEntry[] = [];
     let totalChars = 0;
 
-    for (const line of lines) {
-      const code = line.slice(0, 2).trim() || 'M';
-      let relPath = line.slice(3).trim();
-      if (relPath.includes(' -> ')) {
-        relPath = relPath.split(' -> ').pop()!.trim();
-      }
-      if (relPath.startsWith('"') && relPath.endsWith('"')) {
-        relPath = relPath.slice(1, -1);
-      }
+    const records = statusRes.stdout.split('\0').values();
+    for (const record of records) {
+      if (!record || results.length >= MAX_FILES) break;
+      const code = record.slice(0, 2).trim() || 'M';
+      const relPath = record.slice(3);
+      const oldPath = /[RC]/.test(code) ? records.next().value : undefined;
 
-      const absPath = path.resolve(normalized, relPath);
+      const absPath = path.resolve(root, relPath);
       let additions = statMap.get(relPath)?.additions ?? 0;
       let deletions = statMap.get(relPath)?.deletions ?? 0;
       let diff = '';
@@ -125,7 +122,9 @@ export class LocalGitHelper implements GitHelper {
             diff = '(binary or unreadable new file)';
           }
         } else {
-          const fileDiff = await runGit(normalized, ['diff', 'HEAD', '--', relPath]);
+          const fileDiff = await runGit(root, [
+            '--literal-pathspecs', 'diff', 'HEAD', '--', relPath, ...(oldPath ? [oldPath] : []),
+          ]);
           diff = fileDiff.ok
             ? truncateText(fileDiff.stdout.trim(), MAX_DIFF_CHARS_PER_FILE)
             : '';
@@ -136,7 +135,7 @@ export class LocalGitHelper implements GitHelper {
       }
 
       results.push({
-        path: relPath.replace(/\\/g, '/'),
+        path: relPath,
         absPath,
         status: code,
         additions,

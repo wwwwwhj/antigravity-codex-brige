@@ -356,7 +356,7 @@ const TOOLS = [
     _meta: { ui: { visibility: ['app'] } },
   },
   {
-    name: 'app_dispatch_task',
+    name: 'app_dispatch_approved_task',
     title: 'Dispatch Task to Codex',
     description: 'Internal UI tool triggered only by explicit user button click to launch or resume Codex CLI.',
     inputSchema: {
@@ -364,6 +364,7 @@ const TOOLS = [
       required: ['task_id'],
       properties: {
         task_id: { type: 'string' },
+        draft_prompt: { type: 'string' },
         followup_prompt: { type: 'string' },
         approved_command: { type: 'string' },
         approved_cwd: { type: 'string' },
@@ -648,12 +649,18 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       return snapshotResult('deleted');
     }
 
-    case 'app_dispatch_task': {
+    case 'app_dispatch_approved_task': {
+      const draftPrompt = typeof args.draft_prompt === 'string' ? args.draft_prompt : undefined;
+      const followupPrompt = typeof args.followup_prompt === 'string' ? args.followup_prompt : undefined;
+      if ((draftPrompt === undefined) === (followupPrompt === undefined)) {
+        throw new Error('派发时必须提供本次确认的固定指令或返工指令');
+      }
       const res = scheduler.dispatchTask(
         String(args.task_id || ''),
-        typeof args.followup_prompt === 'string' ? args.followup_prompt : undefined,
+        followupPrompt,
         typeof args.approved_command === 'string' ? args.approved_command : undefined,
         typeof args.approved_cwd === 'string' ? args.approved_cwd : undefined,
+        draftPrompt,
       );
       return snapshotResult(res.message, { dispatch: res });
     }
@@ -697,16 +704,18 @@ async function main(): Promise<void> {
   const dataDir = resolveDataDir();
   // Acquire ownership before startup recovery can modify another server's tasks.
   const lock = await acquireDataDirLock(dataDir);
-  cleanupStaleOutputFiles();
-
-  store = new BridgeStore(dataDir, {
-    onRecoverActivePid: (pid) => {
-      cleanupOrphanCodexPid(pid);
-    },
-  });
-  const runner = new CodexCliRunner();
-  const git = new LocalGitHelper();
-  scheduler = new BridgeScheduler(store, runner, git);
+  try {
+    cleanupStaleOutputFiles();
+    store = new BridgeStore(dataDir, {
+      onRecoverActivePid: (pid) => {
+        cleanupOrphanCodexPid(pid);
+      },
+    });
+    scheduler = new BridgeScheduler(store, new CodexCliRunner(), new LocalGitHelper());
+  } catch (err) {
+    lock.release();
+    throw err;
+  }
 
   let cleanedUp = false;
   const shutdown = (force = false) => {

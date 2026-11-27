@@ -50,7 +50,7 @@ const uiState = {
   showNewSuite: false,
   editingTemplateId: null as string | null,
   followupDrafts: {} as Record<string, string>,
-  draftEditTimer: null as ReturnType<typeof setTimeout> | null,
+  draftEdit: null as { taskId: string; prompt: string; timer: ReturnType<typeof setTimeout> } | null,
   pollTimer: null as ReturnType<typeof setTimeout> | null,
   pollInFlight: false,
   manualDraftModalCwd: null as string | null,
@@ -140,6 +140,10 @@ async function callAppTool(
 ): Promise<ToolStructuredPayload | null> {
   try {
     const res = await app.callServerTool({ name, arguments: args });
+    if (res.isError) {
+      const detail = res.content?.find((item) => item.type === 'text');
+      throw new Error(detail?.text ?? '后台未完成操作');
+    }
     const payload = (res?.structuredContent ?? null) as ToolStructuredPayload | null;
     if (payload) applyPayload(payload);
     return payload;
@@ -737,8 +741,10 @@ function renderComposer(): void {
   document.getElementById('composer-mode-badge')!.textContent = isResume ? 'resume' : 'exec';
 
   const ta = document.getElementById('composer-input') as HTMLTextAreaElement;
-  const desired = isResume ? (uiState.followupDrafts[task.id] ?? '') : task.draftPrompt;
-  if (document.activeElement !== ta && ta.value !== desired) {
+  const pending = uiState.draftEdit?.taskId === task.id ? uiState.draftEdit.prompt : undefined;
+  const desired = isResume ? (uiState.followupDrafts[task.id] ?? '') : pending ?? task.draftPrompt;
+  if (ta.dataset.taskId !== task.id || (document.activeElement !== ta && ta.value !== desired)) {
+    ta.dataset.taskId = task.id;
     ta.value = desired;
   }
   ta.placeholder = isResume
@@ -1123,9 +1129,20 @@ function renderInspector(): void {
 }
 
 // ==================== EVENT WIRING ====================
+function discardDraftEdit(taskId: string): void {
+  const edit = uiState.draftEdit;
+  if (edit?.taskId !== taskId) return;
+  clearTimeout(edit.timer);
+  uiState.draftEdit = null;
+}
+
 async function openWorkspaceFile(absPath: string): Promise<void> {
-  const normalized = absPath.replace(/\\/g, '/');
-  const uri = normalized.startsWith('/') ? `file://${normalized}` : `file:///${normalized}`;
+  const normalized = /^(?:[A-Za-z]:[\\/]|\\\\)/.test(absPath) ? absPath.replace(/\\/g, '/') : absPath;
+  const encoded = normalized.split('/').map((part, index) =>
+    index === 0 && /^[A-Za-z]:$/.test(part) ? part : encodeURIComponent(part),
+  ).join('/');
+  const uri = encoded.startsWith('//') ? `file:${encoded}`
+    : encoded.startsWith('/') ? `file://${encoded}` : `file:///${encoded}`;
   try {
     await app.request(
       {
@@ -1190,6 +1207,7 @@ function wireEvents(): void {
       .flatMap((s) => s.templates)
       .find((t) => t.id === tplId);
     if (!tpl) return;
+    discardDraftEdit(task.id);
     await callAppTool('app_update_draft', {
       task_id: task.id,
       template_id: tpl.id,
@@ -1258,14 +1276,17 @@ function wireEvents(): void {
       return;
     }
     task.draftPrompt = val;
-    if (uiState.draftEditTimer) clearTimeout(uiState.draftEditTimer);
-    uiState.draftEditTimer = setTimeout(() => {
+    clearTimeout(uiState.draftEdit?.timer);
+    const timer = setTimeout(async () => {
       const latest = getSelectedTask();
       if (!latest || latest.id !== task.id || latest.status === 'working' || latest.status === 'queued') {
+        discardDraftEdit(task.id);
         return;
       }
-      void callAppTool('app_update_draft', { task_id: task.id, prompt: val });
+      const result = await callAppTool('app_update_draft', { task_id: task.id, prompt: val });
+      if (uiState.draftEdit?.timer === timer && result) discardDraftEdit(task.id);
     }, 500);
+    uiState.draftEdit = { taskId: task.id, prompt: val, timer };
   });
 
   document.getElementById('btn-primary-action')!.addEventListener('click', async () => {
@@ -1279,6 +1300,11 @@ function wireEvents(): void {
     const followup = isResume ? (uiState.followupDrafts[task.id] ?? '').trim() : '';
     if (isResume && !followup) {
       showToast('请先在输入框填写 resume 返工意见');
+      return;
+    }
+    const prompt = (document.getElementById('composer-input') as HTMLTextAreaElement).value;
+    if (!isResume && !prompt.trim()) {
+      showToast('指令内容不能为空');
       return;
     }
     const approval = { approved_command: task.verifyCommand, approved_cwd: task.cwd };
@@ -1298,18 +1324,19 @@ function wireEvents(): void {
       await closed;
       const decision = dialog.returnValue;
       dialog.remove();
-      if (decision !== 'approve') return;
+      if (decision !== 'approve' || getSelectedTask()?.id !== task.id) return;
     }
     if (isResume) {
-      uiState.followupDrafts[task.id] = '';
-      await callAppTool('app_dispatch_task', { task_id: task.id, ...approval, followup_prompt: followup });
-    } else {
-      // Flush latest prompt before dispatching
-      const ta = document.getElementById('composer-input') as HTMLTextAreaElement;
-      if (ta.value !== task.draftPrompt) {
-        await callAppTool('app_update_draft', { task_id: task.id, prompt: ta.value });
+      const result = await callAppTool('app_dispatch_approved_task', { task_id: task.id, ...approval, followup_prompt: followup });
+      if (result?.dispatch?.ok && uiState.followupDrafts[task.id]?.trim() === followup) {
+        delete uiState.followupDrafts[task.id];
       }
-      await callAppTool('app_dispatch_task', { task_id: task.id, ...approval });
+    } else {
+      const edit = uiState.draftEdit?.taskId === task.id ? uiState.draftEdit : null;
+      clearTimeout(edit?.timer);
+      const result = await callAppTool('app_dispatch_approved_task', { task_id: task.id, ...approval, draft_prompt: prompt });
+      const saved = result?.snapshot?.tasks.some((updated) => updated.id === task.id && updated.draftPrompt === prompt);
+      if (edit && edit === uiState.draftEdit && saved) discardDraftEdit(task.id);
     }
   });
 
@@ -1477,6 +1504,7 @@ function wireEvents(): void {
       const task = getSelectedTask();
       const tpl = getActiveSuite()?.templates.find((t) => t.id === target.dataset.applyTpl);
       if (!task || !tpl || task.status === 'working' || task.status === 'queued') return;
+      discardDraftEdit(task.id);
       const res = await callAppTool('app_update_draft', {
         task_id: task.id,
         template_id: tpl.id,
