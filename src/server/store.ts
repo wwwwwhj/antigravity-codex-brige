@@ -6,7 +6,11 @@ import type {
   HourlyCounterState,
   TemplateSuite,
 } from '../shared/types.ts';
-import { DEFAULT_SETTINGS, DEFAULT_SUITES } from '../shared/default-presets.ts';
+import {
+  DEFAULT_SETTINGS,
+  DEFAULT_SUITES,
+  normalizeReasoningEffort,
+} from '../shared/default-presets.ts';
 
 const MAX_STORED_TASKS = 100;
 const HOUR_MS = 60 * 60 * 1000;
@@ -44,7 +48,13 @@ export class BridgeStore {
       this.settingsPath,
       DEFAULT_SETTINGS,
     );
-    this.settings = { ...DEFAULT_SETTINGS, ...loadedSettings };
+    this.settings = {
+      ...DEFAULT_SETTINGS,
+      ...loadedSettings,
+      defaultModel:
+        typeof loadedSettings.defaultModel === 'string' ? loadedSettings.defaultModel.trim() : '',
+      defaultReasoningEffort: normalizeReasoningEffort(loadedSettings.defaultReasoningEffort),
+    };
 
     const loadedSuites = readJsonSafe<TemplateSuite[] | null>(this.templatesPath, null);
     this.suites =
@@ -62,25 +72,30 @@ export class BridgeStore {
     const now = new Date().toISOString();
     // Clean up any stale in-flight tasks from a previous server crash/restart
     this.tasks = loadedTasks.map((t) => {
-      if (t.status === 'working' || t.status === 'queued') {
+      const normalized = {
+        ...t,
+        model: typeof t.model === 'string' ? t.model.trim() : '',
+        reasoningEffort: normalizeReasoningEffort(t.reasoningEffort),
+      };
+      if (normalized.status === 'working' || normalized.status === 'queued') {
         return {
-          ...t,
-          status: 'aborted',
+          ...normalized,
+          status: 'aborted' as const,
           finishedAt: now,
           updatedAt: now,
           errorMessage: 'MCP server restarted while task was active.',
           events: [
-            ...t.events,
+            ...normalized.events,
             {
               id: `ev_${Date.now()}_restart`,
-              kind: 'system',
+              kind: 'system' as const,
               timestamp: now,
               text: '服务重启，已安全终止残留的运行/排队状态。',
             },
           ],
         };
       }
-      return t;
+      return normalized;
     });
 
     this.persistAll();
@@ -186,6 +201,8 @@ export class BridgeStore {
     next.overflowPolicy = next.overflowPolicy === 'queue' ? 'queue' : 'block';
     next.workspaceWriteLock = Boolean(next.workspaceWriteLock);
     next.defaultEphemeral = Boolean(next.defaultEphemeral);
+    next.defaultModel = typeof next.defaultModel === 'string' ? next.defaultModel.trim() : '';
+    next.defaultReasoningEffort = normalizeReasoningEffort(next.defaultReasoningEffort);
     next.codexPath = typeof next.codexPath === 'string' ? next.codexPath.trim() : '';
     this.settings = next;
     writeJsonAtomic(this.settingsPath, this.settings);

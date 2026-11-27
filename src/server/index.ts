@@ -16,7 +16,8 @@ import { CodexCliRunner } from './codex-runner.ts';
 import { LocalGitHelper } from './git-utils.ts';
 import { BridgeScheduler } from './scheduler.ts';
 import { BridgeStore } from './store.ts';
-import type { BridgeSettings, SandboxMode, TemplateSuite } from '../shared/types.ts';
+import type { BridgeSettings, ReasoningEffort, SandboxMode, TemplateSuite } from '../shared/types.ts';
+import { normalizeReasoningEffort } from '../shared/default-presets.ts';
 
 const APP_URI = 'ui://codex-bridge/app.html';
 const APP_MIME = 'text/html;profile=mcp-app';
@@ -157,6 +158,15 @@ const TOOLS = [
         },
         template_id: { type: 'string', description: 'Optional template ID if drafted from a preset.' },
         template_name: { type: 'string', description: 'Optional template display name.' },
+        model: {
+          type: 'string',
+          description: 'Optional Codex CLI model override (e.g. gpt-5.4, gpt-5.3-codex). Empty uses config.toml default.',
+        },
+        reasoning_effort: {
+          type: 'string',
+          enum: ['', 'minimal', 'low', 'medium', 'high', 'xhigh'],
+          description: 'Optional Codex CLI model_reasoning_effort override. Empty uses config.toml default.',
+        },
         ephemeral: {
           type: 'boolean',
           description: 'If true, runs Codex with --ephemeral without saving to Codex Desktop history.',
@@ -216,6 +226,11 @@ const TOOLS = [
         verify_command: { type: 'string' },
         template_id: { type: 'string' },
         template_name: { type: 'string' },
+        model: { type: 'string' },
+        reasoning_effort: {
+          type: 'string',
+          enum: ['', 'minimal', 'low', 'medium', 'high', 'xhigh'],
+        },
       },
     },
     _meta: { ui: { visibility: ['app'] } },
@@ -236,6 +251,11 @@ const TOOLS = [
         verify_command: { type: 'string' },
         template_id: { type: 'string' },
         template_name: { type: 'string' },
+        model: { type: 'string' },
+        reasoning_effort: {
+          type: 'string',
+          enum: ['', 'minimal', 'low', 'medium', 'high', 'xhigh'],
+        },
         ephemeral: { type: 'boolean' },
       },
     },
@@ -410,11 +430,22 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         verifyCommand: typeof args.verify_command === 'string' ? args.verify_command : '',
         templateId: typeof args.template_id === 'string' ? args.template_id : '',
         templateName: typeof args.template_name === 'string' ? args.template_name : '自定义指令',
+        model: typeof args.model === 'string' ? args.model : undefined,
+        reasoningEffort:
+          typeof args.reasoning_effort === 'string'
+            ? normalizeReasoningEffort(args.reasoning_effort)
+            : undefined,
         ephemeral: typeof args.ephemeral === 'boolean' ? args.ephemeral : undefined,
       });
 
+      const modelMeta = [
+        task.model ? `model=${task.model}` : '',
+        task.reasoningEffort ? `effort=${task.reasoningEffort}` : '',
+      ]
+        .filter(Boolean)
+        .join(', ');
       return {
-        content: [{ type: 'text', text: `已推送草稿「${task.title}」(task_id=${task.id}, project=${task.project}, branch=${task.branch}, sandbox=${task.sandbox}) 至 Codex Bridge 面板，等待用户手动确认后派发。` }],
+        content: [{ type: 'text', text: `已推送草稿「${task.title}」(task_id=${task.id}, project=${task.project}, branch=${task.branch}, sandbox=${task.sandbox}${modelMeta ? `, ${modelMeta}` : ''}) 至 Codex Bridge 面板，等待用户手动确认后派发。` }],
         structuredContent: {
           focusTaskId: task.id,
           currentConversationId: task.conversationId,
@@ -470,7 +501,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           s.templates
             .map(
               (t) =>
-                `- [${t.id}] ${t.name} | sandbox=${t.sandbox}${t.verifyCommand ? ` | verify=\`${t.verifyCommand}\`` : ''}`,
+                `- [${t.id}] ${t.name} | sandbox=${t.sandbox}${t.model ? ` | model=${t.model}` : ''}${t.reasoningEffort ? ` | effort=${t.reasoningEffort}` : ''}${t.verifyCommand ? ` | verify=\`${t.verifyCommand}\`` : ''}`,
             )
             .join('\n'),
       );
@@ -495,6 +526,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         verifyCommand: typeof args.verify_command === 'string' ? args.verify_command : '',
         templateId: typeof args.template_id === 'string' ? args.template_id : '',
         templateName: typeof args.template_name === 'string' ? args.template_name : '自由指令',
+        model: typeof args.model === 'string' ? args.model : undefined,
+        reasoningEffort:
+          typeof args.reasoning_effort === 'string'
+            ? normalizeReasoningEffort(args.reasoning_effort)
+            : undefined,
       });
       return snapshotResult('created', { focusTaskId: task.id });
     }
@@ -512,6 +548,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         verifyCommand: typeof args.verify_command === 'string' ? args.verify_command : undefined,
         templateId: typeof args.template_id === 'string' ? args.template_id : undefined,
         templateName: typeof args.template_name === 'string' ? args.template_name : undefined,
+        model: typeof args.model === 'string' ? args.model : undefined,
+        reasoningEffort:
+          typeof args.reasoning_effort === 'string'
+            ? (normalizeReasoningEffort(args.reasoning_effort) as ReasoningEffort)
+            : undefined,
         ephemeral: typeof args.ephemeral === 'boolean' ? args.ephemeral : undefined,
       });
       return snapshotResult('updated', { focusTaskId: task.id });

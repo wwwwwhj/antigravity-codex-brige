@@ -1,5 +1,7 @@
 export type SandboxMode = 'read-only' | 'workspace-write';
 
+export type ReasoningEffort = '' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
+
 export type TaskStatus =
   | 'waiting_approval'
   | 'queued'
@@ -48,6 +50,8 @@ export interface BridgeTask {
   draftPrompt: string;
   verifyCommand: string;
   sandbox: SandboxMode;
+  model: string;
+  reasoningEffort: ReasoningEffort;
   ephemeral: boolean;
   codexSessionId: string | null;
   status: TaskStatus;
@@ -70,6 +74,8 @@ export interface InstructionTemplate {
   sandbox: SandboxMode;
   verifyCommand: string;
   prompt: string;
+  model?: string;
+  reasoningEffort?: ReasoningEffort;
   ephemeral?: boolean;
 }
 
@@ -86,6 +92,8 @@ export interface BridgeSettings {
   timeoutMinutes: number;
   hourlyCap: number;
   defaultEphemeral: boolean;
+  defaultModel: string;
+  defaultReasoningEffort: ReasoningEffort;
   codexPath: string;
 }
 

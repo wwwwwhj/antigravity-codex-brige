@@ -8,10 +8,16 @@ import type {
   BridgeSettings,
   BridgeSnapshot,
   BridgeTask,
+  ReasoningEffort,
   SandboxMode,
   TaskStatus,
   TemplateSuite,
 } from '../shared/types.ts';
+import {
+  MODEL_PRESETS,
+  REASONING_EFFORT_OPTIONS,
+  normalizeReasoningEffort,
+} from '../shared/default-presets.ts';
 
 interface ToolStructuredPayload {
   snapshot?: BridgeSnapshot;
@@ -498,6 +504,8 @@ function renderStage(): void {
           <span class="pill truncate">${esc(task.templateName || '自由指令')}</span>
         </div>
         <div class="row shrink-0">
+          ${task.model ? `<span class="pill mono">${esc(task.model)}</span>` : ''}
+          ${task.reasoningEffort ? `<span class="pill mono">${esc(task.reasoningEffort)}</span>` : ''}
           <span class="mono" style="font-size:11px;color:var(--text-secondary)">${esc(task.sandbox)}</span>
           <button class="btn-ghost" data-delete-task="${esc(task.id)}" title="删除任务" style="font-size:11px">删除</button>
         </div>
@@ -622,6 +630,8 @@ function renderComposer(): void {
 
   const tSelect = document.getElementById('composer-template-select') as HTMLSelectElement;
   const suites = getSuites();
+  const locked = task.status === 'working' || task.status === 'queued';
+  tSelect.disabled = locked;
   tSelect.innerHTML =
     `<option value="">套用模板...</option>` +
     suites
@@ -636,12 +646,39 @@ function renderComposer(): void {
       )
       .join('');
 
-  const permBtn = document.getElementById('composer-perm-btn')!;
+  const mSelect = document.getElementById('composer-model-select') as HTMLSelectElement;
+  const curModel = (task.model || '').trim();
+  const modelChoices = Array.from(
+    new Set([
+      ...MODEL_PRESETS,
+      ...(uiState.snapshot?.settings.defaultModel ? [uiState.snapshot.settings.defaultModel] : []),
+      ...(curModel ? [curModel] : []),
+    ]),
+  );
+  mSelect.disabled = locked;
+  mSelect.innerHTML =
+    `<option value="" ${!curModel ? 'selected' : ''}>默认模型</option>` +
+    modelChoices
+      .map((m) => `<option value="${esc(m)}" ${m === curModel ? 'selected' : ''}>${esc(m)}</option>`)
+      .join('') +
+    `<option value="__custom__">自定义模型...</option>`;
+
+  const eSelect = document.getElementById('composer-effort-select') as HTMLSelectElement;
+  const curEffort = normalizeReasoningEffort(task.reasoningEffort);
+  eSelect.disabled = locked;
+  eSelect.innerHTML = REASONING_EFFORT_OPTIONS.map(
+    (opt) =>
+      `<option value="${esc(opt.value)}" ${opt.value === curEffort ? 'selected' : ''}>${esc(opt.label)}</option>`,
+  ).join('');
+
+  const permBtn = document.getElementById('composer-perm-btn') as HTMLButtonElement;
+  permBtn.disabled = locked;
   permBtn.textContent = task.sandbox === 'read-only' ? '只读沙箱' : '允许改文件';
   permBtn.style.borderColor =
     task.sandbox === 'workspace-write' ? 'var(--border-warning)' : 'var(--border-primary)';
 
-  const ephBtn = document.getElementById('composer-ephemeral-btn')!;
+  const ephBtn = document.getElementById('composer-ephemeral-btn') as HTMLButtonElement;
+  ephBtn.disabled = locked;
   ephBtn.textContent = task.ephemeral ? '临时(不留历史)' : '保留会话';
 
   const isResume = task.status === 'done' && Boolean(task.codexSessionId) && !task.ephemeral;
@@ -656,9 +693,11 @@ function renderComposer(): void {
     ? '输入补充返工意见（走 codex exec resume 延续本会话）...'
     : '微调固定指令内容后，点击右侧「确认并派发」...';
 
+  const modelFlag = curModel ? ` -m ${curModel}` : '';
+  const effortFlag = curEffort ? ` -c model_reasoning_effort=${curEffort}` : '';
   document.getElementById('composer-cli-hint')!.textContent = isResume
-    ? `codex exec resume ${task.codexSessionId} --json`
-    : `codex exec --sandbox ${task.sandbox}${task.ephemeral ? ' --ephemeral' : ''} -C ${task.cwd}`;
+    ? `codex exec resume${modelFlag}${effortFlag} ${task.codexSessionId} --json`
+    : `codex exec --sandbox ${task.sandbox}${modelFlag}${effortFlag}${task.ephemeral ? ' --ephemeral' : ''} -C ${task.cwd}`;
 
   const guard = computeGuard(task);
   const guardEl = document.getElementById('composer-guard')!;
@@ -789,6 +828,18 @@ function renderInspector(): void {
                         <option value="workspace-write" ${editing?.sandbox !== 'read-only' ? 'selected' : ''}>允许改文件 (workspace-write)</option>
                         <option value="read-only" ${editing?.sandbox === 'read-only' ? 'selected' : ''}>只读分析 (read-only)</option>
                       </select>
+                      <div class="grid-2">
+                        <input id="ed-tpl-model" class="input mono" list="codex-model-presets" placeholder="模型（可选，留空默认）" value="${esc(editing?.model || '')}" />
+                        <select id="ed-tpl-effort" class="select mono">
+                          ${REASONING_EFFORT_OPTIONS.map(
+                            (opt) =>
+                              `<option value="${esc(opt.value)}" ${opt.value === normalizeReasoningEffort(editing?.reasoningEffort) ? 'selected' : ''}>${esc(opt.label)}</option>`,
+                          ).join('')}
+                        </select>
+                      </div>
+                      <datalist id="codex-model-presets">
+                        ${MODEL_PRESETS.map((m) => `<option value="${esc(m)}"></option>`).join('')}
+                      </datalist>
                       <textarea id="ed-tpl-prompt" class="textarea" rows="4" placeholder="固定指令与约束...">${esc(editing?.prompt || '')}</textarea>
                       <input id="ed-tpl-verify" class="input mono" placeholder="默认验收命令（可选）" value="${esc(editing?.verifyCommand || '')}" />
                       <div class="row" style="justify-content:flex-end">
@@ -819,6 +870,7 @@ function renderInspector(): void {
                     </div>
                   </div>
                   <div style="font-size:11px;color:var(--text-secondary)" class="truncate">${esc(t.prompt)}</div>
+                  ${t.model || t.reasoningEffort ? `<div class="mono truncate" style="font-size:11px;color:var(--text-info)">${esc([t.model || '默认模型', t.reasoningEffort || '默认思考'].join(' · '))}</div>` : ''}
                   ${t.verifyCommand ? `<div class="mono truncate" style="font-size:11px;color:var(--text-tertiary)">验收: ${esc(t.verifyCommand)}</div>` : ''}
                 </div>
               </div>
@@ -894,6 +946,29 @@ function renderInspector(): void {
               <button class="pill ${s.defaultEphemeral ? 'pill-solid-info' : ''}" data-toggle-ephemeral-def="1">
                 ${s.defaultEphemeral ? '开启' : '关闭'}
               </button>
+            </div>
+
+            <div class="divider"></div>
+
+            <div class="stack-sm">
+              <div style="font-weight:500;font-size:12px">默认模型与思考强度</div>
+              <div style="font-size:11px;color:var(--text-secondary)">新建草稿默认继承；留空则沿用 ~/.codex/config.toml</div>
+              <div class="row">
+                <input id="set-default-model" class="input mono" list="codex-model-presets-settings" placeholder="默认跟随 config.toml..." value="${esc(s.defaultModel || '')}" />
+                <button class="btn shrink-0" data-save-default-model="1">保存</button>
+              </div>
+              <datalist id="codex-model-presets-settings">
+                ${MODEL_PRESETS.map((m) => `<option value="${esc(m)}"></option>`).join('')}
+              </datalist>
+              <div class="row-between" style="font-size:12px">
+                <span style="color:var(--text-secondary)">默认思考强度</span>
+                <select id="set-default-effort" class="select mono" style="width:auto;padding:2px 6px">
+                  ${REASONING_EFFORT_OPTIONS.map(
+                    (opt) =>
+                      `<option value="${esc(opt.value)}" ${opt.value === normalizeReasoningEffort(s.defaultReasoningEffort) ? 'selected' : ''}>${esc(opt.value ? opt.label : '跟随 config.toml')}</option>`,
+                  ).join('')}
+                </select>
+              </div>
             </div>
 
             <div class="divider"></div>
@@ -1011,7 +1086,7 @@ function wireEvents(): void {
   document.getElementById('composer-template-select')!.addEventListener('change', async (e) => {
     const tplId = (e.target as HTMLSelectElement).value;
     const task = getSelectedTask();
-    if (!tplId || !task || task.status === 'working') return;
+    if (!tplId || !task || task.status === 'working' || task.status === 'queued') return;
     const tpl = getSuites()
       .flatMap((s) => s.templates)
       .find((t) => t.id === tplId);
@@ -1023,21 +1098,49 @@ function wireEvents(): void {
       sandbox: tpl.sandbox,
       verify_command: tpl.verifyCommand,
       prompt: tpl.prompt,
+      ...(typeof tpl.model === 'string' && tpl.model.trim() ? { model: tpl.model.trim() } : {}),
+      ...(tpl.reasoningEffort ? { reasoning_effort: tpl.reasoningEffort } : {}),
       ...(typeof tpl.ephemeral === 'boolean' ? { ephemeral: tpl.ephemeral } : {}),
     });
     showToast(`已套用模板「${tpl.name}」`);
   });
 
+  document.getElementById('composer-model-select')!.addEventListener('change', async (e) => {
+    const sel = e.target as HTMLSelectElement;
+    const task = getSelectedTask();
+    if (!task || task.status === 'working' || task.status === 'queued') return;
+    let nextModel = sel.value;
+    if (nextModel === '__custom__') {
+      const entered = window.prompt(
+        '请输入 Codex 模型名称（例如 gpt-5.4、gpt-5.3-codex；留空使用 config.toml 默认）：',
+        task.model || '',
+      );
+      if (entered === null) {
+        renderComposer();
+        return;
+      }
+      nextModel = entered.trim();
+    }
+    await callAppTool('app_update_draft', { task_id: task.id, model: nextModel });
+  });
+
+  document.getElementById('composer-effort-select')!.addEventListener('change', async (e) => {
+    const task = getSelectedTask();
+    if (!task || task.status === 'working' || task.status === 'queued') return;
+    const nextEffort = normalizeReasoningEffort((e.target as HTMLSelectElement).value);
+    await callAppTool('app_update_draft', { task_id: task.id, reasoning_effort: nextEffort });
+  });
+
   document.getElementById('composer-perm-btn')!.addEventListener('click', async () => {
     const task = getSelectedTask();
-    if (!task || task.status === 'working') return;
+    if (!task || task.status === 'working' || task.status === 'queued') return;
     const next: SandboxMode = task.sandbox === 'read-only' ? 'workspace-write' : 'read-only';
     await callAppTool('app_update_draft', { task_id: task.id, sandbox: next });
   });
 
   document.getElementById('composer-ephemeral-btn')!.addEventListener('click', async () => {
     const task = getSelectedTask();
-    if (!task || task.status === 'working') return;
+    if (!task || task.status === 'working' || task.status === 'queued') return;
     await callAppTool('app_update_draft', { task_id: task.id, ephemeral: !task.ephemeral });
   });
 
@@ -1207,6 +1310,10 @@ function wireEvents(): void {
       const name = (document.getElementById('ed-tpl-name') as HTMLInputElement)?.value.trim();
       const sandbox = (document.getElementById('ed-tpl-sandbox') as HTMLSelectElement)
         ?.value as SandboxMode;
+      const model = (document.getElementById('ed-tpl-model') as HTMLInputElement)?.value.trim() ?? '';
+      const reasoningEffort: ReasoningEffort = normalizeReasoningEffort(
+        (document.getElementById('ed-tpl-effort') as HTMLSelectElement)?.value,
+      );
       const prompt = (document.getElementById('ed-tpl-prompt') as HTMLTextAreaElement)?.value.trim();
       const verifyCommand = (
         document.getElementById('ed-tpl-verify') as HTMLInputElement
@@ -1223,6 +1330,8 @@ function wireEvents(): void {
           id: `tpl_${Date.now()}`,
           name,
           sandbox,
+          model: model || undefined,
+          reasoningEffort: reasoningEffort || undefined,
           prompt,
           verifyCommand,
         });
@@ -1233,6 +1342,8 @@ function wireEvents(): void {
             ...active.templates[idx],
             name,
             sandbox,
+            model: model || undefined,
+            reasoningEffort: reasoningEffort || undefined,
             prompt,
             verifyCommand,
           };
@@ -1250,15 +1361,18 @@ function wireEvents(): void {
     } else if (target.dataset.applyTpl) {
       const task = getSelectedTask();
       const tpl = getActiveSuite()?.templates.find((t) => t.id === target.dataset.applyTpl);
-      if (!task || !tpl) return;
-      await callAppTool('app_update_draft', {
+      if (!task || !tpl || task.status === 'working' || task.status === 'queued') return;
+      const res = await callAppTool('app_update_draft', {
         task_id: task.id,
         template_id: tpl.id,
         template_name: tpl.name,
         sandbox: tpl.sandbox,
         verify_command: tpl.verifyCommand,
         prompt: tpl.prompt,
+        ...(typeof tpl.model === 'string' && tpl.model.trim() ? { model: tpl.model.trim() } : {}),
+        ...(tpl.reasoningEffort ? { reasoning_effort: tpl.reasoningEffort } : {}),
       });
+      if (!res) return;
       if (uiState.viewportMode !== 'wide') uiState.inspectorOpen = false;
       renderAll();
       showToast(`已套用模板「${tpl.name}」`);
@@ -1289,6 +1403,10 @@ function wireEvents(): void {
     } else if (target.dataset.detectCodex) {
       await callAppTool('app_detect_codex', {});
       showToast('已重新探测本地 Codex CLI');
+    } else if (target.dataset.saveDefaultModel) {
+      const m = (document.getElementById('set-default-model') as HTMLInputElement)?.value.trim() ?? '';
+      await callAppTool('app_save_settings', { settings: { defaultModel: m } });
+      showToast(m ? `已保存默认模型：${m}` : '已恢复跟随 config.toml 默认模型');
     } else if (target.dataset.saveCodexPath) {
       const p = (document.getElementById('set-codex-path') as HTMLInputElement)?.value.trim() ?? '';
       await callAppTool('app_save_settings', { settings: { codexPath: p } });
@@ -1305,6 +1423,10 @@ function wireEvents(): void {
     } else if (el.id === 'set-hourly-cap') {
       await callAppTool('app_save_settings', {
         settings: { hourlyCap: Number(el.value) },
+      });
+    } else if (el.id === 'set-default-effort') {
+      await callAppTool('app_save_settings', {
+        settings: { defaultReasoningEffort: normalizeReasoningEffort(el.value) },
       });
     }
   });

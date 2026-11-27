@@ -2,7 +2,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { CodexBinaryInfo, SandboxMode } from '../shared/types.ts';
+import type { CodexBinaryInfo, ReasoningEffort, SandboxMode } from '../shared/types.ts';
 import { killProcessTree } from './git-utils.ts';
 
 export interface ParsedCodexEvent {
@@ -17,6 +17,8 @@ export interface RunnerExecutionOptions {
   cwd: string;
   prompt: string;
   sandbox: SandboxMode;
+  model?: string;
+  reasoningEffort?: ReasoningEffort;
   ephemeral: boolean;
   resumeSessionId?: string | null;
   timeoutMs: number;
@@ -135,10 +137,15 @@ export function parseCodexJsonlLine(rawLine: string): ParsedCodexEvent {
 export function buildCodexArgs(params: {
   sandbox: SandboxMode;
   cwd: string;
+  model?: string;
+  reasoningEffort?: ReasoningEffort;
   ephemeral: boolean;
   outputFile: string;
   resumeSessionId?: string | null;
 }): string[] {
+  const model = (params.model || '').trim();
+  const effort = params.reasoningEffort || '';
+
   if (params.resumeSessionId) {
     const args = [
       'exec',
@@ -148,6 +155,8 @@ export function buildCodexArgs(params: {
       '-o',
       params.outputFile,
     ];
+    if (model) args.push('-m', model);
+    if (effort) args.push('-c', `model_reasoning_effort=${effort}`);
     if (params.ephemeral) args.push('--ephemeral');
     args.push(params.resumeSessionId, '-');
     return args;
@@ -164,6 +173,8 @@ export function buildCodexArgs(params: {
     '-o',
     params.outputFile,
   ];
+  if (model) args.push('-m', model);
+  if (effort) args.push('-c', `model_reasoning_effort=${effort}`);
   if (params.ephemeral) args.push('--ephemeral');
   args.push('-');
   return args;
@@ -284,6 +295,8 @@ export class CodexCliRunner implements AgentRunner {
     const args = buildCodexArgs({
       sandbox: options.sandbox,
       cwd: options.cwd,
+      model: options.model,
+      reasoningEffort: options.reasoningEffort,
       ephemeral: options.ephemeral,
       outputFile,
       resumeSessionId: options.resumeSessionId,

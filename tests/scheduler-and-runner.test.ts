@@ -144,6 +144,56 @@ describe('Codex JSONL parser and CLI arg builder', () => {
       'thr_123',
       '-',
     ]);
+
+    const customExecArgs = buildCodexArgs({
+      sandbox: 'read-only',
+      cwd: 'E:\\repo',
+      model: 'gpt-5.4',
+      reasoningEffort: 'high',
+      ephemeral: false,
+      outputFile: 'C:\\tmp\\out.txt',
+    });
+    assert.deepEqual(customExecArgs, [
+      'exec',
+      '--sandbox',
+      'read-only',
+      '--json',
+      '--skip-git-repo-check',
+      '-C',
+      'E:\\repo',
+      '-o',
+      'C:\\tmp\\out.txt',
+      '-m',
+      'gpt-5.4',
+      '-c',
+      'model_reasoning_effort=high',
+      '-',
+    ]);
+
+    const customResumeArgs = buildCodexArgs({
+      sandbox: 'workspace-write',
+      cwd: 'E:\\repo',
+      model: 'gpt-5.3-codex',
+      reasoningEffort: 'xhigh',
+      ephemeral: true,
+      outputFile: 'C:\\tmp\\out.txt',
+      resumeSessionId: 'thr_456',
+    });
+    assert.deepEqual(customResumeArgs, [
+      'exec',
+      'resume',
+      '--json',
+      '--skip-git-repo-check',
+      '-o',
+      'C:\\tmp\\out.txt',
+      '-m',
+      'gpt-5.3-codex',
+      '-c',
+      'model_reasoning_effort=xhigh',
+      '--ephemeral',
+      'thr_456',
+      '-',
+    ]);
   });
 });
 
@@ -321,5 +371,36 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
 
     scheduler.resetHourlyCounter();
     assert.equal(scheduler.dispatchTask(t2.id).status, 'started');
+  });
+
+  it('inherits default model/reasoning effort and allows per-task override', async () => {
+    const { dataDir, repoA } = makeTempDirs();
+    const store = new BridgeStore(dataDir);
+    const runner = new ControllableRunner();
+    const scheduler = new BridgeScheduler(store, runner, new FakeGitHelper());
+    scheduler.saveSettings({
+      defaultModel: 'gpt-5.4',
+      defaultReasoningEffort: 'medium',
+    });
+
+    const inherited = await scheduler.pushDraft({
+      title: 'Inherited',
+      prompt: 'Check defaults',
+      cwd: repoA,
+      conversationId: 'c1',
+      conversationTitle: 'C1',
+      sandbox: 'read-only',
+    });
+    assert.equal(inherited.model, 'gpt-5.4');
+    assert.equal(inherited.reasoningEffort, 'medium');
+
+    await scheduler.updateDraft({
+      taskId: inherited.id,
+      model: 'gpt-5.3-codex',
+      reasoningEffort: 'xhigh',
+    });
+    assert.equal(scheduler.dispatchTask(inherited.id).status, 'started');
+    assert.equal(runner.runs[0].options.model, 'gpt-5.3-codex');
+    assert.equal(runner.runs[0].options.reasoningEffort, 'xhigh');
   });
 });

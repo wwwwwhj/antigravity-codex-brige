@@ -5,9 +5,11 @@ import type {
   BridgeSnapshot,
   BridgeTask,
   CodexBinaryInfo,
+  ReasoningEffort,
   SandboxMode,
   TemplateSuite,
 } from '../shared/types.ts';
+import { normalizeReasoningEffort } from '../shared/default-presets.ts';
 import type { AgentRunner, RunningHandle } from './codex-runner.ts';
 import type { GitHelper } from './git-utils.ts';
 import type { BridgeStore } from './store.ts';
@@ -24,6 +26,8 @@ export interface PushDraftInput {
   verifyCommand?: string;
   templateId?: string;
   templateName?: string;
+  model?: string;
+  reasoningEffort?: ReasoningEffort;
   ephemeral?: boolean;
 }
 
@@ -36,6 +40,8 @@ export interface UpdateDraftInput {
   verifyCommand?: string;
   templateId?: string;
   templateName?: string;
+  model?: string;
+  reasoningEffort?: ReasoningEffort;
   ephemeral?: boolean;
 }
 
@@ -138,6 +144,10 @@ export class BridgeScheduler {
       draftPrompt: input.prompt,
       verifyCommand: (input.verifyCommand || '').trim(),
       sandbox: input.sandbox === 'workspace-write' ? 'workspace-write' : 'read-only',
+      model: (input.model ?? settings.defaultModel ?? '').trim(),
+      reasoningEffort: normalizeReasoningEffort(
+        input.reasoningEffort !== undefined ? input.reasoningEffort : settings.defaultReasoningEffort,
+      ),
       ephemeral: input.ephemeral ?? settings.defaultEphemeral,
       codexSessionId: null,
       status: 'waiting_approval',
@@ -182,6 +192,10 @@ export class BridgeScheduler {
     }
     if (typeof input.templateId === 'string') task.templateId = input.templateId;
     if (typeof input.templateName === 'string') task.templateName = input.templateName;
+    if (typeof input.model === 'string') task.model = input.model.trim();
+    if (typeof input.reasoningEffort === 'string') {
+      task.reasoningEffort = normalizeReasoningEffort(input.reasoningEffort);
+    }
     if (typeof input.ephemeral === 'boolean') task.ephemeral = input.ephemeral;
     if (typeof input.cwd === 'string' && input.cwd.trim()) {
       const resolvedCwd = path.resolve(input.cwd.trim());
@@ -385,6 +399,8 @@ export class BridgeScheduler {
       cwd: task.cwd,
       prompt,
       sandbox: task.sandbox,
+      model: task.model || undefined,
+      reasoningEffort: task.reasoningEffort || undefined,
       ephemeral: task.ephemeral,
       resumeSessionId: isResume ? task.codexSessionId : null,
       timeoutMs: settings.timeoutMinutes * 60 * 1000,

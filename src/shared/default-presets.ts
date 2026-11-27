@@ -1,4 +1,34 @@
-import type { BridgeSettings, TemplateSuite } from './types.ts';
+import type { BridgeSettings, ReasoningEffort, TemplateSuite } from './types.ts';
+
+export const MODEL_PRESETS: readonly string[] = [
+  'gpt-5.4',
+  'gpt-5.4-mini',
+  'gpt-5.3-codex',
+  'gpt-5.2-codex',
+  'o3',
+];
+
+export const REASONING_EFFORT_OPTIONS: readonly { value: ReasoningEffort; label: string }[] = [
+  { value: '', label: '默认思考' },
+  { value: 'minimal', label: 'minimal' },
+  { value: 'low', label: 'low' },
+  { value: 'medium', label: 'medium' },
+  { value: 'high', label: 'high' },
+  { value: 'xhigh', label: 'xhigh' },
+];
+
+export function normalizeReasoningEffort(value: unknown): ReasoningEffort {
+  switch (value) {
+    case 'minimal':
+    case 'low':
+    case 'medium':
+    case 'high':
+    case 'xhigh':
+      return value;
+    default:
+      return '';
+  }
+}
 
 export const DEFAULT_SETTINGS: BridgeSettings = {
   maxConcurrent: 1,
@@ -7,6 +37,8 @@ export const DEFAULT_SETTINGS: BridgeSettings = {
   timeoutMinutes: 10,
   hourlyCap: 20,
   defaultEphemeral: false,
+  defaultModel: '',
+  defaultReasoningEffort: '',
   codexPath: '',
 };
 
