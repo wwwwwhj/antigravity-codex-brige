@@ -39,6 +39,31 @@ export interface PushDraftInput {
   ephemeral?: boolean;
 }
 
+export interface AutonomousDispatchInput {
+  taskId?: string;
+  title?: string;
+  prompt?: string;
+  cwd?: string;
+  conversationId?: string;
+  conversationTitle?: string;
+  sandbox?: SandboxMode;
+  verifyCommand?: string;
+  templateId?: string;
+  templateName?: string;
+  useTemplatePrompt?: boolean;
+  model?: string;
+  reasoningEffort?: ReasoningEffort;
+  ephemeral?: boolean;
+}
+
+export interface WaitForTasksResult {
+  completed: boolean;
+  timedOut: boolean;
+  tasks: BridgeTask[];
+  missingIds: string[];
+  pendingIds: string[];
+}
+
 export interface UpdateDraftInput {
   taskId: string;
   title?: string;
@@ -85,6 +110,7 @@ export class BridgeScheduler {
   private readonly git: GitHelper;
   private readonly activeHandles = new Map<string, ActiveExecutionControl>();
   private readonly queue = new Map<string, { prompt: string; previousStatus: BridgeTask['status'] }>();
+  private readonly stateListeners = new Set<(taskId: string) => void>();
   private cachedBinary: CodexBinaryInfo;
   private logFlushTimer: ReturnType<typeof setTimeout> | null = null;
   private shuttingDown = false;
@@ -94,6 +120,26 @@ export class BridgeScheduler {
     this.runner = runner;
     this.git = git;
     this.cachedBinary = this.runner.detectBinary(this.store.getSettings().codexPath);
+  }
+
+  private notifyStateChange(taskId: string): void {
+    for (const listener of this.stateListeners) {
+      try {
+        listener(taskId);
+      } catch {
+        // ignore listener errors
+      }
+    }
+  }
+
+  private findTemplate(templateId: string) {
+    const id = templateId.trim();
+    if (!id) return null;
+    for (const suite of this.store.getSuites()) {
+      const found = suite.templates.find((t) => t.id === id);
+      if (found) return found;
+    }
+    return null;
   }
 
   refreshCodexBinary(): CodexBinaryInfo {
@@ -153,7 +199,10 @@ export class BridgeScheduler {
       title: input.title.trim() || `${repo.project} Codex 任务`,
       draftPrompt: input.prompt,
       verifyCommand: (input.verifyCommand || '').trim(),
-      sandbox: input.sandbox === 'workspace-write' ? 'workspace-write' : 'read-only',
+      sandbox:
+        input.sandbox === 'read-only' || input.sandbox === 'workspace-write'
+          ? input.sandbox
+          : settings.defaultSandbox,
       model: (input.model ?? settings.defaultModel ?? '').trim(),
       reasoningEffort: normalizeReasoningEffort(
         input.reasoningEffort !== undefined ? input.reasoningEffort : settings.defaultReasoningEffort,
@@ -183,6 +232,7 @@ export class BridgeScheduler {
     };
 
     this.flushTaskUpsert(task);
+    this.notifyStateChange(task.id);
     return task;
   }
 
@@ -225,7 +275,192 @@ export class BridgeScheduler {
     }
     task.updatedAt = new Date().toISOString();
     this.flushTaskUpsert(task);
+    this.notifyStateChange(task.id);
     return task;
+  }
+
+  async dispatchAutonomousTask(input: AutonomousDispatchInput): Promise<DispatchResponse> {
+    const settings = this.store.getSettings();
+    const tpl = input.templateId ? this.findTemplate(input.templateId) : null;
+    const useTemplatePrompt = input.useTemplatePrompt !== false;
+
+    const rawPrompt = typeof input.prompt === 'string' ? input.prompt.trim() : '';
+    let resolvedPrompt = rawPrompt;
+    if (tpl && useTemplatePrompt && tpl.prompt.trim()) {
+      if (!rawPrompt) {
+        resolvedPrompt = tpl.prompt.trim();
+      } else if (!rawPrompt.includes(tpl.prompt.trim())) {
+        resolvedPrompt = `[预设模板规范: ${tpl.name}]\n${tpl.prompt.trim()}\n\n[本次具体任务]\n${rawPrompt}`;
+      }
+    }
+
+    const resolvedSandbox: SandboxMode | undefined =
+      input.sandbox === 'read-only' || input.sandbox === 'workspace-write'
+        ? input.sandbox
+        : tpl?.sandbox;
+    const resolvedVerify =
+      typeof input.verifyCommand === 'string'
+        ? input.verifyCommand.trim()
+        : tpl?.verifyCommand?.trim();
+    const resolvedModel =
+      typeof input.model === 'string' ? input.model.trim() : tpl?.model?.trim();
+    const resolvedEffort =
+      input.reasoningEffort !== undefined
+        ? normalizeReasoningEffort(input.reasoningEffort)
+        : tpl?.reasoningEffort !== undefined
+          ? normalizeReasoningEffort(tpl.reasoningEffort)
+          : undefined;
+    const resolvedEphemeral =
+      typeof input.ephemeral === 'boolean'
+        ? input.ephemeral
+        : typeof tpl?.ephemeral === 'boolean'
+          ? tpl.ephemeral
+          : undefined;
+
+    let task: BridgeTask;
+    if (input.taskId && input.taskId.trim()) {
+      const existing = this.store.getTask(input.taskId.trim());
+      if (!existing) {
+        return { ok: false, status: 'error', message: `未找到任务: ${input.taskId}` };
+      }
+      if (existing.status === 'working' || existing.status === 'queued') {
+        return {
+          ok: false,
+          status: 'error',
+          message: `任务当前状态为 ${existing.status}，无法重新派发`,
+          task: existing,
+        };
+      }
+      task = await this.updateDraft({
+        taskId: existing.id,
+        title: typeof input.title === 'string' && input.title.trim() ? input.title.trim() : undefined,
+        prompt: resolvedPrompt || undefined,
+        cwd: typeof input.cwd === 'string' && input.cwd.trim() ? input.cwd.trim() : undefined,
+        sandbox: resolvedSandbox,
+        verifyCommand: resolvedVerify !== undefined ? resolvedVerify : undefined,
+        templateId: tpl?.id ?? (typeof input.templateId === 'string' ? input.templateId : undefined),
+        templateName: tpl?.name ?? (typeof input.templateName === 'string' ? input.templateName : undefined),
+        model: resolvedModel !== undefined ? resolvedModel : undefined,
+        reasoningEffort: resolvedEffort,
+        ephemeral: resolvedEphemeral,
+      });
+    } else {
+      const targetCwd = (input.cwd || '').trim();
+      if (!targetCwd) {
+        return { ok: false, status: 'error', message: '新建任务必须提供绝对路径 cwd' };
+      }
+      if (!resolvedPrompt) {
+        return { ok: false, status: 'error', message: '指令内容不能为空（或指定带默认指令的 template_id）' };
+      }
+      task = await this.pushDraft({
+        title: (input.title || tpl?.name || 'Codex 自动任务').trim(),
+        prompt: resolvedPrompt,
+        cwd: targetCwd,
+        conversationId: (input.conversationId || 'autonomous').trim(),
+        conversationTitle: (input.conversationTitle || 'Antigravity 自动编排').trim(),
+        sandbox: resolvedSandbox ?? settings.defaultSandbox,
+        verifyCommand: resolvedVerify ?? '',
+        templateId: tpl?.id ?? (input.templateId || ''),
+        templateName: tpl?.name ?? (input.templateName || '自动派发'),
+        model: resolvedModel,
+        reasoningEffort: resolvedEffort,
+        ephemeral: resolvedEphemeral,
+      });
+    }
+
+    if (task.verifyCommand && !settings.allowAutoVerify) {
+      return {
+        ok: false,
+        status: 'blocked',
+        message: '面板设置已关闭「允许自动执行验收命令」，请移除 verify_command 或在面板设置中开启。',
+        task,
+      };
+    }
+
+    return this.dispatchTask(task.id, {
+      draftPrompt: task.draftPrompt,
+      approvedCommand: task.verifyCommand || undefined,
+      approvedCwd: task.verifyCommand ? task.cwd : undefined,
+    });
+  }
+
+  waitForTasks(
+    rawTaskIds: string[],
+    options: { mode?: 'all' | 'any'; timeoutMs?: number } = {},
+  ): Promise<WaitForTasksResult> {
+    const taskIds = Array.from(new Set(rawTaskIds.map((id) => id.trim()).filter(Boolean)));
+    const mode = options.mode === 'any' ? 'any' : 'all';
+    const timeoutMs = Math.max(100, Math.min(300_000, Math.round(options.timeoutMs ?? 120_000)));
+    const isTerminal = (status: BridgeTask['status']) =>
+      status === 'done' || status === 'failed' || status === 'aborted';
+
+    const evaluate = () => {
+      const tasks: BridgeTask[] = [];
+      const missingIds: string[] = [];
+      const pendingIds: string[] = [];
+      let terminalCount = 0;
+
+      for (const id of taskIds) {
+        const t = this.getTask(id);
+        if (!t) {
+          missingIds.push(id);
+        } else {
+          tasks.push(t);
+          if (isTerminal(t.status)) {
+            terminalCount += 1;
+          } else {
+            pendingIds.push(id);
+          }
+        }
+      }
+
+      const satisfied =
+        taskIds.length === 0 ||
+        pendingIds.length === 0 ||
+        (mode === 'any' && (terminalCount > 0 || missingIds.length > 0));
+
+      return { satisfied, tasks, missingIds, pendingIds };
+    };
+
+    const initial = evaluate();
+    if (initial.satisfied) {
+      return Promise.resolve({
+        completed: true,
+        timedOut: false,
+        tasks: initial.tasks,
+        missingIds: initial.missingIds,
+        pendingIds: initial.pendingIds,
+      });
+    }
+
+    return new Promise<WaitForTasksResult>((resolve) => {
+      let settled = false;
+      const done = (timedOut: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.stateListeners.delete(onStateChange);
+        const snap = evaluate();
+        resolve({
+          completed: snap.satisfied,
+          timedOut,
+          tasks: snap.tasks,
+          missingIds: snap.missingIds,
+          pendingIds: snap.pendingIds,
+        });
+      };
+
+      const onStateChange = (changedId: string) => {
+        if (changedId !== '*' && !taskIds.includes(changedId)) return;
+        if (evaluate().satisfied) {
+          done(false);
+        }
+      };
+
+      this.stateListeners.add(onStateChange);
+      const timer = setTimeout(() => done(true), timeoutMs);
+      timer.unref();
+    });
   }
 
   deleteTask(taskId: string): boolean {
@@ -236,14 +471,16 @@ export class BridgeScheduler {
     } else if (task.status === 'queued') {
       this.queue.delete(taskId);
     }
-    return this.store.deleteTask(taskId);
+    const deleted = this.store.deleteTask(taskId);
+    if (deleted) this.notifyStateChange(taskId);
+    return deleted;
   }
 
   evaluateGuard(task: BridgeTask): GuardResult {
     const settings = this.store.getSettings();
     const hourly = this.store.getHourlyCounter();
 
-    if (hourly.count >= settings.hourlyCap) {
+    if (settings.hourlyCap > 0 && hourly.count >= settings.hourlyCap) {
       return {
         blocked: true,
         canQueue: false,
@@ -368,6 +605,7 @@ export class BridgeScheduler {
       this.queue.delete(taskId);
       task.updatedAt = new Date().toISOString();
       this.store.upsertTask(task);
+      this.notifyStateChange(task.id);
       return { ok: true, status: 'started', message: '已移出等待队列', task };
     }
 
@@ -412,6 +650,8 @@ export class BridgeScheduler {
     } catch {
       // ignore disk failure on exit
     }
+    this.notifyStateChange('*');
+    this.stateListeners.clear();
   }
 
   saveSuites(suites: TemplateSuite[]): TemplateSuite[] {
@@ -510,7 +750,7 @@ export class BridgeScheduler {
       model: task.model || undefined,
       reasoningEffort: task.reasoningEffort || undefined,
       ephemeral: task.ephemeral,
-      timeoutMs: settings.timeoutMinutes * 60 * 1000,
+      timeoutMs: settings.timeoutMinutes > 0 ? settings.timeoutMinutes * 60 * 1000 : 0,
       customCodexPath: settings.codexPath,
       onSpawn: (pid) => {
         const current = this.store.getTask(task.id);
@@ -632,7 +872,9 @@ export class BridgeScheduler {
               current.verifyResult = await this.git.runVerifyCommand(
                 current.cwd,
                 current.verifyCommand,
-                Math.min(5 * 60 * 1000, settings.timeoutMinutes * 60 * 1000),
+                settings.timeoutMinutes > 0
+                  ? Math.min(15 * 60 * 1000, settings.timeoutMinutes * 60 * 1000)
+                  : 0,
                 verifyAbort.signal,
               );
               this.appendLog(
@@ -691,6 +933,7 @@ export class BridgeScheduler {
           ? Math.max(0, Date.now() - Date.parse(current.startedAt))
           : 0;
         this.flushTaskUpsert(current);
+        this.notifyStateChange(current.id);
       })
       .catch((err) => {
         const current = this.store.getTask(task.id);
@@ -713,6 +956,7 @@ export class BridgeScheduler {
         };
         this.appendLog(current, run, `[internal-error] ${msg}`);
         this.flushTaskUpsert(current);
+        this.notifyStateChange(current.id);
       })
       .finally(() => {
         this.activeHandles.delete(task.id);

@@ -193,7 +193,7 @@ export class LocalGitHelper implements GitHelper {
       const finish = (result: VerifyResult) => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
+        if (timer) clearTimeout(timer);
         signal?.removeEventListener('abort', onAbort);
         resolve(result);
       };
@@ -213,10 +213,13 @@ export class LocalGitHelper implements GitHelper {
       };
       signal?.addEventListener('abort', onAbort, { once: true });
 
-      const timer = setTimeout(() => {
-        timedOut = true;
-        terminateProcessTree(child.pid);
-      }, timeoutMs);
+      const timer =
+        timeoutMs > 0
+          ? setTimeout(() => {
+              timedOut = true;
+              terminateProcessTree(child.pid);
+            }, timeoutMs)
+          : null;
 
       child.on('error', (err) => {
         finish({

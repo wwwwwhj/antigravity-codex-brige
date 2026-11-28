@@ -44,7 +44,7 @@ const uiState = {
   viewportMode: 'wide' as 'wide' | 'medium' | 'narrow',
   leftOpen: true,
   inspectorOpen: true,
-  inspectorTab: 'diff' as 'diff' | 'templates' | 'settings',
+  inspectorTab: 'settings' as 'diff' | 'templates' | 'settings',
   searchQuery: '',
   collapsedProjects: {} as Record<string, boolean>,
   expandedLogs: {} as Record<string, boolean>,
@@ -296,10 +296,10 @@ function computeGuard(task: BridgeTask): { blocked: boolean; canQueue: boolean; 
     return {
       blocked: true,
       canQueue: false,
-      reason: '未检测到本地 codex.exe，请在「设置」中指定路径。',
+      reason: '未检测到本地 codex.exe，请在「预设」中指定路径。',
     };
   }
-  if (hourlyCounter.count >= settings.hourlyCap) {
+  if (settings.hourlyCap > 0 && hourlyCounter.count >= settings.hourlyCap) {
     return {
       blocked: true,
       canQueue: false,
@@ -390,7 +390,7 @@ function renderOrcaTree(): void {
   );
 
   if (filtered.length === 0) {
-    tree.innerHTML = `<div class="empty-box">暂无任务草稿。<br/>在 Antigravity 聊天中说「推一条 Codex 草稿」或点击下方「+ 新建手动草稿」。</div>`;
+    tree.innerHTML = `<div class="empty-box">暂无任务记录。<br/>在右侧配置预设后，直接让 Antigravity 编排长任务并自动派发给 Codex CLI。</div>`;
     return;
   }
 
@@ -539,17 +539,25 @@ function renderStage(): void {
     composerWrap.classList.add('hidden');
 
     const bin = uiState.snapshot?.codexBinary;
+    const s = uiState.snapshot?.settings;
     stream.innerHTML = `
       <div class="empty-box" style="margin-top:24px">
-        <div style="font-weight:600;color:var(--text-primary);margin-bottom:6px">Codex Bridge 编排台就绪</div>
-        <div style="margin-bottom:10px">
+        <div style="font-weight:600;color:var(--text-primary);margin-bottom:6px">Codex Bridge 无人自动编排已就绪</div>
+        <div style="margin-bottom:8px">
           本机 Codex CLI：${
             bin?.found
               ? `<span style="color:var(--text-success)">${esc(bin.version || '已检测到')} (${esc(bin.source)})</span>`
-              : `<span style="color:var(--text-warning)">未检测到，请点右上角「限流 / 设置」配置路径</span>`
+              : `<span style="color:var(--text-warning)">未检测到，请点右上角「预设」配置路径</span>`
           }
         </div>
-        <div>在 Antigravity 对话中让助手把固定规格任务推到草稿箱，或点击「项目 → + 新建手动草稿」开始。</div>
+        ${
+          s
+            ? `<div class="mono" style="font-size:11px;color:var(--text-secondary);margin-bottom:10px">
+                默认模型: ${esc(s.defaultModel || '跟随 config.toml')} · 思考: ${esc(s.defaultReasoningEffort || '默认')} · 权限: ${esc(s.defaultSandbox)} · 并发: ${s.maxConcurrent} (${s.overflowPolicy === 'queue' ? '自动排队' : '严格阻止'}) · 超时: ${s.timeoutMinutes === 0 ? '不限' : `${s.timeoutMinutes}m`}
+              </div>`
+            : ''
+        }
+        <div>本面板用于配置预设参数、模板套装与实时监控；Antigravity 将直接调用 <span class="mono">dispatch_codex_task</span> 自动派发并等待长任务，无需人工二次确认。</div>
       </div>
     `;
     return;
@@ -588,6 +596,7 @@ function renderStage(): void {
           ${task.model ? `<span class="pill mono">${esc(task.model)}</span>` : ''}
           ${task.reasoningEffort ? `<span class="pill mono">${esc(task.reasoningEffort)}</span>` : ''}
           <span class="mono" style="font-size:11px;color:var(--text-secondary)">${esc(task.sandbox)}</span>
+          ${task.status !== 'working' && task.status !== 'queued' ? `<button class="btn-ghost" data-edit-meta="${esc(task.id)}" title="编辑标题、工作目录与验收命令" style="font-size:11px">编辑</button>` : ''}
           ${task.status !== 'working' ? `<button class="btn-ghost" data-delete-task="${esc(task.id)}" title="删除任务" style="font-size:11px">删除</button>` : ''}
         </div>
       </div>
@@ -713,7 +722,7 @@ function renderStage(): void {
       </div>
     `;
   } else if (task.status === 'waiting_approval') {
-    html += `<div class="banner">等待人工确认：在下方可直接微调指令、切换权限或模板，点击「确认并派发」才会真正运行本地 Codex CLI。</div>`;
+    html += `<div class="banner">草稿待派发：可直接微调参数并点击「立即派发」手动触发。Antigravity 自动编排任务会直接跳过此阶段运行。</div>`;
   }
 
   stream.innerHTML = html;
@@ -797,7 +806,9 @@ function renderComposer(): void {
   const guardEl = document.getElementById('composer-guard')!;
   const btn = document.getElementById('btn-primary-action') as HTMLButtonElement;
   const handoffBtn = document.getElementById('btn-handoff')!;
+  const copyReviewBtn = document.getElementById('btn-copy-review')!;
   handoffBtn.classList.toggle('hidden', task.status !== 'done' || !uiState.canSendMessage);
+  copyReviewBtn.classList.toggle('hidden', task.status !== 'done' || uiState.canSendMessage);
 
   if (task.status === 'working') {
     guardEl.classList.add('hidden');
@@ -824,7 +835,7 @@ function renderComposer(): void {
   } else {
     guardEl.classList.add('hidden');
     btn.disabled = false;
-    btn.textContent = task.startedAt ? '重新派发' : '确认并派发';
+    btn.textContent = task.startedAt ? '重新派发' : '立即派发';
     btn.className = 'btn-primary';
   }
 }
@@ -948,6 +959,11 @@ function renderInspector(): void {
                       </div>
                       <textarea id="ed-tpl-prompt" class="textarea" rows="4" placeholder="固定指令与约束...">${esc(editing?.prompt || '')}</textarea>
                       <input id="ed-tpl-verify" class="input mono" placeholder="默认验收命令（可选）" value="${esc(editing?.verifyCommand || '')}" />
+                      <select id="ed-tpl-ephemeral" class="select">
+                        <option value="" ${typeof editing?.ephemeral !== 'boolean' ? 'selected' : ''}>Codex 历史：跟随全局默认</option>
+                        <option value="false" ${editing?.ephemeral === false ? 'selected' : ''}>保存 Codex 历史</option>
+                        <option value="true" ${editing?.ephemeral === true ? 'selected' : ''}>不存 Codex 历史 (--ephemeral)</option>
+                      </select>
                       <div class="row" style="justify-content:flex-end">
                         <button class="btn" data-close-tpl-editor="1">取消</button>
                         <button class="btn-primary" data-save-tpl="1">保存</button>
@@ -1000,13 +1016,16 @@ function renderInspector(): void {
 
     body.innerHTML = `
       <div class="stack">
-        <div style="font-weight:600;font-size:12px">全局最大派发数量与安全限流</div>
+        <div class="stack-sm">
+          <div style="font-weight:600;font-size:12px">无人编排预设与并发护栏</div>
+          <div style="font-size:11px;color:var(--text-secondary)">Antigravity 自动派发任务时直接沿用以下预设，无需人工二次确认。</div>
+        </div>
 
         <div class="card">
           <div class="card-body row-between">
             <div>
               <div style="font-weight:500;font-size:12px">最大同时运行 Codex 数</div>
-              <div style="font-size:11px;color:var(--text-secondary)">跨项目全局生效，推荐 1</div>
+              <div style="font-size:11px;color:var(--text-secondary)">跨项目全局生效（1~8）</div>
             </div>
             <div class="row">
               <button class="btn" data-adj-concurrent="-1">-</button>
@@ -1019,19 +1038,44 @@ function renderInspector(): void {
         <div class="stack-sm">
           <div style="font-size:12px;font-weight:500">超出并发上限时</div>
           <div class="grid-2">
+            <button class="card" data-set-policy="queue" style="text-align:left;padding:8px;border-color:${s.overflowPolicy === 'queue' ? 'var(--border-info)' : 'var(--border-primary)'}">
+              <div style="font-weight:600;font-size:12px">本地排队（推荐）</div>
+              <div style="font-size:11px;color:var(--text-secondary)">长任务顺位自动执行</div>
+            </button>
             <button class="card" data-set-policy="block" style="text-align:left;padding:8px;border-color:${s.overflowPolicy === 'block' ? 'var(--border-info)' : 'var(--border-primary)'}">
               <div style="font-weight:600;font-size:12px">严格阻止</div>
-              <div style="font-size:11px;color:var(--text-secondary)">锁定派发按钮</div>
-            </button>
-            <button class="card" data-set-policy="queue" style="text-align:left;padding:8px;border-color:${s.overflowPolicy === 'queue' ? 'var(--border-info)' : 'var(--border-primary)'}">
-              <div style="font-weight:600;font-size:12px">本地排队</div>
-              <div style="font-size:11px;color:var(--text-secondary)">释放后顺位跑</div>
+              <div style="font-size:11px;color:var(--text-secondary)">超限直接返回拒绝</div>
             </button>
           </div>
         </div>
 
         <div class="card">
           <div class="card-body stack">
+            <div class="row-between" style="font-size:12px">
+              <div>
+                <div style="font-weight:500;font-size:12px">默认执行权限</div>
+                <div style="font-size:11px;color:var(--text-secondary)">AGY 未指定 sandbox 时默认沿用</div>
+              </div>
+              <select id="set-default-sandbox" class="select" style="width:auto;padding:2px 6px">
+                <option value="workspace-write" ${s.defaultSandbox !== 'read-only' ? 'selected' : ''}>允许改文件</option>
+                <option value="read-only" ${s.defaultSandbox === 'read-only' ? 'selected' : ''}>只读分析</option>
+              </select>
+            </div>
+
+            <div class="divider"></div>
+
+            <div class="row-between">
+              <div>
+                <div style="font-weight:500;font-size:12px">允许自动执行验收命令</div>
+                <div style="font-size:11px;color:var(--text-secondary)">Codex 完成后自动在宿主机跑 verify_command</div>
+              </div>
+              <button class="pill ${s.allowAutoVerify ? 'pill-solid-info' : ''}" data-toggle-autoverify="1">
+                ${s.allowAutoVerify ? '已开启' : '已关闭'}
+              </button>
+            </div>
+
+            <div class="divider"></div>
+
             <div class="row-between">
               <div>
                 <div style="font-weight:500;font-size:12px">同目录写保护锁</div>
@@ -1117,17 +1161,21 @@ function renderInspector(): void {
             <div class="row-between" style="font-size:12px">
               <span style="color:var(--text-secondary)">单次超时上限</span>
               <select id="set-timeout-min" class="select" style="width:auto;padding:2px 6px">
-                <option value="5" ${s.timeoutMinutes === 5 ? 'selected' : ''}>5 分钟</option>
-                <option value="10" ${s.timeoutMinutes === 10 ? 'selected' : ''}>10 分钟</option>
-                <option value="20" ${s.timeoutMinutes === 20 ? 'selected' : ''}>20 分钟</option>
-                <option value="30" ${s.timeoutMinutes === 30 ? 'selected' : ''}>30 分钟</option>
+                ${[0, 10, 30, 60, 120, 240]
+                  .concat([0, 10, 30, 60, 120, 240].includes(s.timeoutMinutes) ? [] : [s.timeoutMinutes])
+                  .sort((a, b) => a - b)
+                  .map(
+                    (min) =>
+                      `<option value="${min}" ${s.timeoutMinutes === min ? 'selected' : ''}>${min === 0 ? '不限（推荐 /goal）' : min >= 60 && min % 60 === 0 ? `${min / 60} 小时` : `${min} 分钟`}</option>`,
+                  )
+                  .join('')}
               </select>
             </div>
 
             <div class="row-between" style="font-size:12px">
               <span style="color:var(--text-secondary)">本小时本地派发计数</span>
               <div class="row">
-                <span class="mono">${hourly.count}/${s.hourlyCap}</span>
+                <span class="mono">${hourly.count}/${s.hourlyCap === 0 ? '不限' : s.hourlyCap}</span>
                 <button class="link-btn" data-reset-hourly="1">重置</button>
               </div>
             </div>
@@ -1135,9 +1183,14 @@ function renderInspector(): void {
             <div class="row-between" style="font-size:12px">
               <span style="color:var(--text-secondary)">每小时软上限</span>
               <select id="set-hourly-cap" class="select" style="width:auto;padding:2px 6px">
-                <option value="10" ${s.hourlyCap === 10 ? 'selected' : ''}>10 次/时</option>
-                <option value="20" ${s.hourlyCap === 20 ? 'selected' : ''}>20 次/时</option>
-                <option value="40" ${s.hourlyCap === 40 ? 'selected' : ''}>40 次/时</option>
+                ${[0, 20, 50, 100, 200]
+                  .concat([0, 20, 50, 100, 200].includes(s.hourlyCap) ? [] : [s.hourlyCap])
+                  .sort((a, b) => a - b)
+                  .map(
+                    (cap) =>
+                      `<option value="${cap}" ${s.hourlyCap === cap ? 'selected' : ''}>${cap === 0 ? '不限' : `${cap} 次/时`}</option>`,
+                  )
+                  .join('')}
               </select>
             </div>
           </div>
@@ -1192,6 +1245,85 @@ async function openWorkspaceFile(absPath: string): Promise<void> {
   }
 }
 
+function openTaskFormDialog(opts: {
+  heading: string;
+  submitLabel: string;
+  title?: string;
+  cwd?: string;
+  verifyCommand?: string;
+  sandbox?: SandboxMode;
+  showSandbox?: boolean;
+}): Promise<{ title: string; cwd: string; verifyCommand: string; sandbox: SandboxMode } | null> {
+  return new Promise((resolve) => {
+    const dialog = document.createElement('dialog');
+    dialog.className = 'form-dialog';
+    const defaultSb: SandboxMode =
+      opts.sandbox ?? uiState.snapshot?.settings.defaultSandbox ?? 'workspace-write';
+    dialog.innerHTML = `
+      <div class="stack">
+        <div style="font-weight:600;font-size:13px">${esc(opts.heading)}</div>
+        <div>
+          <label>任务标题</label>
+          <input class="input" data-f-title="1" placeholder="例如：补齐边界单测" value="${esc(opts.title ?? '')}" />
+        </div>
+        <div>
+          <label>项目绝对路径 (cwd)</label>
+          <input class="input mono" data-f-cwd="1" placeholder="例如 E:\\codespace\\my-app" value="${esc(opts.cwd ?? '')}" />
+        </div>
+        ${
+          opts.showSandbox
+            ? `<div>
+                <label>执行权限</label>
+                <select class="select" data-f-sandbox="1">
+                  <option value="workspace-write" ${defaultSb === 'workspace-write' ? 'selected' : ''}>允许改文件 (workspace-write)</option>
+                  <option value="read-only" ${defaultSb === 'read-only' ? 'selected' : ''}>只读分析 (read-only)</option>
+                </select>
+              </div>`
+            : ''
+        }
+        <div>
+          <label>验收命令（可选，Codex 完成后在宿主机自动运行）</label>
+          <input class="input mono" data-f-verify="1" placeholder="例如 npm test" value="${esc(opts.verifyCommand ?? '')}" />
+        </div>
+        <div class="row" style="justify-content:flex-end;margin-top:4px">
+          <button type="button" class="btn" data-f-cancel="1">取消</button>
+          <button type="button" class="btn-primary" data-f-submit="1">${esc(opts.submitLabel)}</button>
+        </div>
+      </div>
+    `;
+    const cleanup = (value: { title: string; cwd: string; verifyCommand: string; sandbox: SandboxMode } | null) => {
+      dialog.remove();
+      resolve(value);
+    };
+    const submit = () => {
+      const cwdVal = (dialog.querySelector('[data-f-cwd]') as HTMLInputElement).value.trim();
+      if (!cwdVal) {
+        showToast('请填写项目绝对路径');
+        return;
+      }
+      const titleVal = (dialog.querySelector('[data-f-title]') as HTMLInputElement).value.trim();
+      const verifyVal = (dialog.querySelector('[data-f-verify]') as HTMLInputElement).value.trim();
+      const sbEl = dialog.querySelector('[data-f-sandbox]') as HTMLSelectElement | null;
+      const sbVal: SandboxMode =
+        sbEl?.value === 'read-only' ? 'read-only' : sbEl?.value === 'workspace-write' ? 'workspace-write' : defaultSb;
+      dialog.close('ok');
+      cleanup({ title: titleVal, cwd: cwdVal, verifyCommand: verifyVal, sandbox: sbVal });
+    };
+    dialog.querySelector('[data-f-cancel]')!.addEventListener('click', () => {
+      dialog.close('cancel');
+      cleanup(null);
+    });
+    dialog.querySelector('[data-f-submit]')!.addEventListener('click', submit);
+    dialog.addEventListener('cancel', (ev) => {
+      ev.preventDefault();
+      dialog.close('cancel');
+      cleanup(null);
+    });
+    document.body.append(dialog);
+    dialog.showModal();
+  });
+}
+
 function wireEvents(): void {
   document.getElementById('drawer-backdrop')!.addEventListener('click', closeOverlays);
   document.getElementById('btn-toggle-left')!.addEventListener('click', toggleLeft);
@@ -1200,6 +1332,11 @@ function wireEvents(): void {
     uiState.inspectorOpen = false;
     applyPaneClasses();
     renderTopButtons();
+  });
+
+  document.getElementById('btn-refresh')!.addEventListener('click', async () => {
+    await callAppTool('app_get_state', {});
+    showToast('已同步最新状态');
   });
 
   document.getElementById('slot-pill-left')!.addEventListener('click', () => openInspector('settings'));
@@ -1222,15 +1359,22 @@ function wireEvents(): void {
 
   document.getElementById('btn-new-manual')!.addEventListener('click', async () => {
     const existingCwd = getSelectedTask()?.cwd || '';
-    const cwd = window.prompt('请输入目标项目目录绝对路径（例如 E:\\codespace\\my-app）：', existingCwd);
-    if (!cwd || !cwd.trim()) return;
+    const form = await openTaskFormDialog({
+      heading: '手动新建 Codex 任务',
+      submitLabel: '创建',
+      title: '新建 Codex 任务',
+      cwd: existingCwd,
+      showSandbox: true,
+    });
+    if (!form) return;
     await callAppTool('app_create_draft', {
-      cwd: cwd.trim(),
-      title: '新建 Codex 固定任务',
+      cwd: form.cwd,
+      title: form.title || '新建 Codex 任务',
       prompt: '',
+      verify_command: form.verifyCommand,
       conversation_id: uiState.currentConversationId || 'manual',
       conversation_title: uiState.currentConversationTitle || '手动创建',
-      sandbox: 'read-only',
+      sandbox: form.sandbox,
     });
   });
 
@@ -1333,7 +1477,8 @@ function wireEvents(): void {
       return;
     }
     const approval = { approved_command: task.verifyCommand, approved_cwd: task.cwd };
-    if (task.verifyCommand) {
+    const allowAutoVerify = uiState.snapshot?.settings.allowAutoVerify !== false;
+    if (task.verifyCommand && !allowAutoVerify) {
       const dialog = document.createElement('dialog');
       dialog.className = 'confirm-dialog';
       dialog.innerHTML =
@@ -1356,6 +1501,18 @@ function wireEvents(): void {
     const result = await callAppTool('app_dispatch_approved_task', { task_id: task.id, ...approval, draft_prompt: prompt });
     const saved = result?.snapshot?.tasks.some((updated) => updated.id === task.id && updated.draftPrompt === prompt);
     if (edit && edit === uiState.draftEdit && saved) discardDraftEdit(task.id);
+  });
+
+  document.getElementById('btn-copy-review')!.addEventListener('click', async () => {
+    const task = getSelectedTask();
+    if (!task) return;
+    const text = `Codex Bridge 任务已完成（task_id: ${task.id}，项目：${task.project}，改动 ${task.files.length} 个文件）。请调用 get_codex_task 审查这次改动并告诉我结论。`;
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast('已复制审查指令，可粘贴到任意 Antigravity 对话');
+    } catch {
+      showToast(`请手动引用 task_id: ${task.id}`);
+    }
   });
 
   document.getElementById('btn-handoff')!.addEventListener('click', async () => {
@@ -1427,6 +1584,24 @@ function wireEvents(): void {
       await callAppTool('app_cancel_task', { task_id: target.dataset.cancelTask });
     } else if (target.dataset.deleteTask) {
       await callAppTool('app_delete_task', { task_id: target.dataset.deleteTask });
+    } else if (target.dataset.editMeta) {
+      const task = getTasks().find((t) => t.id === target.dataset.editMeta);
+      if (!task || task.status === 'working' || task.status === 'queued') return;
+      const form = await openTaskFormDialog({
+        heading: '编辑任务元信息',
+        submitLabel: '保存',
+        title: task.title,
+        cwd: task.cwd,
+        verifyCommand: task.verifyCommand,
+      });
+      if (!form) return;
+      await callAppTool('app_update_draft', {
+        task_id: task.id,
+        title: form.title || task.title,
+        cwd: form.cwd,
+        verify_command: form.verifyCommand,
+      });
+      showToast('已更新任务信息');
     }
   });
 
@@ -1481,6 +1656,8 @@ function wireEvents(): void {
       const verifyCommand = (
         document.getElementById('ed-tpl-verify') as HTMLInputElement
       )?.value.trim();
+      const ephRaw = (document.getElementById('ed-tpl-ephemeral') as HTMLSelectElement)?.value ?? '';
+      const ephemeral = ephRaw === 'true' ? true : ephRaw === 'false' ? false : undefined;
       if (!name || !prompt) {
         showToast('模板名称和指令内容不能为空');
         return;
@@ -1495,6 +1672,7 @@ function wireEvents(): void {
           sandbox,
           model: model || undefined,
           reasoningEffort: reasoningEffort || undefined,
+          ephemeral,
           prompt,
           verifyCommand,
         });
@@ -1507,6 +1685,7 @@ function wireEvents(): void {
             sandbox,
             model: model || undefined,
             reasoningEffort: reasoningEffort || undefined,
+            ephemeral,
             prompt,
             verifyCommand,
           };
@@ -1535,6 +1714,7 @@ function wireEvents(): void {
         prompt: tpl.prompt,
         ...(typeof tpl.model === 'string' && tpl.model.trim() ? { model: tpl.model.trim() } : {}),
         ...(tpl.reasoningEffort ? { reasoning_effort: tpl.reasoningEffort } : {}),
+        ...(typeof tpl.ephemeral === 'boolean' ? { ephemeral: tpl.ephemeral } : {}),
       });
       if (!res) return;
       if (uiState.viewportMode !== 'wide') uiState.inspectorOpen = false;
@@ -1547,11 +1727,15 @@ function wireEvents(): void {
     if (!curSettings) return;
     if (target.dataset.adjConcurrent) {
       const delta = Number(target.dataset.adjConcurrent);
-      const next = Math.max(1, Math.min(5, curSettings.maxConcurrent + delta));
+      const next = Math.max(1, Math.min(8, curSettings.maxConcurrent + delta));
       await callAppTool('app_save_settings', { settings: { maxConcurrent: next } as Partial<BridgeSettings> });
     } else if (target.dataset.setPolicy) {
       await callAppTool('app_save_settings', {
         settings: { overflowPolicy: target.dataset.setPolicy },
+      });
+    } else if (target.dataset.toggleAutoverify) {
+      await callAppTool('app_save_settings', {
+        settings: { allowAutoVerify: !curSettings.allowAutoVerify },
       });
     } else if (target.dataset.toggleWslock) {
       await callAppTool('app_save_settings', {
@@ -1621,7 +1805,11 @@ function wireEvents(): void {
 
   document.getElementById('inspector-body')!.addEventListener('change', async (e) => {
     const el = e.target as HTMLSelectElement;
-    if (el.id === 'set-timeout-min') {
+    if (el.id === 'set-default-sandbox') {
+      await callAppTool('app_save_settings', {
+        settings: { defaultSandbox: el.value === 'read-only' ? 'read-only' : 'workspace-write' },
+      });
+    } else if (el.id === 'set-timeout-min') {
       await callAppTool('app_save_settings', {
         settings: { timeoutMinutes: Number(el.value) },
       });
@@ -1685,6 +1873,17 @@ async function init(): Promise<void> {
   } else {
     renderAll();
   }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && !uiState.pollInFlight) {
+      void callAppTool('app_get_state', {});
+    }
+  });
+  window.addEventListener('focus', () => {
+    if (!uiState.pollInFlight) {
+      void callAppTool('app_get_state', {});
+    }
+  });
 }
 
 void init();

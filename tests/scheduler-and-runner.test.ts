@@ -206,6 +206,7 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     const store = new BridgeStore(dataDir);
     const runner = new ControllableRunner();
     const scheduler = new BridgeScheduler(store, runner, new FakeGitHelper());
+    scheduler.saveSettings({ maxConcurrent: 1, overflowPolicy: 'block' });
 
     const t1 = await scheduler.pushDraft({
       title: 'Task A',
@@ -625,5 +626,129 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     scheduler.shutdown(true);
     assert.equal(runner.runs[0].aborted, true);
     assert.equal(store.getTask(task.id)?.status, 'aborted');
+  });
+
+  it('dispatches autonomously using panel presets and template inheritance without manual approval', async (t) => {
+    const { dataDir, repoA } = makeTempDirs();
+    t.after(() => fs.rmSync(path.dirname(dataDir), { recursive: true, force: true }));
+    const store = new BridgeStore(dataDir);
+    const runner = new ControllableRunner();
+    const scheduler = new BridgeScheduler(store, runner, new FakeGitHelper());
+    scheduler.saveSettings({
+      defaultModel: 'gpt-5.4',
+      defaultReasoningEffort: 'high',
+      defaultSandbox: 'workspace-write',
+      allowAutoVerify: true,
+      timeoutMinutes: 0,
+      hourlyCap: 0,
+    });
+    assert.equal(new BridgeStore(dataDir).getSettings().timeoutMinutes, 0);
+
+    // 1. Direct dispatch using template_id inherits template rules, sandbox, verifyCommand, and panel model presets
+    const res1 = await scheduler.dispatchAutonomousTask({
+      title: 'Auto unit tests',
+      cwd: repoA,
+      templateId: 'fe-unit-test',
+      prompt: 'Target file: src/date.ts',
+    });
+    assert.equal(res1.ok, true);
+    assert.equal(res1.status, 'started');
+    assert.ok(res1.task);
+    assert.equal(runner.runs.length, 1);
+    assert.equal(runner.runs[0].options.timeoutMs, 0);
+    assert.equal(runner.runs[0].options.sandbox, 'workspace-write');
+    assert.equal(runner.runs[0].options.model, 'gpt-5.4');
+    assert.equal(runner.runs[0].options.reasoningEffort, 'high');
+    assert.match(runner.runs[0].options.prompt, /预设模板规范: 补齐边界单测/);
+    assert.match(runner.runs[0].options.prompt, /Target file: src\/date\.ts/);
+
+    runner.runs[0].finish({ lastMessage: 'tests added' });
+    const waited = await scheduler.waitForTasks([res1.task.id], { mode: 'all', timeoutMs: 2000 });
+    assert.equal(waited.completed, true);
+    assert.equal(waited.timedOut, false);
+    assert.equal(waited.tasks[0]?.status, 'done');
+    assert.equal(waited.tasks[0]?.verifyResult?.passed, true);
+
+    // 2. When allowAutoVerify is disabled, verifyCommand is blocked
+    scheduler.saveSettings({ allowAutoVerify: false });
+    const blocked = await scheduler.dispatchAutonomousTask({
+      title: 'Blocked verify',
+      cwd: repoA,
+      prompt: 'Run check',
+      verifyCommand: 'npm test',
+    });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.status, 'blocked');
+    assert.match(blocked.message, /允许自动执行验收命令/);
+
+    // 3. Re-dispatch an existing task via taskId
+    scheduler.saveSettings({ allowAutoVerify: true });
+    const retry = await scheduler.dispatchAutonomousTask({
+      taskId: res1.task.id,
+      prompt: 'Fix edge case for leap year',
+      verifyCommand: '',
+    });
+    assert.equal(retry.ok, true);
+    assert.equal(retry.status, 'started');
+    assert.equal(runner.runs.length, 2);
+    assert.equal(runner.runs[1].options.prompt, 'Fix edge case for leap year');
+    runner.runs[1].finish({ lastMessage: 'leap year fixed' });
+    await scheduler.waitForTasks([res1.task.id], { timeoutMs: 2000 });
+    assert.equal(scheduler.getTask(res1.task.id)?.status, 'done');
+  });
+
+  it('supports event-driven waitForTasks in any/all modes and timeout slices', async (t) => {
+    const { dataDir, repoA, repoB } = makeTempDirs();
+    t.after(() => fs.rmSync(path.dirname(dataDir), { recursive: true, force: true }));
+    const store = new BridgeStore(dataDir);
+    const runner = new ControllableRunner();
+    const scheduler = new BridgeScheduler(store, runner, new FakeGitHelper());
+    scheduler.saveSettings({ maxConcurrent: 2, overflowPolicy: 'queue' });
+
+    const r1 = await scheduler.dispatchAutonomousTask({
+      title: 'Long A',
+      cwd: repoA,
+      prompt: 'Work A',
+      sandbox: 'read-only',
+    });
+    const r2 = await scheduler.dispatchAutonomousTask({
+      title: 'Long B',
+      cwd: repoB,
+      prompt: 'Work B',
+      sandbox: 'read-only',
+    });
+    assert.equal(r1.status, 'started');
+    assert.equal(r2.status, 'started');
+
+    // Timeout slice returns pendingIds cleanly without blocking forever
+    const slice = await scheduler.waitForTasks([r1.task!.id, r2.task!.id], {
+      mode: 'any',
+      timeoutMs: 120,
+    });
+    assert.equal(slice.completed, false);
+    assert.equal(slice.timedOut, true);
+    assert.deepEqual(slice.pendingIds.sort(), [r1.task!.id, r2.task!.id].sort());
+
+    // mode='any' wakes immediately when first task finishes
+    const waitAny = scheduler.waitForTasks([r1.task!.id, r2.task!.id], {
+      mode: 'any',
+      timeoutMs: 2000,
+    });
+    setTimeout(() => runner.runs[0].finish({ lastMessage: 'A done' }), 20);
+    const anyRes = await waitAny;
+    assert.equal(anyRes.completed, true);
+    assert.equal(anyRes.timedOut, false);
+    assert.deepEqual(anyRes.pendingIds, [r2.task!.id]);
+
+    // mode='all' waits for remaining task
+    const waitAll = scheduler.waitForTasks([r1.task!.id, r2.task!.id], {
+      mode: 'all',
+      timeoutMs: 2000,
+    });
+    setTimeout(() => runner.runs[1].finish({ lastMessage: 'B done' }), 20);
+    const allRes = await waitAll;
+    assert.equal(allRes.completed, true);
+    assert.equal(allRes.timedOut, false);
+    assert.deepEqual(allRes.pendingIds, []);
   });
 });

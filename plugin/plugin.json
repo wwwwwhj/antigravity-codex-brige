@@ -1,12 +1,12 @@
 {
   "name": "codex-bridge",
   "displayName": "Codex Bridge",
-  "version": "0.1.0",
-  "description": "Orca-style cross-project Codex CLI orchestrator for Antigravity: auto-synced drafts with manual approval, customizable multi-set instruction templates, and local concurrency controls.",
+  "version": "0.2.0",
+  "description": "Autonomous long-task Codex CLI orchestrator for Antigravity: configure presets, templates, concurrency, and timeouts in the panel, then let Antigravity directly dispatch, queue, wait, and verify Codex CLI tasks unattended.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Open the Codex Bridge panel and show my current tasks and template suites",
-    "Draft a read-only Codex task to audit unused exports in this repository",
-    "Push a Codex task draft using my unit test template for the files we just edited"
+    "Open Codex Bridge so I can configure my default model, templates, and concurrency presets",
+    "Read my Codex Bridge presets and autonomously dispatch a read-only audit of this repository",
+    "Break down this long feature task, dispatch subtasks to Codex CLI via Codex Bridge, wait for verification, and summarize all diffs"
   ]
 }

@@ -46,10 +46,12 @@ export function normalizeModelOptions(value: unknown, fallback: readonly string[
 
 export const DEFAULT_SETTINGS: BridgeSettings = {
   maxConcurrent: 1,
-  overflowPolicy: 'block',
+  overflowPolicy: 'queue',
   workspaceWriteLock: true,
-  timeoutMinutes: 10,
-  hourlyCap: 20,
+  timeoutMinutes: 0,
+  hourlyCap: 0,
+  defaultSandbox: 'workspace-write',
+  allowAutoVerify: true,
   defaultEphemeral: false,
   modelOptions: [...MODEL_PRESETS],
   defaultModel: '',

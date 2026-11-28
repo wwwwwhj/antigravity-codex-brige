@@ -393,7 +393,7 @@ export class CodexCliRunner implements AgentRunner {
       let exitCloseTimer: ReturnType<typeof setTimeout> | null = null;
 
       const clearAllTimers = () => {
-        clearTimeout(timer);
+        if (timer) clearTimeout(timer);
         if (postTurnTimer) {
           clearTimeout(postTurnTimer);
           postTurnTimer = null;
@@ -554,11 +554,16 @@ export class CodexCliRunner implements AgentRunner {
         }
       });
 
-      const timer = setTimeout(() => {
-        timedOut = true;
-        options.onLogLine?.(`[timeout] 超过 ${Math.round(options.timeoutMs / 60000)} 分钟，正在中止进程树...`);
-        terminateProcessTree(child.pid);
-      }, options.timeoutMs);
+      const timer =
+        options.timeoutMs > 0
+          ? setTimeout(() => {
+              timedOut = true;
+              options.onLogLine?.(
+                `[timeout] 超过 ${Math.round(options.timeoutMs / 60000)} 分钟，正在中止进程树...`,
+              );
+              terminateProcessTree(child.pid);
+            }, options.timeoutMs)
+          : null;
 
       child.on('error', (err) => {
         finalize(null, null, err);

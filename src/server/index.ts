@@ -16,8 +16,96 @@ import { cleanupStaleOutputFiles, CodexCliRunner } from './codex-runner.ts';
 import { cleanupOrphanCodexPid, LocalGitHelper } from './git-utils.ts';
 import { BridgeScheduler } from './scheduler.ts';
 import { BridgeStore } from './store.ts';
-import type { BridgeSettings, ReasoningEffort, SandboxMode, TemplateSuite } from '../shared/types.ts';
+import type {
+  BridgeSettings,
+  BridgeTask,
+  ReasoningEffort,
+  SandboxMode,
+  TemplateSuite,
+} from '../shared/types.ts';
 import { normalizeReasoningEffort } from '../shared/default-presets.ts';
+
+function getLatestLogTail(task: BridgeTask, maxChars = 3000): string {
+  for (let i = task.events.length - 1; i >= 0; i--) {
+    const ev = task.events[i];
+    if (ev.kind === 'run' && ev.text.trim()) {
+      const text = ev.text.trim();
+      return text.length > maxChars ? `... [truncated]\n${text.slice(-maxChars)}` : text;
+    }
+  }
+  const legacy = (task.logs || '').trim();
+  if (!legacy) return '';
+  return legacy.length > maxChars ? `... [truncated]\n${legacy.slice(-maxChars)}` : legacy;
+}
+
+function formatTaskDetail(
+  task: BridgeTask,
+  options: { includeLogs?: boolean; maxDiffChars?: number } = {},
+): string {
+  const includeLogs = options.includeLogs !== false;
+  const maxDiffChars = Math.max(0, Math.min(12_000, Math.round(options.maxDiffChars ?? 4000)));
+  const filesSummary = task.files.length
+    ? task.files.map((f) => `- ${f.path} (+${f.additions} / -${f.deletions}) [${f.status}]`).join('\n')
+    : '(无文件改动)';
+  const verifySummary = task.verifyResult
+    ? `\n验收命令: ${task.verifyResult.command} => ${task.verifyResult.passed ? 'PASS' : `FAIL (exit ${task.verifyResult.exitCode})`}\n${task.verifyResult.output}`
+    : '';
+  const diffBlocks =
+    maxDiffChars > 0
+      ? task.files
+          .slice(0, 8)
+          .map((f) => `### ${f.path}\n\`\`\`diff\n${f.diff.slice(0, maxDiffChars)}\n\`\`\``)
+          .join('\n\n')
+      : '';
+  const procSummary = task.process?.pid
+    ? ` | 子进程: PID ${task.process.pid} (${task.process.phase}${task.process.exitCode !== null ? `, exit=${task.process.exitCode}` : ''}${task.process.exitSignal ? `, signal=${task.process.exitSignal}` : ''}${task.process.cleanExit === true ? ', 正常退出' : task.process.cleanExit === false ? ', 异常退出' : ''})`
+    : task.process && task.process.phase !== 'idle'
+      ? ` | 阶段: ${task.process.phase}`
+      : '';
+  const modelMeta = [
+    task.sandbox,
+    task.model || '默认模型',
+    task.reasoningEffort || '默认思考',
+  ].join(' / ');
+  const elapsedSec = (Math.max(0, task.elapsedMs) / 1000).toFixed(1);
+  const logTail = includeLogs ? getLatestLogTail(task, 3000) : '';
+
+  return [
+    `任务: ${task.title} (${task.id})`,
+    `状态: ${task.status} | 耗时: ${elapsedSec}s | 规格: ${modelMeta} | 来源会话: ${task.conversationTitle} (#${task.conversationId})${procSummary}`,
+    `目录: ${task.cwd} (分支: ${task.branch}) | Codex Session: ${task.codexSessionId || '无'}`,
+    `\nCodex 摘要:\n${task.lastMessage || task.errorMessage || '(暂无)'}`,
+    `\n改动文件:\n${filesSummary}`,
+    verifySummary,
+    diffBlocks ? `\nDiff 预览:\n${diffBlocks}` : '',
+    logTail ? `\n最近执行日志:\n\`\`\`\n${logTail}\n\`\`\`` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
+function summarizeTaskMeta(task: BridgeTask) {
+  return {
+    id: task.id,
+    title: task.title,
+    status: task.status,
+    project: task.project,
+    branch: task.branch,
+    cwd: task.cwd,
+    sandbox: task.sandbox,
+    model: task.model,
+    reasoningEffort: task.reasoningEffort,
+    conversationId: task.conversationId,
+    conversationTitle: task.conversationTitle,
+    elapsedMs: task.elapsedMs,
+    fileCount: task.files.length,
+    verifyPassed: task.verifyResult ? task.verifyResult.passed : null,
+    phase: task.process?.phase ?? 'idle',
+    lastEventAt: task.process?.lastEventAt ?? null,
+    errorMessage: task.errorMessage,
+    updatedAt: task.updatedAt,
+  };
+}
 
 const APP_URI = 'ui://codex-bridge/app.html';
 const APP_MIME = 'text/html;profile=mcp-app';
@@ -177,7 +265,7 @@ const TOOLS = [
     name: 'open_codex_bridge',
     title: 'Codex Bridge',
     description:
-      'Open or refresh the Orca-style Codex Bridge panel (side pane or full page) showing all cross-project Codex drafts, running sessions, templates, and concurrency settings.',
+      'Open or refresh the Codex Bridge panel (side pane or full page) for configuring presets (models, templates, concurrency, timeouts) and monitoring running Codex tasks.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -187,7 +275,7 @@ const TOOLS = [
         },
         conversation_id: {
           type: 'string',
-          description: 'Optional current Antigravity conversation ID for cross-conversation warnings.',
+          description: 'Optional current Antigravity conversation ID.',
         },
         conversation_title: {
           type: 'string',
@@ -206,10 +294,152 @@ const TOOLS = [
     },
   },
   {
-    name: 'push_codex_draft',
-    title: 'Push Codex Task Draft',
+    name: 'dispatch_codex_task',
+    title: 'Dispatch Codex Task Directly',
     description:
-      'Push a structured fixed-instruction task draft into the Codex Bridge panel for manual user approval. NEVER executes Codex automatically; the user reviews and clicks Dispatch in the UI.',
+      'Directly create (or update an existing non-running task via task_id) and IMMEDIATELY dispatch a task to the local official Codex CLI with ZERO manual approval gate. Automatically inherits panel presets (defaultModel, defaultReasoningEffort, defaultSandbox, timeout, queue policy, template settings) unless explicitly overridden. Use wait_seconds > 0 to wait inline or 0 (default) to run asynchronously and follow up with wait_codex_task.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        task_id: {
+          type: 'string',
+          description: 'Optional existing task ID to update and re-dispatch as a new Codex CLI run.',
+        },
+        title: { type: 'string', description: 'Short descriptive task title (required when creating a new task).' },
+        prompt: {
+          type: 'string',
+          description:
+            'Self-contained task instruction with target files, constraints, and acceptance criteria. Optional only if template_id supplies a prompt.',
+        },
+        cwd: {
+          type: 'string',
+          description: 'Absolute path to the target project working directory (required when creating a new task).',
+        },
+        conversation_id: {
+          type: 'string',
+          description: 'Optional source Antigravity conversation ID.',
+        },
+        conversation_title: {
+          type: 'string',
+          description: 'Optional short label for the source Antigravity conversation.',
+        },
+        template_id: {
+          type: 'string',
+          description:
+            'Optional preset template ID from list_codex_presets. Inherits template sandbox, model, reasoning_effort, verify_command, ephemeral, and prepends template rules unless use_template_prompt is false.',
+        },
+        template_name: { type: 'string', description: 'Optional template display name.' },
+        use_template_prompt: {
+          type: 'boolean',
+          description: 'When template_id is set, prepend the template fixed rules to prompt (default true).',
+        },
+        sandbox: {
+          type: 'string',
+          enum: ['read-only', 'workspace-write'],
+          description: 'Optional sandbox override. Omit to inherit template or panel defaultSandbox preset.',
+        },
+        verify_command: {
+          type: 'string',
+          description:
+            'Optional host verification command run automatically after Codex exits (when panel allowAutoVerify is enabled).',
+        },
+        model: {
+          type: 'string',
+          description: 'Optional Codex CLI model override. Omit to inherit template or panel defaultModel preset.',
+        },
+        reasoning_effort: {
+          type: 'string',
+          enum: ['', 'minimal', 'low', 'medium', 'high', 'xhigh'],
+          description:
+            'Optional Codex CLI model_reasoning_effort override. Omit to inherit template or panel defaultReasoningEffort preset.',
+        },
+        ephemeral: {
+          type: 'boolean',
+          description: 'Optional --ephemeral override. Omit to inherit template or panel defaultEphemeral preset.',
+        },
+        wait_seconds: {
+          type: 'number',
+          description:
+            'Optional seconds (0-300, default 0) to wait inline for task completion before returning. For long tasks, prefer 0 + wait_codex_task.',
+        },
+      },
+    },
+  },
+  {
+    name: 'wait_codex_task',
+    title: 'Wait for Codex Task(s)',
+    description:
+      'Block cleanly (event-driven, zero polling) until one or more Codex tasks finish (done/failed/aborted) or until timeout_seconds elapses. For very long tasks, call repeatedly if timed_out is true; returns progress and recent log tail on timeout, or full summary and diff on completion.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        task_id: {
+          type: 'string',
+          description: 'Single task ID to wait for.',
+        },
+        task_ids: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Multiple task IDs to wait for (for parallel orchestration).',
+        },
+        mode: {
+          type: 'string',
+          enum: ['all', 'any'],
+          description: 'Wait until "all" tasks finish (default) or "any" single task finishes.',
+        },
+        timeout_seconds: {
+          type: 'number',
+          description: 'Max seconds to wait in this slice (1-300, default 120).',
+        },
+      },
+    },
+  },
+  {
+    name: 'list_codex_tasks',
+    title: 'List Codex Tasks & Queue Status',
+    description:
+      'List recent Codex Bridge tasks (metadata only, no cross-project private prompts) and current concurrency slots, queue depth, and binary readiness.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        status: {
+          type: 'string',
+          enum: ['waiting_approval', 'queued', 'working', 'done', 'failed', 'aborted'],
+          description: 'Optional status filter.',
+        },
+        cwd: {
+          type: 'string',
+          description: 'Optional working directory filter.',
+        },
+        conversation_id: {
+          type: 'string',
+          description: 'Optional conversation ID filter.',
+        },
+        limit: {
+          type: 'number',
+          description: 'Max number of tasks to return (default 20, max 50).',
+        },
+      },
+    },
+  },
+  {
+    name: 'cancel_codex_task',
+    title: 'Cancel Codex Task',
+    description:
+      'Abort a currently running Codex CLI task (terminating its process tree) or remove a queued task from the local FIFO queue.',
+    inputSchema: {
+      type: 'object',
+      required: ['task_id'],
+      properties: {
+        task_id: { type: 'string', description: 'The task ID to cancel.' },
+      },
+    },
+  },
+  {
+    name: 'push_codex_draft',
+    title: 'Save Unexecuted Codex Draft (Optional)',
+    description:
+      'Save a task draft into the panel WITHOUT executing it. Only use this when the user explicitly asks to stage a draft for manual review; for normal unattended execution, use dispatch_codex_task directly.',
     inputSchema: {
       type: 'object',
       required: ['title', 'prompt', 'cwd', 'conversation_id', 'conversation_title'],
@@ -241,12 +471,12 @@ const TOOLS = [
         template_name: { type: 'string', description: 'Optional template display name.' },
         model: {
           type: 'string',
-          description: 'Optional Codex CLI model override (e.g. gpt-5.4, gpt-5.3-codex). Empty uses config.toml default.',
+          description: 'Optional Codex CLI model override. Empty uses panel/config.toml default.',
         },
         reasoning_effort: {
           type: 'string',
           enum: ['', 'minimal', 'low', 'medium', 'high', 'xhigh'],
-          description: 'Optional Codex CLI model_reasoning_effort override. Empty uses config.toml default.',
+          description: 'Optional Codex CLI model_reasoning_effort override.',
         },
         ephemeral: {
           type: 'boolean',
@@ -260,22 +490,30 @@ const TOOLS = [
   },
   {
     name: 'get_codex_task',
-    title: 'Get Codex Task Result',
+    title: 'Get Codex Task Result & Logs',
     description:
-      'Retrieve the latest status, Codex summary, verification result, and local git diff for a specific Codex Bridge task so Antigravity can review the work.',
+      'Retrieve the latest status, process phase, Codex summary, verification result, local git diff, and recent execution logs for a specific Codex Bridge task.',
     inputSchema: {
       type: 'object',
       required: ['task_id'],
       properties: {
         task_id: { type: 'string', description: 'The task ID to inspect.' },
+        include_logs: {
+          type: 'boolean',
+          description: 'Include tail of recent execution logs (default true).',
+        },
+        max_diff_chars: {
+          type: 'number',
+          description: 'Max diff characters per file (default 4000, set 0 to omit diffs).',
+        },
       },
     },
   },
   {
     name: 'list_codex_presets',
-    title: 'List Codex Template Suites',
+    title: 'List Panel Presets & Template Suites',
     description:
-      'List all user-configured template suites and fixed-instruction presets stored in Codex Bridge so Antigravity can align drafts with user standards.',
+      'Read all user-configured panel presets (defaultModel, defaultReasoningEffort, defaultSandbox, maxConcurrent, overflowPolicy, timeoutMinutes, hourlyCap, allowAutoVerify, codexBinary status) and template suites so Antigravity can orchestrate tasks according to panel configuration.',
     inputSchema: {
       type: 'object',
       properties: {},
@@ -500,6 +738,229 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       };
     }
 
+    case 'dispatch_codex_task': {
+      const dispatch = await scheduler.dispatchAutonomousTask({
+        taskId: typeof args.task_id === 'string' ? args.task_id : undefined,
+        title: typeof args.title === 'string' ? args.title : undefined,
+        prompt: typeof args.prompt === 'string' ? args.prompt : undefined,
+        cwd: typeof args.cwd === 'string' ? args.cwd : undefined,
+        conversationId: typeof args.conversation_id === 'string' ? args.conversation_id : undefined,
+        conversationTitle:
+          typeof args.conversation_title === 'string' ? args.conversation_title : undefined,
+        sandbox:
+          args.sandbox === 'read-only' || args.sandbox === 'workspace-write'
+            ? args.sandbox
+            : undefined,
+        verifyCommand: typeof args.verify_command === 'string' ? args.verify_command : undefined,
+        templateId: typeof args.template_id === 'string' ? args.template_id : undefined,
+        templateName: typeof args.template_name === 'string' ? args.template_name : undefined,
+        useTemplatePrompt:
+          typeof args.use_template_prompt === 'boolean' ? args.use_template_prompt : undefined,
+        model: typeof args.model === 'string' ? args.model : undefined,
+        reasoningEffort:
+          typeof args.reasoning_effort === 'string'
+            ? normalizeReasoningEffort(args.reasoning_effort)
+            : undefined,
+        ephemeral: typeof args.ephemeral === 'boolean' ? args.ephemeral : undefined,
+      });
+
+      if (!dispatch.ok || !dispatch.task) {
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `派发失败 (${dispatch.status}): ${dispatch.message}${dispatch.task ? ` (task_id=${dispatch.task.id})` : ''}`,
+            },
+          ],
+          structuredContent: {
+            ok: false,
+            status: dispatch.status,
+            message: dispatch.message,
+            taskId: dispatch.task?.id ?? null,
+          },
+          isError: true,
+        };
+      }
+
+      const task = dispatch.task;
+      const waitSeconds =
+        typeof args.wait_seconds === 'number' && Number.isFinite(args.wait_seconds)
+          ? Math.max(0, Math.min(300, args.wait_seconds))
+          : 0;
+
+      if (waitSeconds > 0 && (dispatch.status === 'started' || dispatch.status === 'queued')) {
+        const waited = await scheduler.waitForTasks([task.id], {
+          mode: 'all',
+          timeoutMs: waitSeconds * 1000,
+        });
+        const latest = waited.tasks[0] ?? scheduler.getTask(task.id) ?? task;
+        const header = waited.completed
+          ? `任务已执行结束 (${latest.status})：`
+          : `任务仍在执行中 (${latest.status}，已等待 ${waitSeconds}s，请继续调用 wait_codex_task 等待)：`;
+        return {
+          content: [{ type: 'text', text: `${header}\n\n${formatTaskDetail(latest)}` }],
+          structuredContent: {
+            ok: true,
+            dispatchStatus: dispatch.status,
+            completed: waited.completed,
+            timedOut: waited.timedOut,
+            task: summarizeTaskMeta(latest),
+          },
+        };
+      }
+
+      const snap = scheduler.getSnapshot();
+      const modelMeta = [
+        task.sandbox,
+        task.model || '默认模型',
+        task.reasoningEffort || '默认思考',
+      ].join(' / ');
+      return {
+        content: [
+          {
+            type: 'text',
+            text: [
+              `已自动派发任务「${task.title}」(task_id=${task.id})`,
+              `调度状态: ${dispatch.status} (${dispatch.message}) | 当前槽位: ${snap.runningCount}/${snap.settings.maxConcurrent} 运行中, ${snap.queuedCount} 排队中`,
+              `项目: ${task.project} (${task.branch}) | 规格: ${modelMeta}${task.verifyCommand ? ` | 验收: ${task.verifyCommand}` : ''}`,
+              `后续请使用 wait_codex_task(task_id="${task.id}") 等待完成，或 get_codex_task 查看实时进度与日志。`,
+            ].join('\n'),
+          },
+        ],
+        structuredContent: {
+          ok: true,
+          dispatchStatus: dispatch.status,
+          taskId: task.id,
+          task: summarizeTaskMeta(task),
+          runningCount: snap.runningCount,
+          queuedCount: snap.queuedCount,
+          maxConcurrent: snap.settings.maxConcurrent,
+        },
+      };
+    }
+
+    case 'wait_codex_task': {
+      const ids: string[] = [];
+      if (typeof args.task_id === 'string' && args.task_id.trim()) {
+        ids.push(args.task_id.trim());
+      }
+      if (Array.isArray(args.task_ids)) {
+        for (const item of args.task_ids) {
+          if (typeof item === 'string' && item.trim()) ids.push(item.trim());
+        }
+      }
+      if (ids.length === 0) {
+        return {
+          content: [{ type: 'text', text: '请提供 task_id 或 task_ids。' }],
+          isError: true,
+        };
+      }
+      const mode = args.mode === 'any' ? 'any' : 'all';
+      const timeoutSeconds =
+        typeof args.timeout_seconds === 'number' && Number.isFinite(args.timeout_seconds)
+          ? Math.max(1, Math.min(300, args.timeout_seconds))
+          : 120;
+
+      const res = await scheduler.waitForTasks(ids, {
+        mode,
+        timeoutMs: timeoutSeconds * 1000,
+      });
+
+      const sections: string[] = [];
+      sections.push(
+        res.completed
+          ? `等待条件已满足 (mode=${mode})。`
+          : `等待超时 (${timeoutSeconds}s)，仍有 ${res.pendingIds.length} 个任务未结束（可继续调用 wait_codex_task 或 cancel_codex_task）。`,
+      );
+      if (res.missingIds.length > 0) {
+        sections.push(`未找到的任务 ID: ${res.missingIds.join(', ')}`);
+      }
+      for (const t of res.tasks) {
+        if (res.tasks.length === 1) {
+          sections.push(formatTaskDetail(t));
+        } else {
+          const logTail = t.status === 'working' || t.status === 'failed' ? getLatestLogTail(t, 800) : '';
+          sections.push(
+            [
+              `### ${t.title} (${t.id}) — ${t.status} | ${(t.elapsedMs / 1000).toFixed(1)}s | files=${t.files.length}${t.verifyResult ? ` | verify=${t.verifyResult.passed ? 'PASS' : 'FAIL'}` : ''}`,
+              t.lastMessage ? `摘要: ${t.lastMessage.slice(0, 600)}` : '',
+              t.errorMessage ? `错误: ${t.errorMessage}` : '',
+              logTail ? `日志尾部:\n\`\`\`\n${logTail}\n\`\`\`` : '',
+            ]
+              .filter(Boolean)
+              .join('\n'),
+          );
+        }
+      }
+
+      return {
+        content: [{ type: 'text', text: sections.join('\n\n') }],
+        structuredContent: {
+          completed: res.completed,
+          timedOut: res.timedOut,
+          pendingIds: res.pendingIds,
+          missingIds: res.missingIds,
+          tasks: res.tasks.map(summarizeTaskMeta),
+        },
+      };
+    }
+
+    case 'list_codex_tasks': {
+      const snap = scheduler.getSnapshot();
+      const statusFilter = typeof args.status === 'string' ? args.status : '';
+      const cwdFilter = typeof args.cwd === 'string' && args.cwd.trim() ? path.resolve(args.cwd.trim()).toLowerCase() : '';
+      const convFilter = typeof args.conversation_id === 'string' ? args.conversation_id.trim() : '';
+      const limit =
+        typeof args.limit === 'number' && Number.isFinite(args.limit)
+          ? Math.max(1, Math.min(50, Math.round(args.limit)))
+          : 20;
+
+      const filtered = snap.tasks
+        .filter((t) => (!statusFilter || t.status === statusFilter))
+        .filter((t) => (!cwdFilter || t.cwd.toLowerCase() === cwdFilter))
+        .filter((t) => (!convFilter || t.conversationId === convFilter))
+        .slice(0, limit);
+
+      const header = `槽位: ${snap.runningCount}/${snap.settings.maxConcurrent} 运行中, ${snap.queuedCount} 排队中 | 策略: ${snap.settings.overflowPolicy} | 本小时派发: ${snap.hourlyCounter.count}/${snap.settings.hourlyCap === 0 ? '不限' : snap.settings.hourlyCap} | Codex CLI: ${snap.codexBinary.found ? `${snap.codexBinary.version || 'ready'} (${snap.codexBinary.source})` : 'missing'}`;
+      const rows = filtered.length
+        ? filtered
+            .map(
+              (t) =>
+                `- [${t.status}] ${t.id} | ${t.title} | ${t.project} (${t.branch}) | ${t.sandbox} | ${(t.elapsedMs / 1000).toFixed(1)}s | files=${t.files.length}${t.verifyResult ? ` | verify=${t.verifyResult.passed ? 'PASS' : 'FAIL'}` : ''}`,
+            )
+            .join('\n')
+        : '(暂无匹配任务)';
+
+      return {
+        content: [{ type: 'text', text: `${header}\n\n${rows}` }],
+        structuredContent: {
+          runningCount: snap.runningCount,
+          queuedCount: snap.queuedCount,
+          maxConcurrent: snap.settings.maxConcurrent,
+          overflowPolicy: snap.settings.overflowPolicy,
+          hourlyCounter: snap.hourlyCounter,
+          hourlyCap: snap.settings.hourlyCap,
+          codexBinary: snap.codexBinary,
+          tasks: filtered.map(summarizeTaskMeta),
+        },
+      };
+    }
+
+    case 'cancel_codex_task': {
+      const taskId = String(args.task_id || '').trim();
+      const res = scheduler.cancelTask(taskId);
+      return {
+        content: [{ type: 'text', text: res.ok ? `已取消任务 ${taskId}: ${res.message}` : `取消失败: ${res.message}` }],
+        structuredContent: {
+          ok: res.ok,
+          message: res.message,
+          taskId,
+          status: res.task?.status ?? null,
+        },
+        isError: !res.ok,
+      };
+    }
+
     case 'push_codex_draft': {
       const task = await scheduler.pushDraft({
         title: String(args.title || 'Codex Task'),
@@ -507,7 +968,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         cwd: String(args.cwd || process.cwd()),
         conversationId: String(args.conversation_id || 'unknown'),
         conversationTitle: String(args.conversation_title || 'Antigravity 会话'),
-        sandbox: (args.sandbox === 'workspace-write' ? 'workspace-write' : 'read-only') as SandboxMode,
+        sandbox:
+          args.sandbox === 'read-only' || args.sandbox === 'workspace-write'
+            ? args.sandbox
+            : undefined,
         verifyCommand: typeof args.verify_command === 'string' ? args.verify_command : '',
         templateId: typeof args.template_id === 'string' ? args.template_id : '',
         templateName: typeof args.template_name === 'string' ? args.template_name : '自定义指令',
@@ -526,7 +990,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         .filter(Boolean)
         .join(', ');
       return {
-        content: [{ type: 'text', text: `已推送草稿「${task.title}」(task_id=${task.id}, project=${task.project}, branch=${task.branch}, sandbox=${task.sandbox}${modelMeta ? `, ${modelMeta}` : ''}) 至 Codex Bridge 面板，等待用户手动确认后派发。` }],
+        content: [{ type: 'text', text: `已保存未执行草稿「${task.title}」(task_id=${task.id}, project=${task.project}, branch=${task.branch}, sandbox=${task.sandbox}${modelMeta ? `, ${modelMeta}` : ''})。如需直接执行请调用 dispatch_codex_task。` }],
         structuredContent: {
           focusTaskId: task.id,
           currentConversationId: task.conversationId,
@@ -544,34 +1008,17 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           isError: true,
         };
       }
-      const filesSummary = task.files.length
-        ? task.files.map((f) => `- ${f.path} (+${f.additions} / -${f.deletions}) [${f.status}]`).join('\n')
-        : '(无文件改动)';
-      const verifySummary = task.verifyResult
-        ? `\n验收命令: ${task.verifyResult.command} => ${task.verifyResult.passed ? 'PASS' : `FAIL (exit ${task.verifyResult.exitCode})`}\n${task.verifyResult.output}`
-        : '';
-      const diffBlocks = task.files
-        .slice(0, 8)
-        .map((f) => `### ${f.path}\n\`\`\`diff\n${f.diff.slice(0, 4000)}\n\`\`\``)
-        .join('\n\n');
-
-      const procSummary = task.process?.pid
-        ? ` | 子进程: PID ${task.process.pid} (${task.process.phase}${task.process.exitCode !== null ? `, exit=${task.process.exitCode}` : ''}${task.process.exitSignal ? `, signal=${task.process.exitSignal}` : ''}${task.process.cleanExit === true ? ', 正常退出' : task.process.cleanExit === false ? ', 异常退出' : ''})`
-        : '';
+      const includeLogs = typeof args.include_logs === 'boolean' ? args.include_logs : true;
+      const maxDiffChars =
+        typeof args.max_diff_chars === 'number' && Number.isFinite(args.max_diff_chars)
+          ? args.max_diff_chars
+          : 4000;
 
       return {
         content: [
           {
             type: 'text',
-            text: [
-              `任务: ${task.title} (${task.id})`,
-              `状态: ${task.status} | 来源会话: ${task.conversationTitle} (#${task.conversationId})${procSummary}`,
-              `目录: ${task.cwd} (分支: ${task.branch}) | Codex Session: ${task.codexSessionId || '无'}`,
-              `\nCodex 摘要:\n${task.lastMessage || task.errorMessage || '(暂无)'}`,
-              `\n改动文件:\n${filesSummary}`,
-              verifySummary,
-              diffBlocks ? `\nDiff 预览:\n${diffBlocks}` : '',
-            ].join('\n'),
+            text: formatTaskDetail(task, { includeLogs, maxDiffChars }),
           },
         ],
         structuredContent: { task },
@@ -579,20 +1026,39 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     }
 
     case 'list_codex_presets': {
-      const suites = store.getSuites();
+      const snap = scheduler.getSnapshot();
+      const s = snap.settings;
+      const presetHeader = [
+        '## 面板当前预设与护栏配置',
+        `- Codex CLI: ${snap.codexBinary.found ? `${snap.codexBinary.version || 'ready'} (${snap.codexBinary.source})` : '未检测到'}`,
+        `- 默认模型: ${s.defaultModel || '(跟随 ~/.codex/config.toml)'} | 默认思考强度: ${s.defaultReasoningEffort || '(跟随 config.toml)'}`,
+        `- 可选模型列表: ${s.modelOptions.length ? s.modelOptions.join(', ') : '(空)'}`,
+        `- 默认权限: ${s.defaultSandbox} | 默认 --ephemeral: ${s.defaultEphemeral} | 允许自动验收命令: ${s.allowAutoVerify}`,
+        `- 并发槽位: ${snap.runningCount}/${s.maxConcurrent} 运行中, ${snap.queuedCount} 排队中 | 超限策略: ${s.overflowPolicy} | 同目录写锁: ${s.workspaceWriteLock}`,
+        `- 单次超时上限: ${s.timeoutMinutes === 0 ? '不限' : `${s.timeoutMinutes} 分钟`} | 每小时软上限: ${snap.hourlyCounter.count}/${s.hourlyCap === 0 ? '不限' : s.hourlyCap}`,
+      ].join('\n');
+
+      const suites = snap.suites;
       const lines = suites.map(
-        (s) =>
-          `## ${s.name} (${s.id})\n` +
-          s.templates
+        (suite) =>
+          `## ${suite.name} (${suite.id})\n` +
+          suite.templates
             .map(
               (t) =>
-                `- [${t.id}] ${t.name} | sandbox=${t.sandbox}${t.model ? ` | model=${t.model}` : ''}${t.reasoningEffort ? ` | effort=${t.reasoningEffort}` : ''}${t.verifyCommand ? ` | verify=\`${t.verifyCommand}\`` : ''}`,
+                `- [${t.id}] ${t.name} | sandbox=${t.sandbox}${t.model ? ` | model=${t.model}` : ''}${t.reasoningEffort ? ` | effort=${t.reasoningEffort}` : ''}${t.ephemeral ? ' | ephemeral=true' : ''}${t.verifyCommand ? ` | verify=\`${t.verifyCommand}\`` : ''}`,
             )
             .join('\n'),
       );
       return {
-        content: [{ type: 'text', text: lines.join('\n\n') }],
-        structuredContent: { suites },
+        content: [{ type: 'text', text: `${presetHeader}\n\n${lines.join('\n\n')}` }],
+        structuredContent: {
+          settings: s,
+          codexBinary: snap.codexBinary,
+          runningCount: snap.runningCount,
+          queuedCount: snap.queuedCount,
+          hourlyCounter: snap.hourlyCounter,
+          suites,
+        },
       };
     }
 
@@ -602,12 +1068,15 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
     case 'app_create_draft': {
       const task = await scheduler.pushDraft({
-        title: String(args.title || '新建 Codex 草稿'),
+        title: String(args.title || '新建 Codex 任务'),
         prompt: String(args.prompt || ''),
         cwd: String(args.cwd || process.cwd()),
         conversationId: String(args.conversation_id || 'manual'),
         conversationTitle: String(args.conversation_title || '面板手动创建'),
-        sandbox: (args.sandbox === 'workspace-write' ? 'workspace-write' : 'read-only') as SandboxMode,
+        sandbox:
+          args.sandbox === 'read-only' || args.sandbox === 'workspace-write'
+            ? args.sandbox
+            : undefined,
         verifyCommand: typeof args.verify_command === 'string' ? args.verify_command : '',
         templateId: typeof args.template_id === 'string' ? args.template_id : '',
         templateName: typeof args.template_name === 'string' ? args.template_name : '自由指令',

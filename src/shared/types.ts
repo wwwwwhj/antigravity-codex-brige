@@ -110,6 +110,8 @@ export interface BridgeSettings {
   workspaceWriteLock: boolean;
   timeoutMinutes: number;
   hourlyCap: number;
+  defaultSandbox: SandboxMode;
+  allowAutoVerify: boolean;
   defaultEphemeral: boolean;
   modelOptions: string[];
   defaultModel: string;

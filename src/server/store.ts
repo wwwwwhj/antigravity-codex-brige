@@ -107,6 +107,12 @@ export class BridgeStore {
     this.settings = {
       ...DEFAULT_SETTINGS,
       ...loadedSettings,
+      defaultSandbox:
+        loadedSettings.defaultSandbox === 'read-only' ? 'read-only' : 'workspace-write',
+      allowAutoVerify:
+        typeof loadedSettings.allowAutoVerify === 'boolean'
+          ? loadedSettings.allowAutoVerify
+          : DEFAULT_SETTINGS.allowAutoVerify,
       modelOptions: normalizeModelOptions(loadedSettings.modelOptions),
       defaultModel:
         typeof loadedSettings.defaultModel === 'string' ? loadedSettings.defaultModel.trim() : '',
@@ -276,11 +282,19 @@ export class BridgeStore {
       ...this.settings,
       ...patch,
     };
-    next.maxConcurrent = Math.max(1, Math.min(5, Math.round(Number(next.maxConcurrent) || 1)));
-    next.timeoutMinutes = Math.max(1, Math.min(60, Math.round(Number(next.timeoutMinutes) || 10)));
-    next.hourlyCap = Math.max(1, Math.min(200, Math.round(Number(next.hourlyCap) || 20)));
-    next.overflowPolicy = next.overflowPolicy === 'queue' ? 'queue' : 'block';
+    next.maxConcurrent = Math.max(1, Math.min(8, Math.round(Number(next.maxConcurrent) || 1)));
+    const rawTimeout = Number(next.timeoutMinutes);
+    next.timeoutMinutes = Number.isFinite(rawTimeout)
+      ? Math.max(0, Math.min(240, Math.round(rawTimeout)))
+      : 0;
+    const rawCap = Number(next.hourlyCap);
+    next.hourlyCap = Number.isFinite(rawCap)
+      ? Math.max(0, Math.min(500, Math.round(rawCap)))
+      : 0;
+    next.overflowPolicy = next.overflowPolicy === 'block' ? 'block' : 'queue';
     next.workspaceWriteLock = Boolean(next.workspaceWriteLock);
+    next.defaultSandbox = next.defaultSandbox === 'read-only' ? 'read-only' : 'workspace-write';
+    next.allowAutoVerify = Boolean(next.allowAutoVerify);
     next.defaultEphemeral = Boolean(next.defaultEphemeral);
     next.modelOptions = normalizeModelOptions(next.modelOptions, this.settings.modelOptions);
     next.defaultModel = typeof next.defaultModel === 'string' ? next.defaultModel.trim() : '';

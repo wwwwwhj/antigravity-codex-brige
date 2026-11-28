@@ -34,5 +34,22 @@ it('isolates panel data and admits one server per data directory', async (t) => 
   const next = await connect();
   const state = await next.callTool({ name: 'app_get_state', arguments: {} });
   assert.match(JSON.stringify(state), /private project instructions/);
+
+  // Autonomous orchestration tools: presets expose panel defaults, list_codex_tasks hides private prompts
+  const presets = await next.callTool({ name: 'list_codex_presets', arguments: {} });
+  const presetsStr = JSON.stringify(presets);
+  assert.match(presetsStr, /defaultSandbox/);
+  assert.match(presetsStr, /allowAutoVerify/);
+
+  const listed = await next.callTool({ name: 'list_codex_tasks', arguments: {} });
+  const listedStr = JSON.stringify(listed);
+  assert.match(listedStr, /Test/);
+  assert.doesNotMatch(listedStr, /private project instructions/);
+
+  const tools = await next.listTools();
+  const toolNames = tools.tools.map((tool) => tool.name);
+  for (const required of ['dispatch_codex_task', 'wait_codex_task', 'list_codex_tasks', 'cancel_codex_task']) {
+    assert.ok(toolNames.includes(required), `missing tool ${required}`);
+  }
   await next.close();
 });
