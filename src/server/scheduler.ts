@@ -13,7 +13,7 @@ import type {
 } from '../shared/types.ts';
 import { normalizeReasoningEffort } from '../shared/default-presets.ts';
 import type { AgentRunner, RunningHandle } from './codex-runner.ts';
-import type { GitHelper } from './git-utils.ts';
+import { canonicalizeCwd, type GitHelper } from './git-utils.ts';
 import { createIdleProcessState, type BridgeStore } from './store.ts';
 
 const MAX_LOG_CHARS = 24_000;
@@ -182,7 +182,7 @@ export class BridgeScheduler {
   }
 
   async pushDraft(input: PushDraftInput): Promise<BridgeTask> {
-    const resolvedCwd = path.resolve(input.cwd);
+    const resolvedCwd = canonicalizeCwd(input.cwd);
     const repo = await this.git.inspectRepoMeta(resolvedCwd);
     const settings = this.store.getSettings();
     const now = new Date().toISOString();
@@ -247,7 +247,7 @@ export class BridgeScheduler {
 
     let nextCwd: { cwd: string; project: string; branch: string } | null = null;
     if (typeof input.cwd === 'string' && input.cwd.trim()) {
-      const resolvedCwd = path.resolve(input.cwd.trim());
+      const resolvedCwd = canonicalizeCwd(input.cwd);
       const repo = await this.git.inspectRepoMeta(resolvedCwd);
       if (this.store.getTask(task.id) !== task || ['working', 'queued'].includes(task.status)) {
         throw new Error('任务状态已改变，请刷新');
@@ -546,7 +546,11 @@ export class BridgeScheduler {
       };
     }
 
-    if (task.verifyCommand && (approvedCommand !== task.verifyCommand || approvedCwd !== task.cwd)) {
+    const normalizedApprovedCwd =
+      typeof approvedCwd === 'string' && approvedCwd.trim()
+        ? canonicalizeCwd(approvedCwd)
+        : '';
+    if (task.verifyCommand && (approvedCommand !== task.verifyCommand || normalizedApprovedCwd !== task.cwd)) {
       return { ok: false, status: 'blocked', message: '请确认在宿主机执行的验收命令及目录', task };
     }
 

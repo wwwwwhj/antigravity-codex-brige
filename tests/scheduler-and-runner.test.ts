@@ -14,7 +14,7 @@ import type {
   RunnerExecutionResult,
   RunningHandle,
 } from '../src/server/codex-runner.ts';
-import type { GitHelper } from '../src/server/git-utils.ts';
+import { canonicalizeCwd, type GitHelper } from '../src/server/git-utils.ts';
 import { BridgeScheduler } from '../src/server/scheduler.ts';
 import { BridgeStore } from '../src/server/store.ts';
 import type { CodexBinaryInfo, VerifyResult } from '../src/shared/types.ts';
@@ -750,5 +750,66 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     assert.equal(allRes.completed, true);
     assert.equal(allRes.timedOut, false);
     assert.deepEqual(allRes.pendingIds, []);
+  });
+
+  it('canonicalizes Windows drive letters and real paths across draft, update, dispatch, and store reload', async (t) => {
+    const { dataDir, repoA, repoB } = makeTempDirs();
+    t.after(() => fs.rmSync(path.dirname(dataDir), { recursive: true, force: true }));
+
+    const expectedA = canonicalizeCwd(repoA);
+    const expectedB = canonicalizeCwd(repoB);
+    const lowerA =
+      process.platform === 'win32' && /^[A-Za-z]:/.test(expectedA)
+        ? expectedA[0].toLowerCase() + expectedA.slice(1)
+        : expectedA;
+    const lowerB =
+      process.platform === 'win32' && /^[A-Za-z]:/.test(expectedB)
+        ? expectedB[0].toLowerCase() + expectedB.slice(1)
+        : expectedB;
+
+    if (process.platform === 'win32') {
+      assert.match(expectedA, /^[A-Z]:\\/);
+      assert.equal(canonicalizeCwd(lowerA), expectedA);
+      assert.equal(canonicalizeCwd(lowerA.replace(/\\/g, '/')), expectedA);
+      const missingLower = lowerA.replace(/repo-a$/, 'not-created-yet');
+      assert.match(canonicalizeCwd(missingLower), /^[A-Z]:\\/);
+    }
+
+    const store = new BridgeStore(dataDir);
+    const runner = new ControllableRunner();
+    const scheduler = new BridgeScheduler(store, runner, new FakeGitHelper());
+
+    const draft = await scheduler.pushDraft({
+      title: 'Lower drive draft',
+      prompt: 'Check cwd',
+      cwd: lowerA,
+      conversationId: 'conv_cwd',
+      conversationTitle: 'Conv CWD',
+      sandbox: 'workspace-write',
+      verifyCommand: 'npm test',
+    });
+    assert.equal(draft.cwd, expectedA);
+
+    // Lowercase approvedCwd still matches canonicalized task.cwd
+    const started = scheduler.dispatchTask(draft.id, {
+      approvedCommand: 'npm test',
+      approvedCwd: lowerA,
+    });
+    assert.equal(started.status, 'started');
+    assert.equal(runner.runs[0].options.cwd, expectedA);
+    runner.runs[0].finish({ lastMessage: 'ok' });
+    await new Promise((resolve) => setImmediate(resolve));
+
+    const updated = await scheduler.updateDraft({ taskId: draft.id, cwd: lowerB });
+    assert.equal(updated.cwd, expectedB);
+
+    // Persisted legacy tasks with lowercase Windows drive letter are normalized on reload
+    const tasksPath = path.join(dataDir, 'tasks.json');
+    const persisted = JSON.parse(fs.readFileSync(tasksPath, 'utf8'));
+    persisted[0].cwd = lowerB;
+    fs.writeFileSync(tasksPath, JSON.stringify(persisted, null, 2), 'utf8');
+
+    const reloaded = new BridgeStore(dataDir);
+    assert.equal(reloaded.getTask(draft.id)?.cwd, expectedB);
   });
 });

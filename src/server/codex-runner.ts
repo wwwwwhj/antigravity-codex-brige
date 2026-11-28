@@ -8,7 +8,7 @@ import type {
   ReasoningEffort,
   SandboxMode,
 } from '../shared/types.ts';
-import { terminateProcessTree } from './git-utils.ts';
+import { canonicalizeCwd, terminateProcessTree } from './git-utils.ts';
 
 const MAX_STDOUT_LINE_BUFFER = 256_000;
 const DEFAULT_POST_TURN_GRACE_MS = 20_000;
@@ -329,9 +329,11 @@ export class CodexCliRunner implements AgentRunner {
       `codex-bridge-last-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}.txt`,
     );
 
+    const normalizedCwd = canonicalizeCwd(options.cwd);
+
     const args = buildCodexArgs({
       sandbox: options.sandbox,
-      cwd: options.cwd,
+      cwd: normalizedCwd,
       model: options.model,
       reasoningEffort: options.reasoningEffort,
       ephemeral: options.ephemeral,
@@ -354,7 +356,7 @@ export class CodexCliRunner implements AgentRunner {
       let child: ReturnType<typeof spawn>;
       try {
         child = spawn(binary.path!, args, {
-          cwd: options.cwd,
+          cwd: normalizedCwd,
           detached: process.platform !== 'win32',
           windowsHide: true,
           stdio: ['pipe', 'pipe', 'pipe'],

@@ -13,6 +13,7 @@ import {
   normalizeModelOptions,
   normalizeReasoningEffort,
 } from '../shared/default-presets.ts';
+import { canonicalizeCwd } from './git-utils.ts';
 
 const MAX_STORED_TASKS = 100;
 const HOUR_MS = 60 * 60 * 1000;
@@ -133,6 +134,7 @@ export class BridgeStore {
       const proc = normalizeProcessState(t.process);
       const normalized: BridgeTask = {
         ...t,
+        cwd: typeof t.cwd === 'string' && t.cwd.trim() ? canonicalizeCwd(t.cwd) : '',
         model: typeof t.model === 'string' ? t.model.trim() : '',
         reasoningEffort: normalizeReasoningEffort(t.reasoningEffort),
         process: proc,

@@ -47,9 +47,28 @@ function truncateText(text: string, maxChars: number): string {
   return `${text.slice(0, maxChars)}\n... [truncated ${text.length - maxChars} chars]`;
 }
 
+export function canonicalizeCwd(cwd: string): string {
+  const trimmed = cwd.trim();
+  if (!trimmed) return '';
+  let resolved = path.resolve(trimmed);
+  if (process.platform === 'win32') {
+    try {
+      if (fs.existsSync(resolved)) {
+        resolved = fs.realpathSync.native(resolved);
+      }
+    } catch {
+      // fall back to path.resolve + uppercase drive letter
+    }
+    if (/^[a-z]:/.test(resolved)) {
+      resolved = resolved[0].toUpperCase() + resolved.slice(1);
+    }
+  }
+  return resolved;
+}
+
 export class LocalGitHelper implements GitHelper {
   async inspectRepoMeta(cwd: string): Promise<RepoMeta> {
-    const normalized = path.resolve(cwd);
+    const normalized = canonicalizeCwd(cwd);
     const project = path.basename(normalized) || normalized;
     if (!fs.existsSync(normalized)) {
       return { project, branch: 'missing-dir', isGitRepo: false };
@@ -66,7 +85,7 @@ export class LocalGitHelper implements GitHelper {
   }
 
   async collectDiffs(cwd: string): Promise<DiffFileEntry[]> {
-    const normalized = path.resolve(cwd);
+    const normalized = canonicalizeCwd(cwd);
     if (!fs.existsSync(normalized)) return [];
 
     const rootRes = await runGit(normalized, ['rev-parse', '--show-toplevel']);

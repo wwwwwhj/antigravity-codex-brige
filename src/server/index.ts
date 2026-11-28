@@ -13,7 +13,7 @@ import {
   ReadResourceRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 import { cleanupStaleOutputFiles, CodexCliRunner } from './codex-runner.ts';
-import { cleanupOrphanCodexPid, LocalGitHelper } from './git-utils.ts';
+import { canonicalizeCwd, cleanupOrphanCodexPid, LocalGitHelper } from './git-utils.ts';
 import { BridgeScheduler } from './scheduler.ts';
 import { BridgeStore } from './store.ts';
 import type {
@@ -908,7 +908,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     case 'list_codex_tasks': {
       const snap = scheduler.getSnapshot();
       const statusFilter = typeof args.status === 'string' ? args.status : '';
-      const cwdFilter = typeof args.cwd === 'string' && args.cwd.trim() ? path.resolve(args.cwd.trim()).toLowerCase() : '';
+      const cwdFilter =
+        typeof args.cwd === 'string' && args.cwd.trim()
+          ? canonicalizeCwd(args.cwd).toLowerCase()
+          : '';
       const convFilter = typeof args.conversation_id === 'string' ? args.conversation_id.trim() : '';
       const limit =
         typeof args.limit === 'number' && Number.isFinite(args.limit)
@@ -917,7 +920,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       const filtered = snap.tasks
         .filter((t) => (!statusFilter || t.status === statusFilter))
-        .filter((t) => (!cwdFilter || t.cwd.toLowerCase() === cwdFilter))
+        .filter((t) => (!cwdFilter || canonicalizeCwd(t.cwd).toLowerCase() === cwdFilter))
         .filter((t) => (!convFilter || t.conversationId === convFilter))
         .slice(0, limit);
 
