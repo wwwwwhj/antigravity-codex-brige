@@ -18,7 +18,7 @@ async function main(): Promise<void> {
     const payload = JSON.parse(raw) as HookPayload;
     const event = process.argv.find((arg) => arg.startsWith('--event='))?.slice('--event='.length);
     if (event && ['PostToolUse', 'PreToolUse', 'Stop'].includes(event)) payload.hookEventName = event;
-    const result = handleHookEvent(payload);
+    const result = await handleHookEvent(payload);
     process.stdout.write(JSON.stringify(result));
   } catch {
     // Fail open: never break the agent loop on malformed input or transient IO error.

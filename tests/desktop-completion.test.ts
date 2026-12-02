@@ -82,7 +82,7 @@ it('hands desktop runs back to their exact conversation after verification, incl
   assert.equal(first.task.conversationId, origin);
   const queued = await call('dispatch_codex_task', args);
   assert.equal(queued.dispatchStatus, 'queued');
-  assert.deepEqual(stopHook(), {});
+  assert.deepEqual(await stopHook(), {});
   await call('cancel_codex_task', { task_id: queued.taskId });
   assert.deepEqual(calls(), []);
   fs.writeFileSync(finish, '');
@@ -124,6 +124,6 @@ it('hands desktop runs back to their exact conversation after verification, incl
   await stopSidecar();
   const fallback = await call('dispatch_codex_task', args);
   assert.equal(fallback.nextAction, 'wait');
-  assert.equal(stopHook().decision, 'continue');
+  assert.equal((await stopHook()).decision, 'continue');
   await call('cancel_codex_task', { task_id: fallback.taskId });
 });

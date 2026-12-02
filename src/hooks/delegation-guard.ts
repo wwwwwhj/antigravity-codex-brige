@@ -5,6 +5,8 @@ import type { BridgeSettings, BridgeTask, DelegationLoopMode } from '../shared/t
 import { normalizeDelegationLoopMode } from '../shared/default-presets.ts';
 import { getReworkStopReason, getWaitStopReason } from '../shared/task-guards.ts';
 import { appPluginDataDir } from '../server/desktop-wake.ts';
+import { acquireDataDirLock } from '../server/data-dir-lock.ts';
+import { writeJsonAtomic } from '../server/store.ts';
 
 export interface HookToolCall {
   id?: string;
@@ -85,19 +87,7 @@ function readJsonSafe<T>(filePath: string, fallback: T): T {
 
 function writeJsonSafe(filePath: string, data: unknown): boolean {
   try {
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
-    try {
-      fs.renameSync(tmp, filePath);
-    } catch {
-      fs.writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf8');
-      try {
-        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
-      } catch {
-        // ignore
-      }
-    }
+    writeJsonAtomic(filePath, data);
     return true;
   } catch {
     // Hooks must fail open and never crash on disk write error
@@ -146,7 +136,14 @@ function readTasks(dataDir: string): BridgeTask[] {
 }
 
 function readActiveSessions(dataDir: string): ActiveSessionsMap {
-  return readJsonSafe<ActiveSessionsMap>(path.join(dataDir, 'active-sessions.json'), {});
+  try {
+    const sessions = JSON.parse(fs.readFileSync(path.join(dataDir, 'active-sessions.json'), 'utf8'));
+    if (!sessions || typeof sessions !== 'object' || Array.isArray(sessions)) throw new Error('Invalid active sessions');
+    return sessions;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return {};
+    throw err;
+  }
 }
 
 function pruneActiveSessions(sessions: ActiveSessionsMap, nowMs = Date.now()): ActiveSessionsMap {
@@ -461,19 +458,22 @@ function handleStop(payload: HookPayload, dataDir: string): Record<string, unkno
   };
 }
 
-export function handleHookEvent(
+export async function handleHookEvent(
   payload: HookPayload,
   dataDir = resolveHookDataDir(payload.artifactDirectoryPath),
-): Record<string, unknown> {
+): Promise<Record<string, unknown>> {
   const event = typeof payload.hookEventName === 'string' ? payload.hookEventName.trim() : '';
-  switch (event) {
-    case 'PostToolUse':
-      return handlePostToolUse(payload, dataDir);
-    case 'PreToolUse':
-      return handlePreToolUse(payload, dataDir);
-    case 'Stop':
-      return handleStop(payload, dataDir);
-    default:
-      return {};
+  let lock: Awaited<ReturnType<typeof acquireDataDirLock>> | undefined;
+  try {
+    if (event === 'PreToolUse') return handlePreToolUse(payload, dataDir);
+    if (event !== 'PostToolUse' && event !== 'Stop') return {};
+    if (event === 'PostToolUse' && !extractCodexBridgeCall(payload.toolCall)) return {};
+    lock = await acquireDataDirLock(dataDir, 'sessions');
+    return event === 'Stop' ? handleStop(payload, dataDir) : handlePostToolUse(payload, dataDir);
+  } catch {
+    // Preserve existing records if a hook cannot read or lock them.
+    return {};
+  } finally {
+    lock?.release();
   }
 }

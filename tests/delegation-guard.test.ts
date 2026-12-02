@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { describe, it } from 'node:test';
 import { handleHookEvent } from '../src/hooks/delegation-guard.ts';
 import { BridgeStore } from '../src/server/store.ts';
@@ -20,11 +20,28 @@ function makeEnv(t: { after: (fn: () => void) => void }) {
 }
 
 describe('Codex Bridge session-scoped delegation hooks', () => {
-  it('leaves conversations that never used Codex Bridge completely untouched (Plan A)', (t) => {
+  it('merges overlapping CLI updates to both shared and independent conversations', async (t) => {
+    const { dataDir } = makeEnv(t);
+    const ids = Array.from({ length: 8 }, (_, i) => `task_${i}`);
+    await Promise.all(ids.map((id, i) => new Promise<void>((resolve, reject) => {
+      const child = execFile(process.execPath, ['--experimental-strip-types', 'src/hooks/cli.ts', '--event=PostToolUse'], {
+        env: { ...process.env, PLUGIN_DATA: dataDir }, timeout: 10_000,
+      }, err => err ? reject(err) : resolve());
+      child.stdin!.end(JSON.stringify({
+        conversationId: i < 4 ? 'shared' : id,
+        toolCall: { name: 'wait_codex_task', args: { task_id: id } },
+      }));
+    })));
+    const sessions = JSON.parse(fs.readFileSync(path.join(dataDir, 'active-sessions.json'), 'utf8'));
+    assert.deepEqual(sessions.shared.taskIds.sort(), ids.slice(0, 4));
+    for (const id of ids.slice(4)) assert.deepEqual(sessions[id].taskIds, [id]);
+  });
+
+  it('leaves conversations that never used Codex Bridge completely untouched (Plan A)', async (t) => {
     const { dataDir, workspace, artifacts } = makeEnv(t);
     new BridgeStore(dataDir); // initializes default strict mode
 
-    const res = handleHookEvent(
+    const res = await handleHookEvent(
       {
         hookEventName: 'PreToolUse',
         conversationId: 'conv-ordinary',
@@ -41,7 +58,7 @@ describe('Codex Bridge session-scoped delegation hooks', () => {
     assert.deepEqual(res, { decision: 'allow' });
   });
 
-  it('denies workspace edits after Codex Bridge is engaged in strict mode, while exempting artifacts and explicit user bypass', (t) => {
+  it('denies workspace edits after Codex Bridge is engaged in strict mode, while exempting artifacts and explicit user bypass', async (t) => {
     const { dataDir, workspace, artifacts } = makeEnv(t);
     const store = new BridgeStore(dataDir);
     store.upsertTask({
@@ -76,7 +93,7 @@ describe('Codex Bridge session-scoped delegation hooks', () => {
     });
 
     // Activate via PostToolUse on call_mcp_tool
-    const post = handleHookEvent(
+    const post = await handleHookEvent(
       {
         hookEventName: 'PostToolUse',
         conversationId: 'conv-codex',
@@ -94,7 +111,7 @@ describe('Codex Bridge session-scoped delegation hooks', () => {
     assert.deepEqual(post, {});
 
     // Workspace code edit is blocked with actionable rework hint
-    const denied = handleHookEvent(
+    const denied = await handleHookEvent(
       {
         hookEventName: 'PreToolUse',
         conversationId: 'conv-codex',
@@ -113,7 +130,7 @@ describe('Codex Bridge session-scoped delegation hooks', () => {
     assert.match(String(denied.reason), /dispatch_codex_task/);
 
     // Artifact writes remain allowed
-    const allowArtifact = handleHookEvent(
+    const allowArtifact = await handleHookEvent(
       {
         hookEventName: 'PreToolUse',
         conversationId: 'conv-codex',
@@ -129,7 +146,7 @@ describe('Codex Bridge session-scoped delegation hooks', () => {
     assert.deepEqual(allowArtifact, { decision: 'allow' });
 
     // Conditional mention of "不用 codex" must NOT accidentally bypass strict mode
-    const denyConditional = handleHookEvent(
+    const denyConditional = await handleHookEvent(
       {
         hookEventName: 'PreToolUse',
         conversationId: 'conv-codex',
@@ -146,7 +163,7 @@ describe('Codex Bridge session-scoped delegation hooks', () => {
     assert.equal(denyConditional.decision, 'deny');
 
     // Explicit user bypass phrase allows direct edit
-    const allowBypass = handleHookEvent(
+    const allowBypass = await handleHookEvent(
       {
         hookEventName: 'PreToolUse',
         conversationId: 'conv-codex',
@@ -164,7 +181,7 @@ describe('Codex Bridge session-scoped delegation hooks', () => {
 
     // Switching panel setting to advisory allows edits
     store.saveSettings({ delegationLoopMode: 'advisory' });
-    const allowAdvisory = handleHookEvent(
+    const allowAdvisory = await handleHookEvent(
       {
         hookEventName: 'PreToolUse',
         conversationId: 'conv-codex',
@@ -181,7 +198,7 @@ describe('Codex Bridge session-scoped delegation hooks', () => {
     assert.deepEqual(allowAdvisory, { decision: 'allow' });
   });
 
-  it('links newly dispatched tasks even when conversation_id was omitted and enforces Stop hook safely', (t) => {
+  it('links newly dispatched tasks even when conversation_id was omitted and enforces Stop hook safely', async (t) => {
     const { dataDir, workspace } = makeEnv(t);
     const store = new BridgeStore(dataDir);
     const now = new Date().toISOString();
@@ -217,7 +234,7 @@ describe('Codex Bridge session-scoped delegation hooks', () => {
     });
 
     // PostToolUse links task_running_99 by cwd + freshness
-    handleHookEvent(
+    await handleHookEvent(
       {
         hookEventName: 'PostToolUse',
         conversationId: 'conv-auto-link',
@@ -234,7 +251,7 @@ describe('Codex Bridge session-scoped delegation hooks', () => {
     );
 
     // Stop hook forces continuation while task_running_99 is working
-    const stopContinue = handleHookEvent(
+    const stopContinue = await handleHookEvent(
       {
         hookEventName: 'Stop',
         conversationId: 'conv-auto-link',
@@ -247,7 +264,7 @@ describe('Codex Bridge session-scoped delegation hooks', () => {
     assert.match(String(stopContinue.reason), /task_running_99/);
 
     // Guardrail: never loops when continuationActive is already true
-    const stopAlreadyContinued = handleHookEvent(
+    const stopAlreadyContinued = await handleHookEvent(
       {
         hookEventName: 'Stop',
         conversationId: 'conv-auto-link',
@@ -259,7 +276,7 @@ describe('Codex Bridge session-scoped delegation hooks', () => {
     assert.deepEqual(stopAlreadyContinued, {});
 
     // Guardrail: never blocks user cancellation
-    const stopCanceled = handleHookEvent(
+    const stopCanceled = await handleHookEvent(
       {
         hookEventName: 'Stop',
         conversationId: 'conv-auto-link',
@@ -282,7 +299,7 @@ describe('Codex Bridge session-scoped delegation hooks', () => {
     task.startedAt = new Date(Date.now() + 1).toISOString();
     store.upsertTask(task);
     assert.equal(callCli().decision, 'continue');
-    handleHookEvent({ hookEventName: 'PostToolUse', conversationId: stopPayload.conversationId,
+    await handleHookEvent({ hookEventName: 'PostToolUse', conversationId: stopPayload.conversationId,
       toolCall: { name: 'wait_codex_task', args: { task_id: task.id } } }, dataDir);
     assert.deepEqual(callCli(), {});
     task.startedAt = new Date(Date.now() - 16 * 60_000).toISOString();
@@ -290,7 +307,7 @@ describe('Codex Bridge session-scoped delegation hooks', () => {
     assert.deepEqual(callCli(), {});
   });
 
-  it('supports mcp_tool name, JSON-stringified arguments, ignores errored PostToolUse, and handles wait_seconds window', (t) => {
+  it('supports mcp_tool name, JSON-stringified arguments, ignores errored PostToolUse, and handles wait_seconds window', async (t) => {
     const { dataDir, workspace } = makeEnv(t);
     const store = new BridgeStore(dataDir);
     const olderIso = new Date(Date.now() - 45_000).toISOString();
@@ -326,7 +343,7 @@ describe('Codex Bridge session-scoped delegation hooks', () => {
     });
 
     // Errored PostToolUse must NOT activate the conversation
-    handleHookEvent(
+    await handleHookEvent(
       {
         hookEventName: 'PostToolUse',
         conversationId: 'conv-errored',
@@ -342,7 +359,7 @@ describe('Codex Bridge session-scoped delegation hooks', () => {
       },
       dataDir,
     );
-    const allowAfterErr = handleHookEvent(
+    const allowAfterErr = await handleHookEvent(
       {
         hookEventName: 'PreToolUse',
         conversationId: 'conv-errored',
@@ -354,7 +371,7 @@ describe('Codex Bridge session-scoped delegation hooks', () => {
     assert.deepEqual(allowAfterErr, { decision: 'allow' });
 
     // Valid mcp_tool with JSON-stringified arguments activates and links the 45s-old task
-    handleHookEvent(
+    await handleHookEvent(
       {
         hookEventName: 'PostToolUse',
         conversationId: 'conv-mcp-tool',
@@ -369,7 +386,7 @@ describe('Codex Bridge session-scoped delegation hooks', () => {
       },
       dataDir,
     );
-    const denied = handleHookEvent(
+    const denied = await handleHookEvent(
       {
         hookEventName: 'PreToolUse',
         conversationId: 'conv-mcp-tool',

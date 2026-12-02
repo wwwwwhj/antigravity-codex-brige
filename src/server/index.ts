@@ -1,6 +1,5 @@
 import fs from 'node:fs';
-import net from 'node:net';
-import { createHash } from 'node:crypto';
+import { acquireDataDirLock } from './data-dir-lock.ts';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -198,108 +197,6 @@ function loadAppHtml(): string {
     }
   }
   return '<!DOCTYPE html><html><body><p>Codex Bridge UI bundle (dist/app.html) not found. Run npm run build.</p></body></html>';
-}
-
-async function probeSocketAlive(endpoint: string): Promise<boolean> {
-  return new Promise<boolean>((resolve) => {
-    const sock = net.createConnection(endpoint);
-    const done = (alive: boolean) => {
-      sock.removeAllListeners();
-      sock.destroy();
-      resolve(alive);
-    };
-    sock.once('connect', () => done(true));
-    sock.once('error', (err: NodeJS.ErrnoException) => {
-      if (err.code === 'ECONNREFUSED' || err.code === 'ENOENT') {
-        done(false);
-      } else {
-        done(true);
-      }
-    });
-  });
-}
-
-async function acquireDataDirLock(dataDir: string): Promise<{ release: () => void }> {
-  fs.mkdirSync(dataDir, { recursive: true });
-  const canonicalDir = fs.realpathSync.native(dataDir);
-  const dirId = createHash('sha256')
-    .update(process.platform === 'win32' ? canonicalDir.toLowerCase() : canonicalDir)
-    .digest('hex')
-    .slice(0, 32);
-  const pipeName = 'codex-bridge-' + dirId;
-  const isFsSocket = process.platform !== 'win32' && process.platform !== 'linux';
-  const endpoint =
-    process.platform === 'win32'
-      ? '\\\\.\\pipe\\' + pipeName
-      : process.platform === 'linux'
-        ? '\0' + pipeName
-        : path.join(os.tmpdir(), pipeName + '.sock');
-
-  const listenOnce = () =>
-    new Promise<net.Server>((resolve, reject) => {
-      const srv = net.createServer((socket) => socket.destroy());
-      srv.once('error', (err) => {
-        try {
-          srv.close();
-        } catch {
-          // ignore
-        }
-        reject(err);
-      });
-      srv.listen(endpoint, () => resolve(srv));
-    });
-
-  let owner: net.Server;
-  try {
-    owner = await listenOnce();
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException | undefined)?.code;
-    if (code === 'EADDRINUSE' && isFsSocket) {
-      const alive = await probeSocketAlive(endpoint);
-      if (!alive) {
-        try {
-          fs.unlinkSync(endpoint);
-        } catch {
-          // ignore unlink race
-        }
-        try {
-          owner = await listenOnce();
-        } catch (retryErr) {
-          if ((retryErr as NodeJS.ErrnoException | undefined)?.code === 'EADDRINUSE') {
-            throw new Error(`数据目录已由另一个服务占用: ${dataDir}`);
-          }
-          throw retryErr;
-        }
-      } else {
-        throw new Error(`数据目录已由另一个服务占用: ${dataDir}`);
-      }
-    } else if (code === 'EADDRINUSE') {
-      throw new Error(`数据目录已由另一个服务占用: ${dataDir}`);
-    } else {
-      throw error;
-    }
-  }
-  owner.unref();
-
-  let released = false;
-  return {
-    release: () => {
-      if (released) return;
-      released = true;
-      try {
-        owner.close();
-      } catch {
-        // ignore
-      }
-      if (isFsSocket) {
-        try {
-          if (fs.existsSync(endpoint)) fs.unlinkSync(endpoint);
-        } catch {
-          // ignore
-        }
-      }
-    },
-  };
 }
 
 let store!: BridgeStore;
