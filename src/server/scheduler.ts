@@ -41,6 +41,14 @@ interface ActiveExecutionControl {
   isAborted: () => boolean;
 }
 
+interface DispatchOptions {
+  draftPrompt?: string;
+  approvedCommand?: string;
+  approvedCwd?: string;
+  resumeSession?: boolean;
+  desktopConversationId?: string;
+}
+
 export interface PushDraftInput {
   title: string;
   prompt: string;
@@ -130,6 +138,7 @@ export class BridgeScheduler {
   private readonly runner: AgentRunner;
   private readonly git: GitHelper;
   private readonly activeHandles = new Map<string, ActiveExecutionControl>();
+  private readonly preparingDispatch = new Set<string>();
   private readonly queue = new Map<
     string,
     { prompt: string; resumeSession?: boolean }
@@ -148,7 +157,8 @@ export class BridgeScheduler {
     this.git = git;
     this.cachedBinary = this.runner.detectBinary(this.store.getSettings().codexPath);
     if (store.getTasks().some(t => t.desktopWake && (t.status === 'done' || t.status === 'failed'))) {
-      signalDesktopResult(store.dataDir);
+      this.pendingDesktopSignal = true;
+      this.signalSavedResults();
     }
   }
 
@@ -294,10 +304,15 @@ export class BridgeScheduler {
   }
 
   async updateDraft(input: UpdateDraftInput): Promise<BridgeTask> {
+    return this.saveDraft(input);
+  }
+
+  private async saveDraft(input: UpdateDraftInput, forDispatch = false): Promise<BridgeTask> {
     const task = this.store.getTask(input.taskId);
     if (!task) {
       throw new Error(`Task not found: ${input.taskId}`);
     }
+    if (!forDispatch && this.preparingDispatch.has(task.id)) throw new Error('任务正在准备派发');
     if (task.status === 'working' || task.status === 'queued') {
       throw new Error('请先取消执行或排队，再修改草稿');
     }
@@ -306,7 +321,8 @@ export class BridgeScheduler {
     if (typeof input.cwd === 'string' && input.cwd.trim()) {
       const resolvedCwd = canonicalizeCwd(input.cwd);
       const repo = await this.git.inspectRepoMeta(resolvedCwd);
-      if (this.store.getTask(task.id) !== task || ['working', 'queued'].includes(task.status)) {
+      if (this.store.getTask(task.id) !== task || ['working', 'queued'].includes(task.status) ||
+          (!forDispatch && this.preparingDispatch.has(task.id))) {
         throw new Error('任务状态已改变，请刷新');
       }
       nextCwd = { cwd: resolvedCwd, project: repo.project, branch: repo.branch };
@@ -337,6 +353,18 @@ export class BridgeScheduler {
   }
 
   async dispatchAutonomousTask(input: AutonomousDispatchInput): Promise<DispatchResponse> {
+    const id = input.taskId?.trim();
+    if (!id) return this.prepareAutonomousTask(input);
+    if (this.preparingDispatch.has(id)) return { ok: false, status: 'error', message: '任务正在准备派发' };
+    this.preparingDispatch.add(id);
+    try {
+      return await this.prepareAutonomousTask(input);
+    } finally {
+      this.preparingDispatch.delete(id);
+    }
+  }
+
+  private async prepareAutonomousTask(input: AutonomousDispatchInput): Promise<DispatchResponse> {
     const settings = this.store.getSettings();
     const tpl = input.templateId ? this.findTemplate(input.templateId) : null;
     const useTemplatePrompt = input.useTemplatePrompt !== false;
@@ -397,7 +425,7 @@ export class BridgeScheduler {
         sandbox: existing.sandbox,
         ephemeral: existing.ephemeral,
       };
-      task = await this.updateDraft({
+      task = await this.saveDraft({
         taskId: existing.id,
         title: typeof input.title === 'string' && input.title.trim() ? input.title.trim() : undefined,
         prompt: resolvedPrompt || undefined,
@@ -409,7 +437,7 @@ export class BridgeScheduler {
         model: resolvedModel !== undefined ? resolvedModel : undefined,
         reasoningEffort: resolvedEffort,
         ephemeral: resolvedEphemeral,
-      });
+      }, true);
       const wantResume =
         typeof input.resumeSession === 'boolean' ? input.resumeSession : settings.autoResumeRework;
       shouldResume = Boolean(
@@ -453,7 +481,7 @@ export class BridgeScheduler {
       };
     }
 
-    return this.dispatchTask(task.id, {
+    return this.dispatchPreparedTask(task.id, {
       draftPrompt: task.draftPrompt,
       approvedCommand: task.verifyCommand || undefined,
       approvedCwd: task.verifyCommand ? task.cwd : undefined,
@@ -553,6 +581,7 @@ export class BridgeScheduler {
   }
 
   deleteTask(taskId: string): boolean {
+    if (this.preparingDispatch.has(taskId)) return false;
     const task = this.store.getTask(taskId);
     if (!task) return false;
     if (task.status === 'working') {
@@ -561,7 +590,10 @@ export class BridgeScheduler {
       this.queue.delete(taskId);
     }
     const deleted = this.store.deleteTask(taskId);
-    if (deleted) this.notifyStateChange(taskId);
+    if (deleted) {
+      this.signalSavedResults();
+      this.notifyStateChange(taskId);
+    }
     return deleted;
   }
 
@@ -608,15 +640,14 @@ export class BridgeScheduler {
     return { blocked: false, canQueue: false, reason: '' };
   }
 
-  dispatchTask(
+  dispatchTask(taskId: string, options: DispatchOptions = {}): DispatchResponse {
+    if (this.preparingDispatch.has(taskId)) return { ok: false, status: 'error', message: '任务正在准备派发' };
+    return this.dispatchPreparedTask(taskId, options);
+  }
+
+  private dispatchPreparedTask(
     taskId: string,
-    { draftPrompt, approvedCommand, approvedCwd, resumeSession, desktopConversationId }: {
-      draftPrompt?: string;
-      approvedCommand?: string;
-      approvedCwd?: string;
-      resumeSession?: boolean;
-      desktopConversationId?: string;
-    } = {},
+    { draftPrompt, approvedCommand, approvedCwd, resumeSession, desktopConversationId }: DispatchOptions,
   ): DispatchResponse {
     const task = this.store.getTask(taskId);
     if (!task) {
@@ -685,7 +716,7 @@ export class BridgeScheduler {
       if (guard.blocked) {
         task.status = 'queued';
         task.updatedAt = new Date().toISOString();
-        this.store.upsertTask(task);
+        this.flushTaskUpsert(task);
       } else {
         this.startExecution(task, promptToRun, canResume);
       }
@@ -729,7 +760,7 @@ export class BridgeScheduler {
       task.updatedAt = new Date().toISOString();
       task.finishedAt = task.updatedAt;
       task.errorMessage = '用户取消了排队任务。';
-      this.store.upsertTask(task);
+      this.flushTaskUpsert(task);
       this.notifyStateChange(task.id);
       return { ok: true, status: 'started', message: '已移出等待队列', task };
     }
@@ -774,6 +805,7 @@ export class BridgeScheduler {
     this.queue.clear();
     try {
       this.store.saveTasks();
+      this.signalSavedResults();
     } catch {
       // ignore disk failure on exit
     }
@@ -811,11 +843,7 @@ export class BridgeScheduler {
       if (this.shuttingDown) return;
       try {
         this.store.saveTasks();
-        if (this.pendingDesktopSignal) {
-          this.pendingDesktopSignal = false;
-          this.pendingDesktopSignalRetries = 0;
-          signalDesktopResult(this.store.dataDir);
-        }
+        this.signalSavedResults();
       } catch (err) {
         console.error(
           '[codex-bridge] Deferred tasks.json save failed:',
@@ -831,37 +859,40 @@ export class BridgeScheduler {
   }
 
   private flushTaskUpsert(task: BridgeTask): void {
-    this.clearLogFlushTimer();
     this.store.upsertTask(task);
+    this.clearLogFlushTimer();
+    this.signalSavedResults();
   }
 
-  private flushTaskUpsertSafe(task: BridgeTask, context: string): boolean {
+  private signalSavedResults(): void {
+    if (!this.pendingDesktopSignal) return;
+    if (signalDesktopResult(this.store.dataDir)) {
+      this.pendingDesktopSignal = false;
+      this.pendingDesktopSignalRetries = 0;
+    } else if (this.pendingDesktopSignalRetries < 5) {
+      this.pendingDesktopSignalRetries++;
+      this.scheduleSaveTasks();
+    }
+  }
+
+  private flushTaskUpsertSafe(task: BridgeTask, context: string): void {
     try {
       this.flushTaskUpsert(task);
-      return true;
     } catch (err) {
       console.error(
         `[codex-bridge] Transient tasks.json write failed during ${context}:`,
         err instanceof Error ? err.message : String(err),
       );
       this.scheduleSaveTasks();
-      return false;
     }
   }
 
   private publishResult(task: BridgeTask): void {
-    const flushed = this.flushTaskUpsertSafe(task, 'publishResult');
     if (!this.shuttingDown && task.desktopWake && (task.status === 'done' || task.status === 'failed')) {
-      if (flushed) {
-        this.pendingDesktopSignal = false;
-        this.pendingDesktopSignalRetries = 0;
-        signalDesktopResult(this.store.dataDir);
-      } else {
-        this.pendingDesktopSignal = true;
-        this.pendingDesktopSignalRetries = 0;
-        this.scheduleSaveTasks();
-      }
+      this.pendingDesktopSignal = true;
+      this.pendingDesktopSignalRetries = 0;
     }
+    this.flushTaskUpsertSafe(task, 'publishResult');
     this.notifyStateChange(task.id);
   }
 

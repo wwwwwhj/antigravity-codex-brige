@@ -248,6 +248,37 @@ describe('Codex JSONL parser and CLI arg builder', () => {
 });
 
 describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
+  it('dispatches only the winning rework and signals its durable result after an unrelated save', async (t) => {
+    const { dataDir, repoA } = makeTempDirs();
+    const store = new BridgeStore(dataDir);
+    const runner = new ControllableRunner();
+    const scheduler = new BridgeScheduler(store, runner, new FakeGitHelper());
+    const draft = { title: 'Rework', cwd: repoA, prompt: 'initial', conversationId: 'a', conversationTitle: 'A' };
+    const task = await scheduler.pushDraft(draft);
+    const other = await scheduler.pushDraft(draft);
+    const signal = path.join(dataDir, 'desktop-wake', 'completed');
+    fs.mkdirSync(path.dirname(signal));
+    const [first, second] = await Promise.all([
+      scheduler.dispatchAutonomousTask({ taskId: task.id, prompt: 'A', desktopConversationId: 'a' }),
+      scheduler.dispatchAutonomousTask({ taskId: task.id, prompt: 'B' }),
+    ]);
+    assert.equal(first.status, 'started');
+    assert.equal(second.ok, false);
+    assert.deepEqual(runner.runs.map(run => run.options.prompt), ['A']);
+    assert.equal(task.draftPrompt, 'A');
+
+    const save = t.mock.method(store, 'saveTasks');
+    save.mock.mockImplementationOnce(() => { throw new Error('simulated file lock'); });
+    const done = scheduler.waitForTasks([task.id]);
+    runner.runs[0].finish({});
+    await done;
+    assert.equal(fs.existsSync(signal), false);
+    await scheduler.updateDraft({ taskId: other.id, prompt: 'updated' });
+    assert.equal(fs.existsSync(signal), true);
+    const saved = JSON.parse(fs.readFileSync(path.join(dataDir, 'tasks.json'), 'utf8')) as { id: string; status: string }[];
+    assert.equal(saved.find(t => t.id === task.id)?.status, 'done');
+  });
+
   it('restores a retryable draft and its quota when either startup write fails', async (t) => {
     const { dataDir, repoA } = makeTempDirs();
     const store = new BridgeStore(dataDir);

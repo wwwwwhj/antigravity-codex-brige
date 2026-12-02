@@ -53,10 +53,15 @@ export async function probeDesktopSidecar(dataDir: string): Promise<boolean> {
   });
 }
 
-export function signalDesktopResult(dataDir: string): void {
+export function signalDesktopResult(dataDir: string): boolean {
   // tasks.json is the durable source. Only committed results signal the sidecar, never streaming logs.
-  try { fs.writeFileSync(path.join(dataDir, WAKE_DIR, RESULT_SIGNAL), randomUUID()); }
-  catch (err) { console.error('[codex-bridge] Could not signal the desktop sidecar:', (err as Error).message); }
+  try {
+    fs.writeFileSync(path.join(dataDir, WAKE_DIR, RESULT_SIGNAL), randomUUID());
+    return true;
+  } catch (err) {
+    console.error('[codex-bridge] Could not signal the desktop sidecar:', (err as Error).message);
+    return false;
+  }
 }
 
 export function desktopDelivery(dataDir: string, runId: string): DesktopDelivery {
