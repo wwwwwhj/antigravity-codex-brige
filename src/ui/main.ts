@@ -11,6 +11,7 @@ import type {
   ReasoningEffort,
   SandboxMode,
   TaskEvent,
+  TaskProgress,
   TaskStatus,
   TemplateSuite,
 } from '../shared/types.ts';
@@ -23,6 +24,9 @@ import { timelineWithLogs } from './timeline-logs.ts';
 
 interface ToolStructuredPayload {
   snapshot?: BridgeSnapshot;
+  delta?: BridgeSnapshot;
+  taskVersions?: Record<string, string>;
+  progress?: TaskProgress[];
   focusTaskId?: string;
   currentConversationId?: string;
   currentConversationTitle?: string;
@@ -37,6 +41,7 @@ const app = new App({ name: 'Codex Bridge', version: '0.1.0' }, {});
 
 const uiState = {
   snapshot: null as BridgeSnapshot | null,
+  taskVersions: undefined as Record<string, string> | undefined,
   selectedTaskId: null as string | null,
   pendingFocusTaskId: null as string | null,
   currentConversationId: null as string | null,
@@ -142,17 +147,47 @@ async function callAppTool(
   keepSelection = false,
 ): Promise<ToolStructuredPayload | null> {
   try {
+    const base = uiState.snapshot;
     const res = await app.callServerTool({ name, arguments: args });
     if (res.isError) {
       const detail = res.content?.find((item) => item.type === 'text');
       throw new Error(detail?.text ?? '后台未完成操作');
     }
     const payload = (res?.structuredContent ?? null) as ToolStructuredPayload | null;
-    if (payload) applyPayload(keepSelection ? { ...payload, focusTaskId: undefined } : payload);
+    if (payload?.delta && payload.taskVersions) {
+      // A user action can replace the snapshot while its older poll is still in flight.
+      if (base && base === uiState.snapshot) applyPanelDelta(base, payload.delta, payload.taskVersions, payload.progress ?? []);
+    } else if (payload) {
+      applyPayload(keepSelection ? { ...payload, focusTaskId: undefined } : payload);
+    }
     return payload;
   } catch (err) {
     showToast(`操作失败: ${err instanceof Error ? err.message : String(err)}`);
     return null;
+  }
+}
+
+function applyPanelDelta(base: BridgeSnapshot, delta: BridgeSnapshot, versions: Record<string, string>, progress: TaskProgress[]): void {
+  const byId = new Map(base.tasks.map(task => [task.id, task]));
+  for (const task of delta.tasks) byId.set(task.id, task);
+  for (const item of progress) Object.assign(byId.get(item.id)!, item);
+  const ids = Object.keys(versions);
+  uiState.taskVersions = versions;
+  uiState.snapshot = { ...delta, tasks: ids.map(id => byId.get(id)!) };
+  const metadata = (snap: BridgeSnapshot) => JSON.stringify({ ...snap, tasks: undefined, serverTime: undefined });
+  if (delta.tasks.length || ids.length !== base.tasks.length || metadata(base) !== metadata(delta)) {
+    renderAll();
+    return;
+  }
+  for (const item of progress) {
+    const elapsed = formatDuration(item.elapsedMs);
+    const treeTimer = document.querySelector(`[data-elapsed-task="${CSS.escape(item.id)}"]`);
+    if (treeTimer) treeTimer.textContent = elapsed;
+    if (uiState.selectedTaskId === item.id) {
+      document.getElementById('stage-timer')!.textContent = elapsed;
+      const badge = document.getElementById('stage-process');
+      if (badge) badge.innerHTML = renderProcessBadge(byId.get(item.id)!);
+    }
   }
 }
 
@@ -165,6 +200,7 @@ function applyPayload(payload: ToolStructuredPayload): void {
   }
   if (payload.snapshot) {
     uiState.snapshot = payload.snapshot;
+    uiState.taskVersions = payload.taskVersions;
     if (!uiState.activeSuiteId && payload.snapshot.suites.length > 0) {
       uiState.activeSuiteId = payload.snapshot.suites[0].id;
     }
@@ -210,7 +246,7 @@ function schedulePollingIfNeeded(): void {
     if (uiState.pollInFlight) return;
     uiState.pollInFlight = true;
     try {
-      await callAppTool('app_get_state', {});
+      await callAppTool('app_get_state', { known_versions: uiState.taskVersions });
     } finally {
       uiState.pollInFlight = false;
       schedulePollingIfNeeded();
@@ -429,7 +465,7 @@ function renderOrcaTree(): void {
                 <div class="row min-w-0">
                   <span class="dot ${sm.dot}"></span>
                   <span class="truncate" style="flex:1;font-size:12px;font-weight:500">${esc(t.title)}</span>
-                  <span class="mono shrink-0" style="font-size:11px;color:var(--text-secondary)">
+                  <span class="mono shrink-0" data-elapsed-task="${esc(t.id)}" style="font-size:11px;color:var(--text-secondary)">
                     ${t.status === 'working' ? formatDuration(t.elapsedMs) : sm.cn}
                   </span>
                 </div>
@@ -621,7 +657,7 @@ function renderStage(): void {
           <div style="font-size:11px;color:var(--text-secondary)" class="mono truncate" title="${esc(task.cwd)}">
             cwd: ${esc(task.cwd)}
           </div>
-          ${renderProcessBadge(task)}
+          <span id="stage-process">${renderProcessBadge(task)}</span>
         </div>
         <pre class="pre-block">${esc(task.draftPrompt || '(请在下方输入固定指令)')}</pre>
         ${

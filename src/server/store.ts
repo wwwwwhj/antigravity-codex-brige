@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import type {
   BridgeSettings,
@@ -118,6 +119,7 @@ export interface BridgeStoreOptions {
 export class BridgeStore {
   readonly dataDir: string;
   private tasks: BridgeTask[];
+  private readonly taskVersions = new WeakMap<BridgeTask, string>();
   private suites: TemplateSuite[];
   private settings: BridgeSettings;
   private hourlyCounter: HourlyCounterState;
@@ -255,7 +257,17 @@ export class BridgeStore {
     return this.tasks.find((t) => t.id === id);
   }
 
+  taskVersion(task: BridgeTask): string {
+    let version = this.taskVersions.get(task);
+    if (!version) {
+      version = randomUUID();
+      this.taskVersions.set(task, version);
+    }
+    return version;
+  }
+
   upsertTask(task: BridgeTask): void {
+    this.taskVersions.delete(task);
     const idx = this.tasks.findIndex((t) => t.id === task.id);
     if (idx >= 0) {
       this.tasks[idx] = task;

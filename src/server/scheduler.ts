@@ -9,6 +9,7 @@ import type {
   ReasoningEffort,
   SandboxMode,
   TaskEvent,
+  TaskProgress,
   TemplateSuite,
 } from '../shared/types.ts';
 import { normalizeReasoningEffort } from '../shared/default-presets.ts';
@@ -205,6 +206,25 @@ export class BridgeScheduler {
   getTask(id: string): BridgeTask | undefined {
     const t = this.store.getTask(id);
     return t && this.taskView(t);
+  }
+
+  getPanelState(known?: Record<string, unknown>) {
+    const snapshot = this.getSnapshot();
+    const originals = this.store.getTasks();
+    const taskVersions: Record<string, string> = {};
+    const progress: TaskProgress[] = [];
+    const changed = snapshot.tasks.filter((task, index) => {
+      // Receipts and verification progress can change between persisted task updates.
+      const version = [this.store.taskVersion(originals[index]), task.status, task.events.length,
+        task.files.length, task.desktopWake?.delivery].join(':');
+      taskVersions[task.id] = version;
+      if (known?.[task.id] !== version) return true;
+      if (task.status === 'working') progress.push({ id: task.id, elapsedMs: task.elapsedMs, process: task.process });
+      return false;
+    });
+    return known
+      ? { delta: { ...snapshot, tasks: changed }, taskVersions, progress }
+      : { snapshot, taskVersions };
   }
 
   private taskView(t: BridgeTask): BridgeTask {

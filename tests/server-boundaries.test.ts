@@ -30,6 +30,7 @@ it('isolates panel data and admits one server per data directory', async (t) => 
   const panel = await first.callTool({ name: 'open_codex_bridge', arguments: {} });
   assert.doesNotMatch(JSON.stringify(panel), /private project instructions/);
   await assert.rejects(connect());
+  const beforeRestart = await first.callTool({ name: 'app_get_state', arguments: {} });
   await first.close();
   const tasksPath = path.join(dir, 'tasks.json');
   const fixtureTasks = JSON.parse(fs.readFileSync(tasksPath, 'utf8'));
@@ -41,6 +42,24 @@ it('isolates panel data and admits one server per data directory', async (t) => 
   const next = await connect();
   const state = await next.callTool({ name: 'app_get_state', arguments: {} });
   assert.match(JSON.stringify(state), /private project instructions/);
+  type Versions = Record<string, string>;
+  const known = (state.structuredContent as { taskVersions: Versions }).taskVersions;
+  const poll = async (known_versions: Versions) => {
+    const response = await next.callTool({ name: 'app_get_state', arguments: { known_versions } });
+    return response.structuredContent as { delta: { tasks: { id: string }[] }; taskVersions: Versions };
+  };
+  const unchanged = await poll(known);
+  assert.deepEqual(unchanged.delta.tasks, []);
+  assert.doesNotMatch(JSON.stringify(unchanged), /PRIVATE_(LOG|DIFF|HISTORY)_MARKER/);
+  const restarted = await poll((beforeRestart.structuredContent as { taskVersions: Versions }).taskVersions);
+  assert.deepEqual(restarted.delta.tasks.map(task => task.id), Object.keys(known));
+  const created = await next.callTool({ name: 'app_create_draft', arguments: { cwd: dir, title: 'New' } });
+  const newId = (created.structuredContent as { focusTaskId: string }).focusTaskId;
+  const added = await poll(known);
+  assert.deepEqual(added.delta.tasks.map(t => t.id), [newId]);
+  await next.callTool({ name: 'app_delete_task', arguments: { task_id: newId } });
+  const removed = await poll(added.taskVersions);
+  assert.deepEqual(removed.taskVersions, known);
 
   // Autonomous orchestration tools: presets expose panel defaults & loop protocol, list_codex_tasks hides private prompts
   const presets = await next.callTool({ name: 'list_codex_presets', arguments: {} });

@@ -160,3 +160,5 @@ export interface BridgeSnapshot {
   queuedCount: number;
   serverTime: string;
 }
+
+export type TaskProgress = Pick<BridgeTask, 'id' | 'elapsedMs' | 'process'>;

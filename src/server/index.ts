@@ -601,7 +601,7 @@ const TOOLS = [
     name: 'app_get_state',
     title: 'Get Bridge State',
     description: 'Internal UI tool to fetch latest tasks, templates, settings, and binary status.',
-    inputSchema: { type: 'object', properties: {} },
+    inputSchema: { type: 'object', properties: { known_versions: { type: 'object', additionalProperties: { type: 'string' } } } },
     _meta: { ui: { visibility: ['app'] } },
   },
   {
@@ -788,7 +788,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   ) => ({
     content: [{ type: 'text' as const, text }],
     structuredContent: {
-      snapshot: scheduler.getSnapshot(),
+      ...scheduler.getPanelState(),
       ...extra,
     },
   });
@@ -1167,6 +1167,12 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       await scheduler.openLiveTerminal(String(args.task_id), String(args.run_id));
       return { content: [{ type: 'text', text: '实时终端已打开' }] };
     case 'app_get_state':
+      if (args.known_versions && typeof args.known_versions === 'object' && !Array.isArray(args.known_versions)) {
+        return {
+          content: [{ type: 'text', text: 'ok' }],
+          structuredContent: scheduler.getPanelState(args.known_versions as Record<string, unknown>),
+        };
+      }
       return snapshotResult('ok');
 
     case 'app_create_draft': {
