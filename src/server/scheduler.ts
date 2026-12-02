@@ -658,12 +658,23 @@ export class BridgeScheduler {
     const resumedSessionId = canResume ? task.codexSessionId!.trim() : null;
 
     // Each accepted dispatch owns its callback, including queued rework on a previously reviewed task.
+    const beforeDispatch = { ...task, desktopWake: task.desktopWake, lastSessionMeta: task.lastSessionMeta };
     task.desktopWake = desktopConversationId ? { conversationId: desktopConversationId, runId: randomUUID() } : undefined;
 
+    try {
+      if (guard.blocked) {
+        task.status = 'queued';
+        task.updatedAt = new Date().toISOString();
+        this.store.upsertTask(task);
+      } else {
+        this.startExecution(task, promptToRun, canResume);
+      }
+    } catch (err) {
+      Object.assign(task, beforeDispatch);
+      this.flushTaskUpsertSafe(task, 'dispatch rollback');
+      return { ok: false, status: 'error', message: `派发失败：${(err as Error).message}`, task };
+    }
     if (guard.blocked) {
-      task.status = 'queued';
-      task.updatedAt = new Date().toISOString();
-      this.store.upsertTask(task);
       this.queue.set(task.id, { prompt: promptToRun, resumeSession: canResume });
       this.pumpQueue();
       return {
@@ -675,7 +686,6 @@ export class BridgeScheduler {
       };
     }
 
-    this.startExecution(task, promptToRun, canResume);
     return {
       ok: true,
       status: 'started',
@@ -836,7 +846,6 @@ export class BridgeScheduler {
   }
 
   private startExecution(task: BridgeTask, prompt: string, resumeSession = false): void {
-    this.queue.delete(task.id);
     const settings = this.store.getSettings();
     const now = new Date().toISOString();
     const resumeSessionId =
@@ -847,7 +856,6 @@ export class BridgeScheduler {
     const previousSummary = task.lastMessage?.trim() || '';
     const previousFiles = task.files.map((f) => f.path).slice(0, 12);
 
-    this.store.incrementHourlyCounter();
     task.status = 'working';
     task.startedAt = now;
     task.finishedAt = null;
@@ -877,8 +885,10 @@ export class BridgeScheduler {
       text: resumeSessionId ? `[resume] 续跑已有 Codex 会话: ${resumeSessionId}` : '',
       ...(resumeSessionId ? { sessionId: resumeSessionId } : {}),
     };
-    task.events.push(run);
+    task.events = [...task.events, run];
     this.flushTaskUpsert(task);
+    this.store.incrementHourlyCounter();
+    this.queue.delete(task.id);
 
     let cancelRequested = false;
     let verifyAbort: AbortController | null = null;
@@ -960,7 +970,13 @@ export class BridgeScheduler {
       });
 
     this.activeHandles.set(task.id, control);
-    const handle = spawnRunner(resumeSessionId);
+    let handle: RunningHandle;
+    try {
+      handle = spawnRunner(resumeSessionId);
+    } catch (err) {
+      this.activeHandles.delete(task.id);
+      throw err;
+    }
     runnerHandle = handle;
 
     const executeAndMaybeFallback = async () => {
@@ -1197,7 +1213,18 @@ export class BridgeScheduler {
       }
       const guard = this.evaluateGuard(task);
       if (!guard.blocked) {
-        this.startExecution(task, pending.prompt, Boolean(pending.resumeSession));
+        const beforeStart = { ...task };
+        try {
+          this.startExecution(task, pending.prompt, Boolean(pending.resumeSession));
+        } catch (err) {
+          this.queue.delete(taskId);
+          const now = new Date().toISOString();
+          Object.assign(task, beforeStart, {
+            status: 'failed', finishedAt: now, updatedAt: now,
+            errorMessage: `排队任务启动失败：${(err as Error).message}`,
+          });
+          this.publishResult(task);
+        }
       }
     }
     const cap = this.store.getSettings().hourlyCap;

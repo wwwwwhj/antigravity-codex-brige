@@ -238,6 +238,26 @@ describe('Codex JSONL parser and CLI arg builder', () => {
 });
 
 describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
+  it('restores a retryable draft and its quota when either startup write fails', async (t) => {
+    const { dataDir, repoA } = makeTempDirs();
+    const store = new BridgeStore(dataDir);
+    const runner = new ControllableRunner();
+    const scheduler = new BridgeScheduler(store, runner, new FakeGitHelper());
+    const task = await scheduler.pushDraft({ title: 'Retry', cwd: repoA, prompt: 'run', conversationId: 'a', conversationTitle: 'A' });
+    for (const method of ['saveTasks', 'incrementHourlyCounter'] as const) {
+      const mock = t.mock.method(store, method);
+      mock.mock.mockImplementationOnce(() => { throw new Error('disk busy'); });
+      assert.equal(scheduler.dispatchTask(task.id).ok, false);
+      assert.equal(task.status, 'waiting_approval');
+      assert.ok(task.events.every(event => event.kind !== 'run'));
+      assert.equal(store.getHourlyCounter().count, 0);
+      assert.equal(runner.runs.length, 0);
+      mock.mock.restore();
+    }
+    assert.equal(scheduler.dispatchTask(task.id).ok, true);
+    assert.equal(store.getHourlyCounter().count, 1);
+    runner.runs[0].finish({});
+  });
   it('blocks second dispatch when maxConcurrent=1 and overflowPolicy=block', async () => {
     const { dataDir, repoA, repoB } = makeTempDirs();
     const store = new BridgeStore(dataDir);

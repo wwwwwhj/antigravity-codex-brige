@@ -353,8 +353,9 @@ export class BridgeStore {
 
   incrementHourlyCounter(nowMs = Date.now()): HourlyCounterState {
     this.normalizeHourlyWindow(nowMs);
-    this.hourlyCounter.count += 1;
-    this.saveHourly();
+    const next = { ...this.hourlyCounter, count: this.hourlyCounter.count + 1 };
+    writeJsonAtomic(this.hourlyPath, next);
+    this.hourlyCounter = next;
     return this.hourlyCounter;
   }
 

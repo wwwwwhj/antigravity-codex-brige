@@ -52,7 +52,7 @@ const uiState = {
   activeSuiteId: '',
   showNewSuite: false,
   editingTemplateId: null as string | null,
-  draftEdit: null as { taskId: string; prompt: string; timer: ReturnType<typeof setTimeout> } | null,
+  draftEdits: new Map<string, { prompt: string; timer: ReturnType<typeof setTimeout> }>(),
   pollTimer: null as ReturnType<typeof setTimeout> | null,
   pollInFlight: false,
   manualDraftModalCwd: null as string | null,
@@ -139,6 +139,7 @@ function getActiveSuite(): TemplateSuite | null {
 async function callAppTool(
   name: string,
   args: Record<string, unknown> = {},
+  keepSelection = false,
 ): Promise<ToolStructuredPayload | null> {
   try {
     const res = await app.callServerTool({ name, arguments: args });
@@ -147,7 +148,7 @@ async function callAppTool(
       throw new Error(detail?.text ?? '后台未完成操作');
     }
     const payload = (res?.structuredContent ?? null) as ToolStructuredPayload | null;
-    if (payload) applyPayload(payload);
+    if (payload) applyPayload(keepSelection ? { ...payload, focusTaskId: undefined } : payload);
     return payload;
   } catch (err) {
     showToast(`操作失败: ${err instanceof Error ? err.message : String(err)}`);
@@ -796,7 +797,7 @@ function renderComposer(): void {
   ephBtn.textContent = task.ephemeral ? '不存 Codex 历史' : '保存 Codex 历史';
 
   const ta = document.getElementById('composer-input') as HTMLTextAreaElement;
-  const pending = uiState.draftEdit?.taskId === task.id ? uiState.draftEdit.prompt : undefined;
+  const pending = uiState.draftEdits.get(task.id)?.prompt;
   const desired = pending ?? task.draftPrompt;
   if (ta.dataset.taskId !== task.id || (document.activeElement !== ta && ta.value !== desired)) {
     ta.dataset.taskId = task.id;
@@ -1274,10 +1275,10 @@ function renderInspector(): void {
 
 // ==================== EVENT WIRING ====================
 function discardDraftEdit(taskId: string): void {
-  const edit = uiState.draftEdit;
-  if (edit?.taskId !== taskId) return;
+  const edit = uiState.draftEdits.get(taskId);
+  if (!edit) return;
   clearTimeout(edit.timer);
-  uiState.draftEdit = null;
+  uiState.draftEdits.delete(taskId);
 }
 
 async function openWorkspaceFile(absPath: string): Promise<void> {
@@ -1518,17 +1519,17 @@ function wireEvents(): void {
     if (!task || task.status === 'working' || task.status === 'queued') return;
     const val = (e.target as HTMLTextAreaElement).value;
     task.draftPrompt = val;
-    clearTimeout(uiState.draftEdit?.timer);
+    clearTimeout(uiState.draftEdits.get(task.id)?.timer);
     const timer = setTimeout(async () => {
-      const latest = getSelectedTask();
-      if (!latest || latest.id !== task.id || latest.status === 'working' || latest.status === 'queued') {
+      const latest = getTasks().find(candidate => candidate.id === task.id);
+      if (!latest || latest.status === 'working' || latest.status === 'queued') {
         discardDraftEdit(task.id);
         return;
       }
-      const result = await callAppTool('app_update_draft', { task_id: task.id, prompt: val });
-      if (uiState.draftEdit?.timer === timer && result) discardDraftEdit(task.id);
+      const result = await callAppTool('app_update_draft', { task_id: task.id, prompt: val }, true);
+      if (uiState.draftEdits.get(task.id)?.timer === timer && result) discardDraftEdit(task.id);
     }, 500);
-    uiState.draftEdit = { taskId: task.id, prompt: val, timer };
+    uiState.draftEdits.set(task.id, { prompt: val, timer });
   });
 
   document.getElementById('btn-primary-action')!.addEventListener('click', async () => {
@@ -1563,11 +1564,11 @@ function wireEvents(): void {
       dialog.remove();
       if (decision !== 'approve' || getSelectedTask()?.id !== task.id) return;
     }
-    const edit = uiState.draftEdit?.taskId === task.id ? uiState.draftEdit : null;
+    const edit = uiState.draftEdits.get(task.id);
     clearTimeout(edit?.timer);
     const result = await callAppTool('app_dispatch_approved_task', { task_id: task.id, ...approval, draft_prompt: prompt });
     const saved = result?.snapshot?.tasks.some((updated) => updated.id === task.id && updated.draftPrompt === prompt);
-    if (edit && edit === uiState.draftEdit && saved) discardDraftEdit(task.id);
+    if (edit && edit === uiState.draftEdits.get(task.id) && saved) discardDraftEdit(task.id);
   });
 
   document.getElementById('btn-copy-review')!.addEventListener('click', async () => {
