@@ -10,14 +10,24 @@ import type {
 import {
   DEFAULT_SETTINGS,
   DEFAULT_SUITES,
+  normalizeDelegationLoopMode,
   normalizeModelOptions,
   normalizeReasoningEffort,
 } from '../shared/default-presets.ts';
 import { canonicalizeCwd } from './git-utils.ts';
+import { desktopDelivery } from './desktop-wake.ts';
 
 const MAX_STORED_TASKS = 100;
 const HOUR_MS = 60 * 60 * 1000;
+const ATOMIC_RENAME_RETRY_DELAYS_MS = [15, 30, 50, 80, 120, 180, 250] as const;
+const TRANSIENT_LOCK_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+const sleepSignal = new Int32Array(new SharedArrayBuffer(4));
 let atomicWriteSeq = 0;
+
+function sleepSync(ms: number): void {
+  if (ms <= 0) return;
+  Atomics.wait(sleepSignal, 0, 0, ms);
+}
 
 export function createIdleProcessState(): ProcessState {
   return {
@@ -62,20 +72,35 @@ function readJson<T>(filePath: string, fallback: T): T {
   }
 }
 
-function writeJsonAtomic(filePath: string, data: unknown): void {
+export interface AtomicWriteHooks {
+  renameSync?: typeof fs.renameSync;
+  sleepMs?: (ms: number) => void;
+}
+
+export function writeJsonAtomic(
+  filePath: string,
+  data: unknown,
+  hooks: AtomicWriteHooks = {},
+): void {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${++atomicWriteSeq}.tmp`;
   fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
+  const doRename = hooks.renameSync ?? fs.renameSync;
+  const doSleep = hooks.sleepMs ?? sleepSync;
+  const maxAttempts = ATOMIC_RENAME_RETRY_DELAYS_MS.length + 1;
   let lastErr: unknown;
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
-      fs.renameSync(tmpPath, filePath);
+      doRename(tmpPath, filePath);
       return;
     } catch (err) {
       lastErr = err;
       const code = (err as NodeJS.ErrnoException | undefined)?.code;
-      if (code !== 'EPERM' && code !== 'EBUSY') break;
+      if (!code || !TRANSIENT_LOCK_CODES.has(code) || attempt >= ATOMIC_RENAME_RETRY_DELAYS_MS.length) {
+        break;
+      }
+      doSleep(ATOMIC_RENAME_RETRY_DELAYS_MS[attempt]);
     }
   }
   try {
@@ -114,6 +139,11 @@ export class BridgeStore {
         typeof loadedSettings.allowAutoVerify === 'boolean'
           ? loadedSettings.allowAutoVerify
           : DEFAULT_SETTINGS.allowAutoVerify,
+      delegationLoopMode: normalizeDelegationLoopMode(loadedSettings.delegationLoopMode),
+      autoResumeRework:
+        typeof loadedSettings.autoResumeRework === 'boolean'
+          ? loadedSettings.autoResumeRework
+          : DEFAULT_SETTINGS.autoResumeRework,
       modelOptions: normalizeModelOptions(loadedSettings.modelOptions),
       defaultModel:
         typeof loadedSettings.defaultModel === 'string' ? loadedSettings.defaultModel.trim() : '',
@@ -138,6 +168,9 @@ export class BridgeStore {
         model: typeof t.model === 'string' ? t.model.trim() : '',
         reasoningEffort: normalizeReasoningEffort(t.reasoningEffort),
         process: proc,
+        consecutiveFailures: Number.isSafeInteger(t.consecutiveFailures) && t.consecutiveFailures! >= 0
+          ? t.consecutiveFailures
+          : t.status === 'failed' || t.verifyResult?.passed === false ? 1 : 0,
       };
       if (normalized.status === 'working' || normalized.status === 'queued') {
         if (normalized.status === 'working' && proc.pid) {
@@ -237,7 +270,8 @@ export class BridgeStore {
           id: t.id,
           index,
           ts: Date.parse(t.finishedAt || t.updatedAt || t.createdAt) || 0,
-          terminal: ['done', 'failed', 'aborted'].includes(t.status),
+          terminal: t.status === 'aborted' || ((t.status === 'done' || t.status === 'failed') &&
+            (!t.desktopWake || desktopDelivery(this.dataDir, t.desktopWake.runId) !== 'pending')),
         }))
         .filter((item) => item.terminal && item.id !== task.id)
         .sort((a, b) => a.ts - b.ts || b.index - a.index)
@@ -298,6 +332,11 @@ export class BridgeStore {
     next.defaultSandbox = next.defaultSandbox === 'read-only' ? 'read-only' : 'workspace-write';
     next.allowAutoVerify = Boolean(next.allowAutoVerify);
     next.defaultEphemeral = Boolean(next.defaultEphemeral);
+    next.delegationLoopMode = normalizeDelegationLoopMode(next.delegationLoopMode);
+    next.autoResumeRework =
+      typeof next.autoResumeRework === 'boolean'
+        ? next.autoResumeRework
+        : DEFAULT_SETTINGS.autoResumeRework;
     next.modelOptions = normalizeModelOptions(next.modelOptions, this.settings.modelOptions);
     next.defaultModel = typeof next.defaultModel === 'string' ? next.defaultModel.trim() : '';
     next.defaultReasoningEffort = normalizeReasoningEffort(next.defaultReasoningEffort);

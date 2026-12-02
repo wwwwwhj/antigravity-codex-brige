@@ -1,0 +1,7 @@
+{
+  "display_name": "Codex Bridge 完成通知",
+  "description": "Codex 执行和验收结束后，通知派发任务的桌面会话进行审查。",
+  "command": "node",
+  "args": ["../../dist/completion.mjs"],
+  "restart_policy": "on-failure"
+}

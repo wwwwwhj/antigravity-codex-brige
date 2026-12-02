@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { it } from 'node:test';
 import { LocalGitHelper } from '../src/server/git-utils.ts';
-import { BridgeStore } from '../src/server/store.ts';
+import { BridgeStore, writeJsonAtomic } from '../src/server/store.ts';
 
 it('reviews literal Unicode paths and renames from a repository subdirectory', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-diff-'));
@@ -62,4 +62,43 @@ it('preserves persisted files when startup encounters corrupt JSON', (t) => {
   fs.writeFileSync(templates, '{"incomplete":');
   assert.throws(() => new BridgeStore(dir), /templates\.json \(invalid JSON\)/);
   assert.equal(fs.readFileSync(templates, 'utf8'), '{"incomplete":');
+});
+
+it('retries writeJsonAtomic with backoff on transient Windows lock errors and cleans up on exhaustion', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-atomic-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const target = path.join(dir, 'tasks.json');
+
+  const delays: number[] = [];
+  let attempts = 0;
+  const codes = ['EPERM', 'EBUSY', 'EACCES'] as const;
+  writeJsonAtomic(target, [{ id: 'ok' }], {
+    renameSync: (from, to) => {
+      if (attempts < codes.length) {
+        const err = Object.assign(new Error(`locked ${codes[attempts]}`), { code: codes[attempts] });
+        attempts += 1;
+        throw err;
+      }
+      attempts += 1;
+      fs.renameSync(from, to);
+    },
+    sleepMs: (ms) => delays.push(ms),
+  });
+  assert.equal(attempts, 4);
+  assert.deepEqual(delays, [15, 30, 50]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(target, 'utf8')), [{ id: 'ok' }]);
+
+  const failDelays: number[] = [];
+  assert.throws(
+    () =>
+      writeJsonAtomic(target, [{ id: 'fail' }], {
+        renameSync: () => {
+          throw Object.assign(new Error('permanently locked'), { code: 'EPERM' });
+        },
+        sleepMs: (ms) => failDelays.push(ms),
+      }),
+    /permanently locked/,
+  );
+  assert.equal(failDelays.length, 7);
+  assert.deepEqual(fs.readdirSync(dir), ['tasks.json']);
 });

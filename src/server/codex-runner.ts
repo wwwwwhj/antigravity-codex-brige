@@ -18,6 +18,7 @@ export interface ParsedCodexEvent {
   threadId?: string;
   agentMessage?: string;
   logLine?: string;
+  terminalLine?: string;
   failedMessage?: string;
   completed?: boolean;
 }
@@ -29,6 +30,7 @@ export interface RunnerExecutionOptions {
   model?: string;
   reasoningEffort?: ReasoningEffort;
   ephemeral: boolean;
+  resumeSessionId?: string;
   timeoutMs: number;
   postTurnGraceMs?: number;
   exitCloseGraceMs?: number;
@@ -36,7 +38,7 @@ export interface RunnerExecutionOptions {
   onSpawn?: (pid: number | null) => void;
   onSessionId?: (sessionId: string) => void;
   onActivity?: (iso: string, phase: ProcessPhase) => void;
-  onLogLine?: (line: string) => void;
+  onLogLine?: (line: string, terminalLine?: string) => void;
   onExit?: (info: {
     pid: number | null;
     exitCode: number | null;
@@ -122,14 +124,19 @@ export function parseCodexJsonlLine(rawLine: string): ParsedCodexEvent {
       if (type === 'item.completed' && itemType === 'agent_message' && typeof item?.text === 'string') {
         return {
           agentMessage: item.text,
+          terminalLine: `\n[Codex]\n${item.text}`,
           logLine: `[agent_message] ${item.text.slice(0, 180).replace(/\s+/g, ' ')}`,
         };
       }
 
       if (itemType === 'command_execution') {
         const cmd = typeof item?.command === 'string' ? item.command : '';
+        const exit = typeof item?.exit_code === 'number' ? ` (exit ${item.exit_code})` : '';
+        const output = typeof item?.aggregated_output === 'string' ? item.aggregated_output.trimEnd() : '';
+        const tail = output.length > 4000 ? `…\n${output.slice(-4000)}` : output;
         return {
-          logLine: `[${type}:cmd] ${cmd.slice(0, 160)}`,
+          logLine: `[${type}:cmd] ${cmd}${exit}${tail ? `\n${tail}` : ''}`,
+          terminalLine: `\n[命令 · ${type.slice(5)}${exit}] ${cmd}${output ? `\n[输出]\n${output}` : ''}`,
         };
       }
 
@@ -162,9 +169,27 @@ export function buildCodexArgs(params: {
   reasoningEffort?: ReasoningEffort;
   ephemeral: boolean;
   outputFile: string;
+  resumeSessionId?: string;
 }): string[] {
   const model = (params.model || '').trim();
   const effort = params.reasoningEffort || '';
+  const resumeId = (params.resumeSessionId || '').trim();
+
+  if (resumeId) {
+    const args = [
+      'exec',
+      'resume',
+      '--json',
+      '--skip-git-repo-check',
+      '-o',
+      params.outputFile,
+    ];
+    if (model) args.push('-m', model);
+    if (effort) args.push('-c', `model_reasoning_effort=${effort}`);
+    if (params.ephemeral) args.push('--ephemeral');
+    args.push(resumeId, '-');
+    return args;
+  }
 
   const args = [
     'exec',
@@ -338,6 +363,7 @@ export class CodexCliRunner implements AgentRunner {
       reasoningEffort: options.reasoningEffort,
       ephemeral: options.ephemeral,
       outputFile,
+      resumeSessionId: options.resumeSessionId,
     });
 
     const postTurnGraceMs = options.postTurnGraceMs ?? DEFAULT_POST_TURN_GRACE_MS;
@@ -383,7 +409,7 @@ export class CodexCliRunner implements AgentRunner {
       options.onActivity?.(new Date().toISOString(), 'running');
       options.onLogLine?.(`[process.spawn] pid=${childPid ?? 'unknown'}`);
 
-      let sessionId: string | null = null;
+      let sessionId: string | null = options.resumeSessionId?.trim() || null;
       let lastAgentMessage = '';
       let failedMessage: string | null = null;
       let stdoutBuf = '';
@@ -515,7 +541,7 @@ export class CodexCliRunner implements AgentRunner {
           failedMessage = parsed.failedMessage;
         }
         if (parsed.logLine) {
-          options.onLogLine?.(parsed.logLine);
+          options.onLogLine?.(parsed.logLine, parsed.terminalLine);
         }
         if (parsed.completed && !turnCompleted) {
           turnCompleted = true;
@@ -535,9 +561,9 @@ export class CodexCliRunner implements AgentRunner {
         }
       };
 
-      child.stdout?.on('data', (chunk: Buffer) => {
+      child.stdout?.setEncoding('utf8').on('data', (chunk: string) => {
         options.onActivity?.(new Date().toISOString(), turnCompleted ? 'exiting' : 'running');
-        stdoutBuf += chunk.toString('utf8');
+        stdoutBuf += chunk;
         const lines = stdoutBuf.split(/\r?\n/);
         stdoutBuf = lines.pop() ?? '';
         if (stdoutBuf.length > MAX_STDOUT_LINE_BUFFER) {
@@ -546,9 +572,8 @@ export class CodexCliRunner implements AgentRunner {
         for (const line of lines) handleStdoutLine(line);
       });
 
-      child.stderr?.on('data', (chunk: Buffer) => {
+      child.stderr?.setEncoding('utf8').on('data', (text: string) => {
         options.onActivity?.(new Date().toISOString(), turnCompleted ? 'exiting' : 'running');
-        const text = chunk.toString('utf8');
         stderrTail = (stderrTail + text).slice(-4000);
         for (const line of text.split(/\r?\n/)) {
           const trimmed = line.trim();

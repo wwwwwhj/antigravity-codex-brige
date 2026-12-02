@@ -12,6 +12,16 @@ export type TaskStatus =
 
 export type OverflowPolicy = 'block' | 'queue';
 
+export type DelegationLoopMode = 'strict' | 'advisory' | 'off';
+
+export type DesktopDelivery = 'pending' | 'unconfirmed' | 'sent' | 'failed';
+
+export interface SessionRunMeta {
+  cwd: string;
+  sandbox: SandboxMode;
+  ephemeral: boolean;
+}
+
 export type ProcessPhase =
   | 'idle'
   | 'spawning'
@@ -72,7 +82,14 @@ export interface BridgeTask {
   reasoningEffort: ReasoningEffort;
   ephemeral: boolean;
   codexSessionId: string | null;
+  lastSessionMeta?: SessionRunMeta | null;
+  desktopWake?: {
+    conversationId: string;
+    runId: string;
+    delivery?: DesktopDelivery;
+  };
   status: TaskStatus;
+  consecutiveFailures?: number;
   createdAt: string;
   updatedAt: string;
   startedAt: string | null;
@@ -113,6 +130,8 @@ export interface BridgeSettings {
   defaultSandbox: SandboxMode;
   allowAutoVerify: boolean;
   defaultEphemeral: boolean;
+  delegationLoopMode: DelegationLoopMode;
+  autoResumeRework: boolean;
   modelOptions: string[];
   defaultModel: string;
   defaultReasoningEffort: ReasoningEffort;

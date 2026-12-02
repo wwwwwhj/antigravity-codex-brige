@@ -15,7 +15,7 @@ import type {
   RunningHandle,
 } from '../src/server/codex-runner.ts';
 import { canonicalizeCwd, type GitHelper } from '../src/server/git-utils.ts';
-import { BridgeScheduler } from '../src/server/scheduler.ts';
+import { BridgeScheduler, shouldFallbackAfterResumeFailure } from '../src/server/scheduler.ts';
 import { BridgeStore } from '../src/server/store.ts';
 import type { CodexBinaryInfo, VerifyResult } from '../src/shared/types.ts';
 
@@ -134,6 +134,20 @@ describe('Codex JSONL parser and CLI arg builder', () => {
     assert.equal(fail.failedMessage, 'sandbox denied');
   });
 
+  it('shows the command result and bounds verbose output while retaining the error at the end', () => {
+    const item = { type: 'command_execution', command: 'npm test' };
+    assert.equal(parseCodexJsonlLine(JSON.stringify({ type: 'item.started', item })).logLine,
+      '[item.started:cmd] npm test');
+    const result = parseCodexJsonlLine(JSON.stringify({ type: 'item.completed', item: {
+      ...item, exit_code: 1, aggregated_output: 'x'.repeat(6000) + '\n测试失败\n',
+    } }));
+    assert.ok(result.logLine);
+    assert.ok(result.logLine.startsWith('[item.completed:cmd] npm test (exit 1)\n…\n'));
+    assert.ok(result.terminalLine?.includes('[输出]\n' + 'x'.repeat(6000) + '\n测试失败'));
+    assert.ok(result.logLine.endsWith('\n测试失败'));
+    assert.ok(result.logLine.length < 4100);
+  });
+
   it('builds official exec CLI args using stdin prompt', () => {
     const execArgs = buildCodexArgs({
       sandbox: 'workspace-write',
@@ -180,6 +194,29 @@ describe('Codex JSONL parser and CLI arg builder', () => {
       '-',
     ]);
 
+    const resumeArgs = buildCodexArgs({
+      sandbox: 'workspace-write',
+      cwd: 'E:\\repo',
+      model: 'gpt-5.4',
+      reasoningEffort: 'medium',
+      ephemeral: false,
+      outputFile: 'C:\\tmp\\out.txt',
+      resumeSessionId: 'thr_prev_123',
+    });
+    assert.deepEqual(resumeArgs, [
+      'exec',
+      'resume',
+      '--json',
+      '--skip-git-repo-check',
+      '-o',
+      'C:\\tmp\\out.txt',
+      '-m',
+      'gpt-5.4',
+      '-c',
+      'model_reasoning_effort=medium',
+      'thr_prev_123',
+      '-',
+    ]);
   });
 
   it('prefers the newest versioned Codex Desktop binary in bin subdirectories', () => {
@@ -295,7 +332,10 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     assert.equal(scheduler.dispatchTask(blocker.id).status, 'started');
     assert.equal(scheduler.dispatchTask(task.id, { draftPrompt: 'CANCELLED' }).status, 'queued');
     assert.equal(scheduler.cancelTask(task.id).ok, true);
-    assert.equal(scheduler.getTask(task.id)?.status, 'done');
+    assert.equal(scheduler.getTask(task.id)?.status, 'aborted');
+    const cancelled = await scheduler.waitForTasks([task.id]);
+    assert.equal(cancelled.completed, true);
+    assert.deepEqual(cancelled.pendingIds, []);
     await scheduler.updateDraft({ taskId: task.id, ephemeral: true });
     assert.equal(scheduler.dispatchTask(task.id, { draftPrompt: '  FRESH  ' }).status, 'queued');
     runner.runs[1].finish({});
@@ -425,6 +465,11 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     assert.equal(store.getTasks().length, 100);
     assert.equal(store.getTask('1')?.status, 'done');
     assert.equal(store.getTask('0'), undefined);
+    const awaitingDelivery = { ...task, id: 'task_pending', status: 'done' as const, finishedAt: task.createdAt,
+      desktopWake: { conversationId: '9cc448f7-31ea-42bf-bb49-e15179bfcc44', runId: '4536e074-40b5-4aff-84cd-27089271194f' } };
+    store.upsertTask(awaitingDelivery);
+    store.upsertTask({ ...task, id: 'another-draft', status: 'waiting_approval' });
+    assert.equal(store.getTask(awaitingDelivery.id), awaitingDelivery);
   });
 
   it('enforces local hourly soft cap', async () => {
@@ -681,8 +726,10 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     assert.equal(blocked.status, 'blocked');
     assert.match(blocked.message, /允许自动执行验收命令/);
 
-    // 3. Re-dispatch an existing task via taskId
-    scheduler.saveSettings({ allowAutoVerify: true });
+    // 3. Re-dispatch an existing task via taskId resumes the previous Codex session automatically
+    scheduler.saveSettings({ allowAutoVerify: true, autoResumeRework: true });
+    const prevSid = scheduler.getTask(res1.task.id)?.codexSessionId;
+    assert.ok(prevSid);
     const retry = await scheduler.dispatchAutonomousTask({
       taskId: res1.task.id,
       prompt: 'Fix edge case for leap year',
@@ -690,11 +737,75 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     });
     assert.equal(retry.ok, true);
     assert.equal(retry.status, 'started');
+    assert.equal(retry.resumedSessionId, prevSid);
     assert.equal(runner.runs.length, 2);
     assert.equal(runner.runs[1].options.prompt, 'Fix edge case for leap year');
-    runner.runs[1].finish({ lastMessage: 'leap year fixed' });
+    assert.equal(runner.runs[1].options.resumeSessionId, prevSid);
+    runner.runs[1].finish({ lastMessage: 'leap year fixed', sessionId: prevSid });
     await scheduler.waitForTasks([res1.task.id], { timeoutMs: 2000 });
     assert.equal(scheduler.getTask(res1.task.id)?.status, 'done');
+
+    // 4. If resumed session fails because session is missing/incompatible, falls back with preserved context
+    const retryFallback = await scheduler.dispatchAutonomousTask({
+      taskId: res1.task.id,
+      prompt: 'Apply review feedback round 2',
+    });
+    assert.equal(retryFallback.ok, true);
+    assert.equal(retryFallback.resumedSessionId, prevSid);
+    assert.equal(runner.runs.length, 3);
+    assert.equal(runner.runs[2].options.resumeSessionId, prevSid);
+    runner.runs[2].finish({ success: false, exitCode: 1, errorMessage: 'session not found' });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(runner.runs.length, 4);
+    assert.equal(runner.runs[3].options.resumeSessionId, undefined);
+    assert.match(runner.runs[3].options.prompt, /Auto unit tests/);
+    assert.match(runner.runs[3].options.prompt, /leap year fixed/);
+    assert.match(runner.runs[3].options.prompt, /Apply review feedback round 2/);
+    runner.runs[3].finish({ lastMessage: 'recovered on fresh session', sessionId: 'sess_fresh_99' });
+    await scheduler.waitForTasks([res1.task.id], { timeoutMs: 2000 });
+    assert.equal(scheduler.getTask(res1.task.id)?.status, 'done');
+    assert.equal(scheduler.getTask(res1.task.id)?.codexSessionId, 'sess_fresh_99');
+
+    // 4b. Compliance guardrail: NEVER auto-retry when resume fails due to rate limit, quota, or auth error
+    assert.equal(shouldFallbackAfterResumeFailure('HTTP 429 Too Many Requests: rate limit exceeded'), false);
+    assert.equal(shouldFallbackAfterResumeFailure('401 Unauthorized: session auth expired'), false);
+    assert.equal(shouldFallbackAfterResumeFailure('usage limit reached for account'), false);
+    assert.equal(shouldFallbackAfterResumeFailure('session thr_123 not found'), true);
+    const rateLimited = await scheduler.dispatchAutonomousTask({
+      taskId: res1.task.id,
+      prompt: 'Another rework',
+    });
+    assert.equal(rateLimited.ok, true);
+    assert.equal(runner.runs.length, 5);
+    assert.equal(runner.runs[4].options.resumeSessionId, 'sess_fresh_99');
+    runner.runs[4].finish({
+      success: false,
+      exitCode: 1,
+      errorMessage: '429 Too Many Requests: rate limit exceeded',
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    // Must NOT spawn a 6th retry run on rate-limit error
+    assert.equal(runner.runs.length, 5);
+    assert.equal(scheduler.getTask(res1.task.id)?.status, 'failed');
+
+    // Even a fresh-session request cannot automatically retry a quota failure.
+    const blockedRetry = await scheduler.dispatchAutonomousTask({
+      taskId: res1.task.id,
+      prompt: 'Start fresh explicitly',
+      resumeSession: false,
+    });
+    assert.equal(blockedRetry.status, 'blocked');
+    assert.equal(runner.runs.length, 5);
+    // The user can explicitly recover from the panel, forcing a fresh session.
+    const freshForced = scheduler.dispatchTask(res1.task.id, {
+      draftPrompt: 'Start fresh explicitly',
+      resumeSession: false,
+    });
+    assert.equal(freshForced.ok, true);
+    assert.equal(freshForced.resumedSessionId, null);
+    assert.equal(runner.runs[5].options.resumeSessionId, undefined);
+    runner.runs[5].finish({ lastMessage: 'fresh ok' });
+    await scheduler.waitForTasks([res1.task.id], { timeoutMs: 2000 });
   });
 
   it('supports event-driven waitForTasks in any/all modes and timeout slices', async (t) => {
@@ -740,6 +851,14 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     assert.equal(anyRes.timedOut, false);
     assert.deepEqual(anyRes.pendingIds, [r2.task!.id]);
 
+    // Reusing the original mixed list must still block on B, not spin on A.
+    const mixed = await scheduler.waitForTasks([r1.task!.id, r2.task!.id], {
+      mode: 'any', timeoutMs: 100,
+    });
+    assert.equal(mixed.completed, false);
+    assert.equal(mixed.timedOut, true);
+    assert.deepEqual(mixed.pendingIds, [r2.task!.id]);
+
     // mode='all' waits for remaining task
     const waitAll = scheduler.waitForTasks([r1.task!.id, r2.task!.id], {
       mode: 'all',
@@ -750,6 +869,111 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     assert.equal(allRes.completed, true);
     assert.equal(allRes.timedOut, false);
     assert.deepEqual(allRes.pendingIds, []);
+  });
+
+  it('keeps healthy long waits quiet and stops stale waits without aborting Codex', async (t) => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+    const { dataDir, repoA } = makeTempDirs();
+    const store = new BridgeStore(dataDir);
+    const runner = new ControllableRunner();
+    const scheduler = new BridgeScheduler(store, runner, new FakeGitHelper());
+    t.after(async () => {
+      scheduler.shutdown();
+      await new Promise((resolve) => setImmediate(resolve));
+      fs.rmSync(path.dirname(dataDir), { recursive: true, force: true });
+    });
+    const result = await scheduler.dispatchAutonomousTask({ cwd: repoA, prompt: 'Long work' });
+    const id = result.task!.id;
+    let resolved = false;
+    const waiting = scheduler.waitForTasks([id]).then((value) => { resolved = true; return value; });
+    t.mock.timers.tick(299_999);
+    await Promise.resolve();
+    assert.equal(resolved, false);
+    t.mock.timers.tick(1);
+    assert.equal((await waiting).stopReason, null);
+    t.mock.timers.tick(600_000);
+    const stale = await scheduler.waitForTasks([id]);
+    assert.match(stale.stopReason!, /15 分钟/);
+    assert.equal(stale.completed, false);
+    assert.equal(scheduler.getTask(id)?.status, 'working');
+    assert.equal(runner.runs[0].aborted, false);
+
+    runner.runs[0].options.onActivity?.(new Date().toISOString(), 'running');
+    const healthy = scheduler.waitForTasks([id], { timeoutMs: 100 });
+    t.mock.timers.tick(100);
+    assert.equal((await healthy).stopReason, null);
+    const draft = await scheduler.pushDraft({ title: 'Draft', prompt: 'P', cwd: repoA, conversationId: 'c', conversationTitle: 'C' });
+    assert.match((await scheduler.waitForTasks([draft.id])).stopReason!, /尚未派发/);
+    assert.match((await scheduler.waitForTasks(['missing'])).stopReason!, /任务不存在/);
+
+    const queued = await scheduler.dispatchAutonomousTask({ cwd: repoA, prompt: 'Wait behind healthy work' });
+    assert.equal(queued.status, 'queued');
+    t.mock.timers.tick(16 * 60_000);
+    runner.runs[0].options.onActivity?.(new Date().toISOString(), 'running');
+    const queueWait = scheduler.waitForTasks([queued.task!.id], { timeoutMs: 100 });
+    t.mock.timers.tick(100);
+    assert.equal((await queueWait).stopReason, null);
+  });
+
+  it('bounds consecutive execution and verification failures across restart, with manual recovery', async (t) => {
+    const { dataDir, repoA } = makeTempDirs();
+    const store = new BridgeStore(dataDir);
+    const runner = new ControllableRunner();
+    const git = new FakeGitHelper();
+    git.runVerifyCommand = async (_cwd, command) => ({ command, passed: false, exitCode: 1, output: 'test failed', durationMs: 1 });
+    const scheduler = new BridgeScheduler(store, runner, git);
+    t.after(async () => {
+      scheduler.shutdown();
+      await new Promise((resolve) => setImmediate(resolve));
+      fs.rmSync(path.dirname(dataDir), { recursive: true, force: true });
+    });
+    let id: string | undefined;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const dispatched = await scheduler.dispatchAutonomousTask({
+        taskId: id, cwd: repoA, prompt: `Attempt ${attempt}`, verifyCommand: 'test', resumeSession: false,
+      });
+      assert.equal(dispatched.status, 'started');
+      id = dispatched.task!.id;
+      runner.runs[attempt].finish(attempt % 2 === 0 ? { success: false, errorMessage: 'compile failed' } : {});
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(scheduler.getTask(id)?.consecutiveFailures, attempt + 1);
+    }
+    const reloaded = new BridgeScheduler(new BridgeStore(dataDir), runner, git);
+    const blocked = await reloaded.dispatchAutonomousTask({ taskId: id, prompt: 'Must not run' });
+    assert.equal(blocked.status, 'blocked');
+    assert.equal(runner.runs.length, 4);
+    assert.equal(reloaded.getTask(id!)?.draftPrompt, 'Attempt 3');
+    await scheduler.updateDraft({ taskId: id!, verifyCommand: '' });
+    assert.equal(scheduler.dispatchTask(id!).status, 'started');
+    runner.runs[4].finish({});
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(scheduler.getTask(id!)?.consecutiveFailures, 0);
+    assert.equal((await scheduler.dispatchAutonomousTask({ taskId: id, prompt: 'New work' })).status, 'started');
+  });
+
+  it('wakes a queued task when the hourly window expires without model polling', async (t) => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+    const { dataDir, repoA } = makeTempDirs();
+    const store = new BridgeStore(dataDir);
+    const runner = new ControllableRunner();
+    const scheduler = new BridgeScheduler(store, runner, new FakeGitHelper());
+    t.after(async () => {
+      scheduler.shutdown();
+      await new Promise((resolve) => setImmediate(resolve));
+      fs.rmSync(path.dirname(dataDir), { recursive: true, force: true });
+    });
+    scheduler.saveSettings({ hourlyCap: 2, maxConcurrent: 1, overflowPolicy: 'queue' });
+    const tasks = [];
+    for (let i = 0; i < 3; i++) tasks.push(await scheduler.dispatchAutonomousTask({ cwd: repoA, prompt: `Task ${i}` }));
+    assert.deepEqual(tasks.map((task) => task.status), ['started', 'queued', 'queued']);
+    runner.runs[0].finish({});
+    await new Promise((resolve) => setImmediate(resolve));
+    runner.runs[1].finish({});
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(runner.runs.length, 2);
+    t.mock.timers.tick(3_600_000);
+    assert.equal(runner.runs.length, 3);
+    assert.equal(scheduler.getTask(tasks[2].task!.id)?.status, 'working');
   });
 
   it('canonicalizes Windows drive letters and real paths across draft, update, dispatch, and store reload', async (t) => {

@@ -22,6 +22,21 @@ await esbuild.build({
   },
 });
 
+// 1b. Bundle lifecycle hook runner into a standalone ESM file (dist/hook.mjs) alongside the desktop Sidecar.
+await esbuild.build({
+  entryPoints: {
+    hook: path.join(root, 'src', 'hooks', 'cli.ts'),
+    completion: path.join(root, 'src', 'sidecar', 'completion.ts'),
+    viewer: path.join(root, 'src', 'server', 'viewer.ts'),
+  },
+  bundle: true,
+  platform: 'node',
+  format: 'esm',
+  target: 'node22',
+  outdir: distDir,
+  outExtension: { '.js': '.mjs' },
+});
+
 // 2. Bundle MCP App UI into an inline self-contained HTML document (dist/app.html)
 const uiResult = await esbuild.build({
   entryPoints: [path.join(root, 'src', 'ui', 'main.ts')],
@@ -44,5 +59,8 @@ const finalHtml = htmlTemplate.replace(
 fs.writeFileSync(path.join(distDir, 'app.html'), finalHtml, 'utf8');
 
 const serverSizeKb = (fs.statSync(path.join(distDir, 'server.mjs')).size / 1024).toFixed(1);
+const hookSizeKb = (fs.statSync(path.join(distDir, 'hook.mjs')).size / 1024).toFixed(1);
 const htmlSizeKb = (fs.statSync(path.join(distDir, 'app.html')).size / 1024).toFixed(1);
-console.log(`[codex-bridge] Built dist/server.mjs (${serverSizeKb} KB) and dist/app.html (${htmlSizeKb} KB)`);
+console.log(
+  `[codex-bridge] Built dist/server.mjs (${serverSizeKb} KB), dist/hook.mjs (${hookSizeKb} KB), dist/completion.mjs and dist/app.html (${htmlSizeKb} KB)`,
+);

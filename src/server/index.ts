@@ -16,6 +16,7 @@ import { cleanupStaleOutputFiles, CodexCliRunner } from './codex-runner.ts';
 import { canonicalizeCwd, cleanupOrphanCodexPid, LocalGitHelper } from './git-utils.ts';
 import { BridgeScheduler } from './scheduler.ts';
 import { BridgeStore } from './store.ts';
+import { desktopConversationId, probeDesktopSidecar } from './desktop-wake.ts';
 import type {
   BridgeSettings,
   BridgeTask,
@@ -24,6 +25,7 @@ import type {
   TemplateSuite,
 } from '../shared/types.ts';
 import { normalizeReasoningEffort } from '../shared/default-presets.ts';
+import { getReworkStopReason } from '../shared/task-guards.ts';
 
 function getLatestLogTail(task: BridgeTask, maxChars = 3000): string {
   for (let i = task.events.length - 1; i >= 0; i--) {
@@ -84,6 +86,61 @@ function formatTaskDetail(
     .join('\n');
 }
 
+function buildPresetLoopGuidance(settings: BridgeSettings): string {
+  if (settings.delegationLoopMode === 'off') return '';
+  const strictNote =
+    settings.delegationLoopMode === 'strict'
+      ? '（严格闭环已开启：本会话内工作区代码编辑将被钩子拦截，所有修改与返工必须回派 Codex）'
+      : '（软引导闭环已开启：请自觉遵守角色分工，不要亲手修改工作区业务代码）';
+  const resumeNote = settings.autoResumeRework
+    ? '重新派发同一 task_id 时将默认自动续跑原 Codex 会话（codex exec resume），上下文连续且返工更快。'
+    : '重新派发同一 task_id 时将启动全新 Codex 会话。';
+  return [
+    `\n## 编排与审核闭环协议 ${strictNote}`,
+    '- 角色分工：Antigravity 仅负责架构规划、轻量化定位、任务拆解、代码审查与验收；Codex CLI 负责所有源码编写、重构、测试补全与审查返工。',
+    '- 独立任务可以并行派发。派发返回 end_turn 时结束当前回合，桌面完成通知会带回 task_id 和 run_id，届时读取一次结果。',
+    '- 仅对返回 wait 的任务调用 wait_codex_task，长等待使用 timeout_seconds=300，后续仅等待 pendingIds。stop 时停止编排并汇报。',
+    `- 审核返工闭环：发现缺陷时，通过 dispatch_codex_task(task_id="<id>", prompt="...") 交回 Codex 并遵循本轮 nextAction。${resumeNote}`,
+  ].join('\n');
+}
+
+function buildReviewLoopFooter(tasks: BridgeTask[], settings: BridgeSettings): string {
+  const blocked = tasks.map(getReworkStopReason).filter(Boolean);
+  if (blocked.length) return `\n${blocked.join('\n')}`;
+  if (settings.delegationLoopMode === 'off') return '';
+  const terminal = tasks.filter((t) => t.status === 'done' || t.status === 'failed');
+  if (terminal.length === 0) return '';
+
+  const needsRework = terminal.filter(
+    (t) => t.status === 'failed' || (t.verifyResult && !t.verifyResult.passed),
+  );
+  const resumeHint = settings.autoResumeRework
+    ? '（默认自动续跑原 Codex 会话，无需重复解释全部背景，直接给出精确问题与期望修复即可）'
+    : '';
+  const hardRule =
+    settings.delegationLoopMode === 'strict'
+      ? '禁止直接调用 edit_file / write_file 修改工作区源码（严格闭环钩子会拦截）。'
+      : '请勿直接手动编辑工作区源码。';
+
+  if (needsRework.length > 0) {
+    const ids = needsRework.map((t) => t.id).join(', ');
+    const targetId = needsRework.length === 1 ? needsRework[0].id : '<id>';
+    return [
+      `\n[Codex Bridge 闭环指令 · 需回派 Codex 修复]`,
+      `存在失败或验收未通过的任务 (${ids})。${hardRule}`,
+      `安全红线：若失败原因为限流 (429)、配额耗尽、认证/登录失效或账号/计费异常，请立即停止自动重试并如实汇报给用户，切勿反复重试触发风控。`,
+      `若为代码或测试问题，请调用 dispatch_codex_task(task_id="${targetId}", prompt="...") 派回 Codex 返工${resumeHint}，按返回的 nextAction 接续复核（首次失败后最多自动返工 3 次）。`,
+    ].join('\n');
+  }
+
+  const singleId = terminal.length === 1 ? terminal[0].id : '<id>';
+  return [
+    `\n[Codex Bridge 闭环指令 · 审查与返工]`,
+    `请核查上述 Codex 摘要、git diff 与验收结果。`,
+    `如审查发现问题，${hardRule}请调用 dispatch_codex_task(task_id="${singleId}", prompt="<具体文件/问题/期望修改>") 交回 Codex 返工${resumeHint}，遵循派发返回的 nextAction。验收通过后推进下一子任务或汇总交付。`,
+  ].join('\n');
+}
+
 function summarizeTaskMeta(task: BridgeTask) {
   return {
     id: task.id,
@@ -100,6 +157,7 @@ function summarizeTaskMeta(task: BridgeTask) {
     elapsedMs: task.elapsedMs,
     fileCount: task.files.length,
     verifyPassed: task.verifyResult ? task.verifyResult.passed : null,
+    ...(task.desktopWake ? { runId: task.desktopWake.runId, desktopDelivery: task.desktopWake.delivery } : {}),
     phase: task.process?.phase ?? 'idle',
     lastEventAt: task.process?.lastEventAt ?? null,
     errorMessage: task.errorMessage,
@@ -120,6 +178,7 @@ function resolveDataDir(): string {
   if (process.env.CODEX_BRIDGE_DATA_DIR) {
     return path.resolve(process.env.CODEX_BRIDGE_DATA_DIR);
   }
+  if (process.env.PLUGIN_DATA) return path.resolve(process.env.PLUGIN_DATA);
   return path.join(os.homedir(), '.gemini', 'config', 'plugin-data', 'codex-bridge');
 }
 
@@ -297,7 +356,7 @@ const TOOLS = [
     name: 'dispatch_codex_task',
     title: 'Dispatch Codex Task Directly',
     description:
-      'Directly create (or update an existing non-running task via task_id) and IMMEDIATELY dispatch a task to the local official Codex CLI with ZERO manual approval gate. Automatically inherits panel presets (defaultModel, defaultReasoningEffort, defaultSandbox, timeout, queue policy, template settings) unless explicitly overridden. Use wait_seconds > 0 to wait inline or 0 (default) to run asynchronously and follow up with wait_codex_task.',
+      'Dispatch a task to the local official Codex CLI using panel presets. Follow nextAction: end_turn ends this turn until the desktop completion notification arrives. Use wait_codex_task only for runs returning wait. Set wait_seconds > 0 to explicitly wait inline.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -357,10 +416,15 @@ const TOOLS = [
           type: 'boolean',
           description: 'Optional --ephemeral override. Omit to inherit template or panel defaultEphemeral preset.',
         },
+        resume_session: {
+          type: 'boolean',
+          description:
+            'Optional: when re-dispatching an existing task_id for review fixes, resume its previous Codex session via `codex exec resume` (defaults to panel autoResumeRework preset when cwd/sandbox are unchanged and ephemeral is false). Set false to force a fresh session.',
+        },
         wait_seconds: {
           type: 'number',
           description:
-            'Optional seconds (0-300, default 0) to wait inline for task completion before returning. For long tasks, prefer 0 + wait_codex_task.',
+            'Optional seconds (0-300, default 0). Use 0 for desktop completion notifications or asynchronous fallback. Positive values select inline waiting.',
         },
       },
     },
@@ -369,7 +433,7 @@ const TOOLS = [
     name: 'wait_codex_task',
     title: 'Wait for Codex Task(s)',
     description:
-      'Block cleanly (event-driven, zero polling) until one or more Codex tasks finish (done/failed/aborted) or until timeout_seconds elapses. For very long tasks, call repeatedly if timed_out is true; returns progress and recent log tail on timeout, or full summary and diff on completion.',
+      'Wait without polling (default 300 seconds), returning compact status only. Follow nextAction: wait with ONLY pendingIds; review completed tasks once using get_codex_task; stop means end automatic orchestration and report to user (background Codex is not cancelled). Stops after 15 minutes without observable activity. In any mode, previously completed tasks do not short-circuit pending work.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -389,7 +453,7 @@ const TOOLS = [
         },
         timeout_seconds: {
           type: 'number',
-          description: 'Max seconds to wait in this slice (1-300, default 120).',
+          description: 'Max seconds to wait in this slice (1-300, default 300). Use 300 for unattended tasks.',
         },
       },
     },
@@ -498,6 +562,7 @@ const TOOLS = [
       required: ['task_id'],
       properties: {
         task_id: { type: 'string', description: 'The task ID to inspect.' },
+        run_id: { type: 'string', description: 'Pass the run ID from a desktop completion notification to review that exact run in its dispatching conversation.' },
         include_logs: {
           type: 'boolean',
           description: 'Include tail of recent execution logs (default true).',
@@ -521,6 +586,17 @@ const TOOLS = [
   },
 
   // ---- App-only tools (UI drives backend directly without spending model tokens) ----
+  {
+    name: 'app_open_live_terminal',
+    title: '实时查看',
+    description: 'Open a read-only terminal for the selected active run.',
+    inputSchema: {
+      type: 'object',
+      required: ['task_id', 'run_id'],
+      properties: { task_id: { type: 'string' }, run_id: { type: 'string' } },
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
   {
     name: 'app_get_state',
     title: 'Get Bridge State',
@@ -703,6 +779,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
   const { name, arguments: rawArgs } = request.params;
   const args = (rawArgs ?? {}) as Record<string, unknown>;
+  const desktopId = desktopConversationId(request.params._meta,
+    Boolean(server.getClientCapabilities()?.extensions?.['io.modelcontextprotocol/ui']));
 
   const snapshotResult = (
     text: string,
@@ -739,12 +817,16 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     }
 
     case 'dispatch_codex_task': {
+      const waitSeconds = typeof args.wait_seconds === 'number' && Number.isFinite(args.wait_seconds)
+        ? Math.max(0, Math.min(300, args.wait_seconds)) : 0;
+      const canNotify = desktopId && waitSeconds === 0 && await probeDesktopSidecar(store.dataDir);
       const dispatch = await scheduler.dispatchAutonomousTask({
         taskId: typeof args.task_id === 'string' ? args.task_id : undefined,
         title: typeof args.title === 'string' ? args.title : undefined,
         prompt: typeof args.prompt === 'string' ? args.prompt : undefined,
         cwd: typeof args.cwd === 'string' ? args.cwd : undefined,
-        conversationId: typeof args.conversation_id === 'string' ? args.conversation_id : undefined,
+        conversationId: desktopId ?? (typeof args.conversation_id === 'string' ? args.conversation_id : undefined),
+        desktopConversationId: canNotify ? desktopId : undefined,
         conversationTitle:
           typeof args.conversation_title === 'string' ? args.conversation_title : undefined,
         sandbox:
@@ -762,6 +844,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             ? normalizeReasoningEffort(args.reasoning_effort)
             : undefined,
         ephemeral: typeof args.ephemeral === 'boolean' ? args.ephemeral : undefined,
+        resumeSession: typeof args.resume_session === 'boolean' ? args.resume_session : undefined,
       });
 
       if (!dispatch.ok || !dispatch.task) {
@@ -783,10 +866,6 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       }
 
       const task = dispatch.task;
-      const waitSeconds =
-        typeof args.wait_seconds === 'number' && Number.isFinite(args.wait_seconds)
-          ? Math.max(0, Math.min(300, args.wait_seconds))
-          : 0;
 
       if (waitSeconds > 0 && (dispatch.status === 'started' || dispatch.status === 'queued')) {
         const waited = await scheduler.waitForTasks([task.id], {
@@ -794,16 +873,21 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           timeoutMs: waitSeconds * 1000,
         });
         const latest = waited.tasks[0] ?? scheduler.getTask(task.id) ?? task;
-        const header = waited.completed
+        const settings = scheduler.getSnapshot().settings;
+        const header = waited.stopReason ?? (waited.completed
           ? `任务已执行结束 (${latest.status})：`
-          : `任务仍在执行中 (${latest.status}，已等待 ${waitSeconds}s，请继续调用 wait_codex_task 等待)：`;
+          : `任务仍在执行中 (${latest.status}，已等待 ${waitSeconds}s，请调用 wait_codex_task(timeout_seconds=300) 等待)：`);
+        const footer = waited.completed ? buildReviewLoopFooter([latest], settings) : '';
         return {
-          content: [{ type: 'text', text: `${header}\n\n${formatTaskDetail(latest)}` }],
+          content: [{ type: 'text', text: `${header}${waited.completed ? `\n\n${formatTaskDetail(latest)}${footer}` : ''}` }],
           structuredContent: {
             ok: true,
             dispatchStatus: dispatch.status,
+            resumedSessionId: dispatch.resumedSessionId ?? null,
             completed: waited.completed,
             timedOut: waited.timedOut,
+            stopReason: waited.stopReason,
+            nextAction: waited.stopReason ? 'stop' : waited.completed ? 'review' : 'wait',
             task: summarizeTaskMeta(latest),
           },
         };
@@ -822,15 +906,19 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             text: [
               `已自动派发任务「${task.title}」(task_id=${task.id})`,
               `调度状态: ${dispatch.status} (${dispatch.message}) | 当前槽位: ${snap.runningCount}/${snap.settings.maxConcurrent} 运行中, ${snap.queuedCount} 排队中`,
-              `项目: ${task.project} (${task.branch}) | 规格: ${modelMeta}${task.verifyCommand ? ` | 验收: ${task.verifyCommand}` : ''}`,
-              `后续请使用 wait_codex_task(task_id="${task.id}") 等待完成，或 get_codex_task 查看实时进度与日志。`,
+              `项目: ${task.project} (${task.branch}) | 规格: ${modelMeta}${dispatch.resumedSessionId ? ` | 续跑会话: ${dispatch.resumedSessionId}` : ''}${task.verifyCommand ? ` | 验收: ${task.verifyCommand}` : ''}`,
+              task.desktopWake
+                ? 'nextAction=end_turn。完成本批派发后结束当前回合。Codex 执行和验收结束后，桌面会话将收到本轮审查通知。'
+                : `nextAction=wait。请使用 wait_codex_task(task_id="${task.id}") 等待完成。`,
             ].join('\n'),
           },
         ],
         structuredContent: {
           ok: true,
           dispatchStatus: dispatch.status,
+          resumedSessionId: dispatch.resumedSessionId ?? null,
           taskId: task.id,
+          nextAction: task.desktopWake ? 'end_turn' : 'wait',
           task: summarizeTaskMeta(task),
           runningCount: snap.runningCount,
           queuedCount: snap.queuedCount,
@@ -859,38 +947,22 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       const timeoutSeconds =
         typeof args.timeout_seconds === 'number' && Number.isFinite(args.timeout_seconds)
           ? Math.max(1, Math.min(300, args.timeout_seconds))
-          : 120;
+          : 300;
 
       const res = await scheduler.waitForTasks(ids, {
         mode,
         timeoutMs: timeoutSeconds * 1000,
       });
 
-      const sections: string[] = [];
-      sections.push(
-        res.completed
-          ? `等待条件已满足 (mode=${mode})。`
-          : `等待超时 (${timeoutSeconds}s)，仍有 ${res.pendingIds.length} 个任务未结束（可继续调用 wait_codex_task 或 cancel_codex_task）。`,
-      );
-      if (res.missingIds.length > 0) {
-        sections.push(`未找到的任务 ID: ${res.missingIds.join(', ')}`);
-      }
-      for (const t of res.tasks) {
-        if (res.tasks.length === 1) {
-          sections.push(formatTaskDetail(t));
-        } else {
-          const logTail = t.status === 'working' || t.status === 'failed' ? getLatestLogTail(t, 800) : '';
-          sections.push(
-            [
-              `### ${t.title} (${t.id}) — ${t.status} | ${(t.elapsedMs / 1000).toFixed(1)}s | files=${t.files.length}${t.verifyResult ? ` | verify=${t.verifyResult.passed ? 'PASS' : 'FAIL'}` : ''}`,
-              t.lastMessage ? `摘要: ${t.lastMessage.slice(0, 600)}` : '',
-              t.errorMessage ? `错误: ${t.errorMessage}` : '',
-              logTail ? `日志尾部:\n\`\`\`\n${logTail}\n\`\`\`` : '',
-            ]
-              .filter(Boolean)
-              .join('\n'),
-          );
-        }
+      const nextAction = res.stopReason ? 'stop' : res.completed ? 'review' : 'wait';
+      const sections = [
+        res.stopReason ?? (res.completed
+          ? '等待条件已满足。仅对尚未审查的已结束任务调用 get_codex_task 获取结果。'
+          : '本轮长等待结束。不要查询日志或分析等待过程，直接对 pendingIds 继续长等待。'),
+        ...res.tasks.map((task) => `${task.id}: ${task.status}`),
+      ];
+      if (!res.stopReason && res.pendingIds.length) {
+        sections.push(`后续仅等待未完成任务：wait_codex_task(task_ids=${JSON.stringify(res.pendingIds)}, timeout_seconds=300, mode="${mode}")。`);
       }
 
       return {
@@ -898,9 +970,15 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         structuredContent: {
           completed: res.completed,
           timedOut: res.timedOut,
+          stopReason: res.stopReason,
+          nextAction,
           pendingIds: res.pendingIds,
           missingIds: res.missingIds,
-          tasks: res.tasks.map(summarizeTaskMeta),
+          tasks: res.tasks.map((task) => ({
+            id: task.id, status: task.status, lastEventAt: task.process?.lastEventAt ?? null,
+            verifyPassed: task.verifyResult?.passed ?? null,
+            reworkStopReason: getReworkStopReason(task),
+          })),
         },
       };
     }
@@ -1011,20 +1089,37 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           isError: true,
         };
       }
+      if (args.run_id !== undefined && (!task.desktopWake || task.desktopWake.runId !== args.run_id ||
+          task.desktopWake.conversationId !== desktopId || (task.status !== 'done' && task.status !== 'failed'))) {
+        return {
+          content: [{ type: 'text', text: '这条桌面通知已失效或属于其他会话。结束本次审查。' }],
+          structuredContent: { nextAction: 'stop' },
+        };
+      }
       const includeLogs = typeof args.include_logs === 'boolean' ? args.include_logs : true;
       const maxDiffChars =
         typeof args.max_diff_chars === 'number' && Number.isFinite(args.max_diff_chars)
           ? args.max_diff_chars
           : 4000;
 
+      const footer = buildReviewLoopFooter([task], scheduler.getSnapshot().settings);
       return {
         content: [
           {
             type: 'text',
-            text: formatTaskDetail(task, { includeLogs, maxDiffChars }),
+            text: `${formatTaskDetail(task, { includeLogs, maxDiffChars })}${footer}`,
           },
         ],
-        structuredContent: { task },
+        structuredContent: { task: {
+          ...summarizeTaskMeta(task),
+          lastMessage: task.lastMessage,
+          verifyResult: task.verifyResult,
+          files: task.files.map((file, index) => ({
+            ...file,
+            diff: index < 8 ? file.diff.slice(0, Math.max(0, Math.min(12_000, Math.round(maxDiffChars)))) : '',
+          })),
+          ...(includeLogs ? { logs: getLatestLogTail(task) } : {}),
+        } },
       };
     }
 
@@ -1037,6 +1132,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         `- 默认模型: ${s.defaultModel || '(跟随 ~/.codex/config.toml)'} | 默认思考强度: ${s.defaultReasoningEffort || '(跟随 config.toml)'}`,
         `- 可选模型列表: ${s.modelOptions.length ? s.modelOptions.join(', ') : '(空)'}`,
         `- 默认权限: ${s.defaultSandbox} | 默认 --ephemeral: ${s.defaultEphemeral} | 允许自动验收命令: ${s.allowAutoVerify}`,
+        `- 委派闭环模式: ${s.delegationLoopMode} | 返工自动续跑原会话: ${s.autoResumeRework}`,
         `- 并发槽位: ${snap.runningCount}/${s.maxConcurrent} 运行中, ${snap.queuedCount} 排队中 | 超限策略: ${s.overflowPolicy} | 同目录写锁: ${s.workspaceWriteLock}`,
         `- 单次超时上限: ${s.timeoutMinutes === 0 ? '不限' : `${s.timeoutMinutes} 分钟`} | 每小时软上限: ${snap.hourlyCounter.count}/${s.hourlyCap === 0 ? '不限' : s.hourlyCap}`,
       ].join('\n');
@@ -1052,8 +1148,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             )
             .join('\n'),
       );
+      const loopGuidance = buildPresetLoopGuidance(s);
       return {
-        content: [{ type: 'text', text: `${presetHeader}\n\n${lines.join('\n\n')}` }],
+        content: [{ type: 'text', text: `${presetHeader}\n\n${lines.join('\n\n')}${loopGuidance}` }],
         structuredContent: {
           settings: s,
           codexBinary: snap.codexBinary,
@@ -1066,6 +1163,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     }
 
     // ---- App-only handlers ----
+    case 'app_open_live_terminal':
+      await scheduler.openLiveTerminal(String(args.task_id), String(args.run_id));
+      return { content: [{ type: 'text', text: '实时终端已打开' }] };
     case 'app_get_state':
       return snapshotResult('ok');
 

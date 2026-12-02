@@ -31,20 +31,50 @@ it('isolates panel data and admits one server per data directory', async (t) => 
   assert.doesNotMatch(JSON.stringify(panel), /private project instructions/);
   await assert.rejects(connect());
   await first.close();
+  const tasksPath = path.join(dir, 'tasks.json');
+  const fixtureTasks = JSON.parse(fs.readFileSync(tasksPath, 'utf8'));
+  fixtureTasks[0].status = 'done';
+  fixtureTasks[0].logs = 'PRIVATE_LOG_MARKER'.repeat(4000);
+  fixtureTasks[0].events.push({ id: 'history', kind: 'spec', timestamp: new Date().toISOString(), text: 'PRIVATE_HISTORY_MARKER'.repeat(4000) });
+  fixtureTasks[0].files = [{ path: 'test.ts', absPath: path.join(dir, 'test.ts'), status: 'M', additions: 1, deletions: 0, diff: 'PRIVATE_DIFF_MARKER'.repeat(4000) }];
+  fs.writeFileSync(tasksPath, JSON.stringify(fixtureTasks), 'utf8');
   const next = await connect();
   const state = await next.callTool({ name: 'app_get_state', arguments: {} });
   assert.match(JSON.stringify(state), /private project instructions/);
 
-  // Autonomous orchestration tools: presets expose panel defaults, list_codex_tasks hides private prompts
+  // Autonomous orchestration tools: presets expose panel defaults & loop protocol, list_codex_tasks hides private prompts
   const presets = await next.callTool({ name: 'list_codex_presets', arguments: {} });
   const presetsStr = JSON.stringify(presets);
   assert.match(presetsStr, /defaultSandbox/);
   assert.match(presetsStr, /allowAutoVerify/);
+  assert.match(presetsStr, /delegationLoopMode/);
+  assert.match(presetsStr, /autoResumeRework/);
+  assert.match(presetsStr, /编排与审核闭环协议/);
 
   const listed = await next.callTool({ name: 'list_codex_tasks', arguments: {} });
   const listedStr = JSON.stringify(listed);
   assert.match(listedStr, /Test/);
   assert.doesNotMatch(listedStr, /private project instructions/);
+
+  // Both text and structuredContent must respect the requested detail budget.
+  const taskId = fixtureTasks[0].id;
+  const compact = await next.callTool({ name: 'get_codex_task', arguments: {
+    task_id: taskId, include_logs: false, max_diff_chars: 0,
+  } });
+  assert.doesNotMatch(JSON.stringify(compact), /PRIVATE_(LOG|DIFF|HISTORY)_MARKER|private project instructions/);
+  const detail = await next.callTool({ name: 'get_codex_task', arguments: {
+    task_id: taskId, include_logs: true, max_diff_chars: 100,
+  } });
+  assert.ok(detail.structuredContent && typeof detail.structuredContent === 'object' && 'task' in detail.structuredContent);
+  const detailTask = detail.structuredContent.task as { files: { diff: string }[]; logs: string };
+  assert.equal(detailTask.files[0].diff.length, 100);
+  assert.ok(detailTask.logs.length < 3100);
+  assert.doesNotMatch(JSON.stringify(detail), /PRIVATE_HISTORY_MARKER/);
+  const waited = await next.callTool({ name: 'wait_codex_task', arguments: { task_id: taskId } });
+  assert.ok(waited.structuredContent && typeof waited.structuredContent === 'object' && 'nextAction' in waited.structuredContent);
+  assert.equal(waited.structuredContent.nextAction, 'review');
+  assert.doesNotMatch(JSON.stringify(waited), /PRIVATE_(LOG|DIFF|HISTORY)_MARKER|private project instructions/);
+  assert.ok(JSON.stringify(waited).length < 2000);
 
   const tools = await next.listTools();
   const toolNames = tools.tools.map((tool) => tool.name);

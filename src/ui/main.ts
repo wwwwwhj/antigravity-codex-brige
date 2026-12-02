@@ -48,6 +48,7 @@ const uiState = {
   searchQuery: '',
   collapsedProjects: {} as Record<string, boolean>,
   expandedLogs: {} as Record<string, boolean>,
+  expandedCards: new Map<string, boolean>(),
   activeSuiteId: '',
   showNewSuite: false,
   editingTemplateId: null as string | null,
@@ -211,6 +212,7 @@ function schedulePollingIfNeeded(): void {
       await callAppTool('app_get_state', {});
     } finally {
       uiState.pollInFlight = false;
+      schedulePollingIfNeeded();
     }
   }, 1200);
 }
@@ -508,28 +510,38 @@ function renderExecutionLog(taskId: string, run?: TaskEvent, label = '执行日�
   `;
 }
 
+function timelineCard(taskId: string, section: string, header: string, body: string, text = ''): string {
+  const key = `${taskId}:${section}`;
+  const open = uiState.expandedCards.get(key) ?? (text.length <= 480 && text.split('\n').length <= 8);
+  return `<details class="card timeline-card" data-card="${esc(key)}" ${open ? 'open' : ''}>
+    <summary class="card-head">${header}</summary>
+    <div class="card-body">${body}</div>
+  </details>`;
+}
+
 function renderRunRecord(taskId: string, run: TaskEvent, text: string, failed = false): string {
-  return `
-    <div class="card">
-      <div class="card-head">
+  return timelineCard(taskId, `run:${run.id}`, `
         <div class="row min-w-0">
           <span class="dot ${failed ? 'dot-danger' : 'dot-muted'}"></span>
           <span>${failed ? 'Codex CLI 执行失败' : 'Codex CLI 执行记录'}</span>
         </div>
         <span class="mono shrink-0">${formatClock(run.timestamp)}</span>
-      </div>
-      <div class="card-body">
+      `, `
         ${text ? `<div class="pre-block">${esc(text)}</div>` : ''}
         ${renderExecutionLog(taskId, run)}
-      </div>
-    </div>
-  `;
+      `, text);
 }
 
 function renderStage(): void {
   const task = getSelectedTask();
   const subbar = document.getElementById('stage-subbar')!;
   const stream = document.getElementById('timeline-stream')!;
+  const focusedCard = document.activeElement?.matches('.timeline-card > summary')
+    ? document.activeElement.parentElement?.dataset.card : undefined;
+  // Read the live DOM before replacing it, including toggles made just before a poll.
+  for (const card of stream.querySelectorAll<HTMLDetailsElement>('details[data-card]')) {
+    uiState.expandedCards.set(card.dataset.card!, card.open);
+  }
   const composerWrap = document.getElementById('composer-wrap')!;
 
   if (!task) {
@@ -553,11 +565,11 @@ function renderStage(): void {
         ${
           s
             ? `<div class="mono" style="font-size:11px;color:var(--text-secondary);margin-bottom:10px">
-                默认模型: ${esc(s.defaultModel || '跟随 config.toml')} · 思考: ${esc(s.defaultReasoningEffort || '默认')} · 权限: ${esc(s.defaultSandbox)} · 并发: ${s.maxConcurrent} (${s.overflowPolicy === 'queue' ? '自动排队' : '严格阻止'}) · 超时: ${s.timeoutMinutes === 0 ? '不限' : `${s.timeoutMinutes}m`}
+                默认模型: ${esc(s.defaultModel || '跟随 config.toml')} · 思考: ${esc(s.defaultReasoningEffort || '默认')} · 权限: ${esc(s.defaultSandbox)} · 闭环: ${esc((s.delegationLoopMode ?? 'strict') === 'strict' ? '严格拦截' : s.delegationLoopMode === 'advisory' ? '软引导' : '关闭')} · 续跑: ${s.autoResumeRework !== false ? '开' : '关'} · 并发: ${s.maxConcurrent} (${s.overflowPolicy === 'queue' ? '自动排队' : '严格阻止'}) · 超时: ${s.timeoutMinutes === 0 ? '不限' : `${s.timeoutMinutes}m`}
               </div>`
             : ''
         }
-        <div>本面板用于配置预设参数、模板套装与实时监控；Antigravity 将直接调用 <span class="mono">dispatch_codex_task</span> 自动派发并等待长任务，无需人工二次确认。</div>
+        <div>Antigravity 通过 <span class="mono">dispatch_codex_task</span> 派发任务。启用桌面完成通知后，执行与验收结果会送回派发会话。</div>
       </div>
     `;
     return;
@@ -585,9 +597,13 @@ function renderStage(): void {
   document.getElementById('stage-timer')!.textContent = formatDuration(task.elapsedMs);
 
   const { events, unassignedLogs } = timelineWithLogs(task);
-  let html = `
-    <div class="card">
-      <div class="card-head">
+  const liveRun = task.status === 'working'
+    ? events.find(event => event.kind === 'run' && event.timestamp === task.startedAt)
+    : undefined;
+  const terminalButton = document.getElementById('btn-live-terminal')!;
+  terminalButton.classList.toggle('hidden', !liveRun);
+  terminalButton.dataset.runId = liveRun?.id ?? '';
+  let html = timelineCard(task.id, 'spec', `
         <div class="row min-w-0">
           <span style="font-weight:600" class="shrink-0">派单规格</span>
           <span class="pill truncate">${esc(task.templateName || '自由指令')}</span>
@@ -599,8 +615,7 @@ function renderStage(): void {
           ${task.status !== 'working' && task.status !== 'queued' ? `<button class="btn-ghost" data-edit-meta="${esc(task.id)}" title="编辑标题、工作目录与验收命令" style="font-size:11px">编辑</button>` : ''}
           ${task.status !== 'working' ? `<button class="btn-ghost" data-delete-task="${esc(task.id)}" title="删除任务" style="font-size:11px">删除</button>` : ''}
         </div>
-      </div>
-      <div class="card-body">
+      `, `
         <div class="row-between" style="flex-wrap:wrap">
           <div style="font-size:11px;color:var(--text-secondary)" class="mono truncate" title="${esc(task.cwd)}">
             cwd: ${esc(task.cwd)}
@@ -620,9 +635,7 @@ function renderStage(): void {
           task.id, { id: 'legacy-unassigned', kind: 'run', text: unassignedLogs, timestamp: task.createdAt },
           '无法关联轮次的旧日志',
         ) : ''}
-      </div>
-    </div>
-  `;
+      `, task.draftPrompt);
 
   let run: TaskEvent | undefined;
   let hasCurrentResult = false;
@@ -634,25 +647,18 @@ function renderStage(): void {
       if (ev.kind === 'run') continue;
     }
     if (ev.kind === 'followup') {
-      html += `
-        <div style="padding:4px 0 4px 10px;border-left:2px solid var(--border-info)">
-          <div style="font-size:11px;color:var(--text-secondary)">历史返工 · ${formatClock(ev.timestamp)}</div>
-          <div style="font-size:12px;margin-top:2px">${esc(ev.text)}</div>
-        </div>
-      `;
+      html += timelineCard(task.id, `event:${ev.id}`, `<span>历史返工</span><span class="mono">${formatClock(ev.timestamp)}</span>`,
+        `<pre class="pre-block">${esc(ev.text)}</pre>`, ev.text);
     } else if (ev.kind === 'codex') {
       const isCurrent = !task.startedAt || (run ? run.timestamp === task.startedAt : ev.timestamp >= task.startedAt);
       hasCurrentResult ||= isCurrent;
-      html += `
-        <div class="card">
-          <div class="card-head">
+      html += timelineCard(task.id, `event:${ev.id}`, `
             <div class="row">
               <span class="dot dot-ok"></span>
               <span style="font-weight:600">Codex CLI 完成</span>
             </div>
             <span class="mono truncate" style="font-size:11px;color:var(--text-secondary)" title="${esc(ev.sessionId || '')}">${esc(ev.sessionId || '')} · ${formatClock(ev.timestamp)}</span>
-          </div>
-          <div class="card-body">
+          `, `
             <pre class="pre-block">${esc(ev.text)}</pre>
             ${
               isCurrent && task.verifyResult
@@ -673,59 +679,60 @@ function renderStage(): void {
                   </div>`
                 : ''
             }
-            ${renderExecutionLog(task.id, run)}
-          </div>
-        </div>
-      `;
+            ${run === liveRun ? '' : renderExecutionLog(task.id, run)}
+          `, ev.text);
       run = undefined;
     } else if (run) {
       hasCurrentResult ||= run.timestamp === task.startedAt;
       html += renderRunRecord(task.id, run, ev.text, ev.kind === 'error');
       run = undefined;
-    } else if (ev.kind === 'error') {
-      html += `<div class="banner banner-danger">${esc(ev.text)}</div>`;
     } else {
-      html += `<div class="banner">${esc(ev.text)}</div>`;
+      html += timelineCard(task.id, `event:${ev.id}`,
+        `<span class="row"><span class="dot ${ev.kind === 'error' ? 'dot-danger' : 'dot-muted'}"></span>${ev.kind === 'error' ? '执行错误' : '系统记录'}</span><span class="mono">${formatClock(ev.timestamp)}</span>`,
+        `<pre class="pre-block">${esc(ev.text)}</pre>`, ev.text);
     }
   }
 
   if (task.status === 'working' && !hasCurrentResult) {
-    html += `
-      <div class="card" style="border-color:var(--border-info)">
-        <div class="card-body">
-          <div class="row-between">
+    html += timelineCard(task.id, `working:${task.startedAt}`, `
             <div class="row">
               <span class="dot dot-info"></span>
               <span style="font-weight:600;font-size:12px">本机官方 Codex CLI 执行中...</span>
             </div>
-            <span class="mono truncate" style="font-size:11px;color:var(--text-secondary)">${esc((run ? run.sessionId : task.codexSessionId) || 'starting')}</span>
-          </div>
-          <div style="font-size:12px;color:var(--text-secondary)">实时同步 JSONL 事件流中；受全局并发限制保护。</div>
-          ${renderExecutionLog(task.id, run)}
-        </div>
-      </div>
-    `;
+          `, `
+          <span class="mono truncate" style="font-size:11px;color:var(--text-secondary)">会话 ${esc((run ? run.sessionId : task.codexSessionId) || 'starting')}</span>
+          ${run === liveRun ? '' : renderExecutionLog(task.id, run)}
+        `);
   } else if (run) {
     html += renderRunRecord(task.id, run, task.errorMessage || '', task.status === 'failed');
   }
 
   if (task.status === 'queued') {
-    html += `
-      <div class="card" style="border-color:var(--border-info)">
-        <div class="card-body row-between">
+    html += timelineCard(task.id, 'queued', `
           <div class="row min-w-0">
             <span class="dot dot-info"></span>
-            <span class="truncate" style="font-size:12px">已进入本地等待队列，槽位释放后自动启动</span>
+            <span class="truncate">排队中</span>
           </div>
           <button class="link-btn shrink-0" data-cancel-task="${esc(task.id)}">取消排队</button>
-        </div>
-      </div>
-    `;
+        `, '已进入本地等待队列，槽位释放后自动启动');
   } else if (task.status === 'waiting_approval') {
     html += `<div class="banner">草稿待派发：可直接微调参数并点击「立即派发」手动触发。Antigravity 自动编排任务会直接跳过此阶段运行。</div>`;
   }
 
+  const delivery = task.desktopWake?.delivery;
+  if (delivery) {
+    const labels = {
+      pending: '结果已就绪，等待桌面 Sidecar 回传。',
+      unconfirmed: '桌面通知尚未确认。若原会话没有收到，可在该会话中按任务 ID 审查结果。',
+      sent: '已向派发会话发送审查通知。',
+      failed: '桌面通知发送失败。请在派发会话中按任务 ID 审查结果。',
+    };
+    html += `<div class="banner${delivery === 'failed' ? ' banner-danger' : ''}">${labels[delivery]} <span class="mono">${esc(task.id)}</span></div>`;
+  }
   stream.innerHTML = html;
+  if (focusedCard) {
+    stream.querySelector<HTMLElement>(`[data-card="${CSS.escape(focusedCard)}"] > summary`)?.focus({ preventScroll: true });
+  }
 }
 
 function renderComposer(): void {
@@ -840,6 +847,8 @@ function renderComposer(): void {
   }
 }
 
+let lastInspectorFormHtml = '';
+
 function renderInspector(): void {
   if (!uiState.inspectorOpen) return;
 
@@ -850,8 +859,10 @@ function renderInspector(): void {
   const body = document.getElementById('inspector-body')!;
   const task = getSelectedTask();
   const snap = uiState.snapshot;
+  let formHtml: string;
 
   if (uiState.inspectorTab === 'diff') {
+    lastInspectorFormHtml = '';
     if (!task || task.files.length === 0) {
       body.innerHTML = `<div class="empty-box">当前线程暂无文件变更。<br/>派发允许改文件的任务完成后，这里将展示真实 <span class="mono">git diff</span>。</div>`;
       return;
@@ -878,10 +889,11 @@ function renderInspector(): void {
         )
         .join('')}
     `;
+    return;
   } else if (uiState.inspectorTab === 'templates') {
     const suites = getSuites();
     const active = getActiveSuite();
-    body.innerHTML = `
+    formHtml = `
       <div class="stack-sm">
         <div class="row-between">
           <span style="font-weight:600;font-size:12px">模板套装 (${suites.length})</span>
@@ -1010,15 +1022,51 @@ function renderInspector(): void {
     const bin = snap?.codexBinary;
     const hourly = snap?.hourlyCounter;
     if (!s || !bin || !hourly) {
+      lastInspectorFormHtml = '';
       body.innerHTML = `<div class="empty-box">正在加载设置...</div>`;
       return;
     }
 
-    body.innerHTML = `
+    formHtml = `
       <div class="stack">
         <div class="stack-sm">
           <div style="font-weight:600;font-size:12px">无人编排预设与并发护栏</div>
           <div style="font-size:11px;color:var(--text-secondary)">Antigravity 自动派发任务时直接沿用以下预设，无需人工二次确认。</div>
+        </div>
+
+        <div class="card">
+          <div class="card-body stack">
+            <div class="stack-sm">
+              <div style="font-weight:600;font-size:12px">委派审核闭环模式（仅限使用本插件的会话）</div>
+              <div style="font-size:11px;color:var(--text-secondary)">未调用本插件的普通对话零打扰；调用后控制 AGY 是否允许亲自改源码。</div>
+              <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:5px">
+                <button class="card" data-set-loop-mode="strict" style="text-align:left;padding:6px 7px;border-color:${(s.delegationLoopMode ?? 'strict') === 'strict' ? 'var(--border-info)' : 'var(--border-primary)'}">
+                  <div style="font-weight:600;font-size:11px">严格闭环</div>
+                  <div style="font-size:10px;color:var(--text-secondary)">拦截改源码并强制回派 Codex</div>
+                </button>
+                <button class="card" data-set-loop-mode="advisory" style="text-align:left;padding:6px 7px;border-color:${s.delegationLoopMode === 'advisory' ? 'var(--border-info)' : 'var(--border-primary)'}">
+                  <div style="font-weight:600;font-size:11px">软引导</div>
+                  <div style="font-size:10px;color:var(--text-secondary)">仅工具协议提示，不拦截</div>
+                </button>
+                <button class="card" data-set-loop-mode="off" style="text-align:left;padding:6px 7px;border-color:${s.delegationLoopMode === 'off' ? 'var(--border-info)' : 'var(--border-primary)'}">
+                  <div style="font-weight:600;font-size:11px">关闭</div>
+                  <div style="font-size:10px;color:var(--text-secondary)">纯工具模式，无闭环介入</div>
+                </button>
+              </div>
+            </div>
+
+            <div class="divider"></div>
+
+            <div class="row-between">
+              <div>
+                <div style="font-weight:500;font-size:12px">返工自动续跑原会话</div>
+                <div style="font-size:11px;color:var(--text-secondary)">同 task_id 返工优先 codex exec resume，会话不可用时回退新会话</div>
+              </div>
+              <button class="pill ${s.autoResumeRework !== false ? 'pill-solid-info' : ''}" data-toggle-autoresume="1">
+                ${s.autoResumeRework !== false ? '已开启' : '已关闭'}
+              </button>
+            </div>
+          </div>
         </div>
 
         <div class="card">
@@ -1175,7 +1223,7 @@ function renderInspector(): void {
             <div class="row-between" style="font-size:12px">
               <span style="color:var(--text-secondary)">本小时本地派发计数</span>
               <div class="row">
-                <span class="mono">${hourly.count}/${s.hourlyCap === 0 ? '不限' : s.hourlyCap}</span>
+                <span class="mono" id="settings-hourly-count"></span>
                 <button class="link-btn" data-reset-hourly="1">重置</button>
               </div>
             </div>
@@ -1215,6 +1263,13 @@ function renderInspector(): void {
       </div>
     `;
   }
+  // Replacing identical form markup discards live values, selection and IME composition.
+  if (formHtml !== lastInspectorFormHtml) {
+    body.innerHTML = formHtml;
+    lastInspectorFormHtml = formHtml;
+  }
+  const count = document.getElementById('settings-hourly-count');
+  if (count && snap) count.textContent = `${snap.hourlyCounter.count}/${snap.settings.hourlyCap || '不限'}`;
 }
 
 // ==================== EVENT WIRING ====================
@@ -1337,6 +1392,18 @@ function wireEvents(): void {
   document.getElementById('btn-refresh')!.addEventListener('click', async () => {
     await callAppTool('app_get_state', {});
     showToast('已同步最新状态');
+  });
+
+  const terminalButton = document.getElementById('btn-live-terminal') as HTMLButtonElement;
+  terminalButton.addEventListener('click', async () => {
+    const task = getSelectedTask();
+    if (!task || !terminalButton.dataset.runId) return;
+    terminalButton.disabled = true;
+    try {
+      await callAppTool('app_open_live_terminal', { task_id: task.id, run_id: terminalButton.dataset.runId });
+    } finally {
+      terminalButton.disabled = false;
+    }
   });
 
   document.getElementById('slot-pill-left')!.addEventListener('click', () => openInspector('settings'));
@@ -1733,6 +1800,22 @@ function wireEvents(): void {
       await callAppTool('app_save_settings', {
         settings: { overflowPolicy: target.dataset.setPolicy },
       });
+    } else if (target.dataset.setLoopMode) {
+      const nextMode = target.dataset.setLoopMode;
+      const res = await callAppTool('app_save_settings', {
+        settings: { delegationLoopMode: nextMode },
+      });
+      if (res && res.snapshot?.settings.delegationLoopMode !== nextMode) {
+        showToast('后台 MCP 服务仍为旧版本，请在 MCP Servers 设置中重启 codex_bridge');
+      }
+    } else if (target.dataset.toggleAutoresume) {
+      const nextResume = curSettings.autoResumeRework === false;
+      const res = await callAppTool('app_save_settings', {
+        settings: { autoResumeRework: nextResume },
+      });
+      if (res && res.snapshot?.settings.autoResumeRework !== nextResume) {
+        showToast('后台 MCP 服务仍为旧版本，请在 MCP Servers 设置中重启 codex_bridge');
+      }
     } else if (target.dataset.toggleAutoverify) {
       await callAppTool('app_save_settings', {
         settings: { allowAutoVerify: !curSettings.allowAutoVerify },

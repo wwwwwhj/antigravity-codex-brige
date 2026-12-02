@@ -1,4 +1,4 @@
-import type { BridgeSettings, ReasoningEffort, TemplateSuite } from './types.ts';
+import type { BridgeSettings, DelegationLoopMode, ReasoningEffort, TemplateSuite } from './types.ts';
 
 export const MODEL_PRESETS: readonly string[] = [
   'gpt-5.4',
@@ -44,6 +44,17 @@ export function normalizeModelOptions(value: unknown, fallback: readonly string[
   return out;
 }
 
+export function normalizeDelegationLoopMode(value: unknown): DelegationLoopMode {
+  switch (value) {
+    case 'strict':
+    case 'advisory':
+    case 'off':
+      return value;
+    default:
+      return 'strict';
+  }
+}
+
 export const DEFAULT_SETTINGS: BridgeSettings = {
   maxConcurrent: 1,
   overflowPolicy: 'queue',
@@ -53,6 +64,8 @@ export const DEFAULT_SETTINGS: BridgeSettings = {
   defaultSandbox: 'workspace-write',
   allowAutoVerify: true,
   defaultEphemeral: false,
+  delegationLoopMode: 'strict',
+  autoResumeRework: true,
   modelOptions: [...MODEL_PRESETS],
   defaultModel: '',
   defaultReasoningEffort: '',

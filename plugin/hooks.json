@@ -1,0 +1,35 @@
+{
+  "codex-bridge-loop": {
+    "PostToolUse": [
+      {
+        "matcher": "call_mcp_tool|mcp_tool|.*codex.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./dist/hook.mjs --event=PostToolUse",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./dist/hook.mjs --event=PreToolUse",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./dist/hook.mjs --event=Stop",
+        "timeout": 10
+      }
+    ]
+  }
+}

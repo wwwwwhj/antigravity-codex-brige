@@ -347,6 +347,25 @@
       flex-direction: column;
       gap: 8px;
     }
+    .timeline-card > summary {
+      cursor: pointer;
+      list-style: none;
+      justify-content: flex-start;
+    }
+    .timeline-card > summary::-webkit-details-marker { display: none; }
+    .timeline-card > summary::before {
+      content: '';
+      width: 6px;
+      height: 6px;
+      flex: none;
+      border: solid currentColor;
+      border-width: 0 1.5px 1.5px 0;
+      transform: rotate(-45deg);
+    }
+    .timeline-card[open] > summary::before { transform: rotate(45deg); }
+    .timeline-card:not([open]) > summary { border-bottom: 0; }
+    .timeline-card > summary > :first-child { margin-right: auto; }
+    .timeline-card > summary:focus-visible { outline: 2px solid var(--border-info); outline-offset: -2px; }
     .pre-block {
       margin: 0;
       white-space: pre-wrap;
@@ -598,6 +617,7 @@
           <span id="stage-cross-badge" class="pill pill-warn hidden">非当前窗口</span>
         </div>
         <div class="row shrink-0">
+          <button id="btn-live-terminal" class="btn hidden" title="在独立终端中查看本轮执行">实时查看</button>
           <span id="stage-repo-branch" class="mono truncate" style="max-width:190px"></span>
           <span id="stage-timer" class="mono">0.0s</span>
         </div>
