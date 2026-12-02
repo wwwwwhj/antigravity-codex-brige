@@ -29,10 +29,14 @@ it('reviews literal Unicode paths and renames from a repository subdirectory', a
   git('mv', '--', oldPath, renamed);
   fs.appendFileSync(path.join(root, renamed), 'added after rename\n');
   fs.writeFileSync(path.join(root, untracked), 'untracked preview');
+  fs.writeFileSync(path.join(root, 'large.bin'), Buffer.alloc(65_537, 65));
+  fs.writeFileSync(path.join(root, 'small.bin'), Buffer.from([65, 0, 66]));
 
   const files = await new LocalGitHelper().collectDiffs(subdir);
   const byPath = new Map(files.map((file) => [file.path, file]));
-  assert.deepEqual([...byPath.keys()].sort(), [tracked, renamed, untracked].sort());
+  assert.deepEqual([...byPath.keys()].sort(), [tracked, renamed, untracked, 'large.bin', 'small.bin'].sort());
+  assert.match(byPath.get('large.bin')!.diff, /large file: 65537 bytes/);
+  assert.match(byPath.get('small.bin')!.diff, /binary file: 3 bytes/);
   for (const file of files) assert.equal(file.absPath, path.join(root, file.path));
   const modified = byPath.get(tracked)!;
   assert.deepEqual([modified.additions, modified.deletions], [1, 1]);

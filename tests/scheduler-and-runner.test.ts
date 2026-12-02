@@ -5,6 +5,7 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import {
   buildCodexArgs,
+  createCodexLineReader,
   findNewestCodexInDir,
   parseCodexJsonlLine,
 } from '../src/server/codex-runner.ts';
@@ -119,6 +120,15 @@ function makeTempDirs(): { dataDir: string; repoA: string; repoB: string } {
 }
 
 describe('Codex JSONL parser and CLI arg builder', () => {
+  it('discards exactly one oversized event and resumes at the next JSONL boundary', () => {
+    const received: string[] = [];
+    const reader = createCodexLineReader(line => received.push(line.trimEnd()), () => received.push('[truncated]'));
+    reader.write('first\r\n' + 'x'.repeat(250_000));
+    reader.write('y'.repeat(10_000));
+    reader.write('end of oversized event\r\nlast');
+    reader.end();
+    assert.deepEqual(received, ['first', '[truncated]', 'last']);
+  });
   it('parses thread.started, agent_message, and turn.failed', () => {
     const started = parseCodexJsonlLine('{"type":"thread.started","thread_id":"thr_123"}');
     assert.equal(started.threadId, 'thr_123');

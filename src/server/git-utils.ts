@@ -1,4 +1,5 @@
 import { execFile, execFileSync, spawn } from 'node:child_process';
+import { isUtf8 } from 'node:buffer';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -9,6 +10,7 @@ const execFileAsync = promisify(execFile);
 const MAX_DIFF_CHARS_PER_FILE = 12_000;
 const MAX_TOTAL_DIFF_CHARS = 120_000;
 const MAX_FILES = 40;
+const MAX_PREVIEW_BYTES = 64 * 1024;
 const MAX_VERIFY_OUTPUT_CHARS = 8_000;
 
 export interface RepoMeta {
@@ -129,14 +131,35 @@ export class LocalGitHelper implements GitHelper {
       if (totalChars < MAX_TOTAL_DIFF_CHARS) {
         if (code === '??') {
           try {
-            const content = fs.readFileSync(absPath, 'utf8');
-            const contentLines = content.split(/\r?\n/);
-            additions = contentLines.length;
-            const preview = contentLines
-              .slice(0, 120)
-              .map((l) => `+${l}`)
-              .join('\n');
-            diff = truncateText(`@@ new file: ${relPath} @@\n${preview}`, MAX_DIFF_CHARS_PER_FILE);
+            const stat = await fs.promises.lstat(absPath);
+            if (!stat.isFile()) {
+              diff = '(link or special file; preview omitted)';
+            } else if (stat.size > MAX_PREVIEW_BYTES) {
+              diff = `(large file: ${stat.size} bytes; preview omitted)`;
+            } else {
+              const file = await fs.promises.open(absPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+              try {
+                const current = await file.stat();
+                if (!current.isFile() || current.dev !== stat.dev || current.ino !== stat.ino) {
+                  throw new Error('file changed during preview');
+                }
+                // Cap the read even if a generator grows the file after lstat.
+                const buffer = Buffer.alloc(stat.size);
+                const { bytesRead } = await file.read(buffer);
+                const bytes = buffer.subarray(0, bytesRead);
+                if (bytes.includes(0) || !isUtf8(bytes)) {
+                  diff = `(binary file: ${stat.size} bytes)`;
+                } else {
+                  const text = bytes.toString('utf8');
+                  const lines = text ? text.replace(/\r?\n$/, '').split(/\r?\n/) : [];
+                  additions = lines.length;
+                  const preview = lines.slice(0, 120).map(line => `+${line}`).join('\n');
+                  diff = truncateText(`@@ new file: ${relPath} @@\n${preview}`, MAX_DIFF_CHARS_PER_FILE);
+                }
+              } finally {
+                await file.close();
+              }
+            }
           } catch {
             diff = '(binary or unreadable new file)';
           }

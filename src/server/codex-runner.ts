@@ -14,6 +14,33 @@ const MAX_STDOUT_LINE_BUFFER = 256_000;
 const DEFAULT_POST_TURN_GRACE_MS = 20_000;
 const DEFAULT_EXIT_CLOSE_GRACE_MS = 5_000;
 
+export function createCodexLineReader(onLine: (line: string) => void, onOverflow: () => void) {
+  let pending = '';
+  let skipping = false;
+  function write(chunk: string) {
+    let start = 0;
+    while (start < chunk.length) {
+      const newline = chunk.indexOf('\n', start);
+      const end = newline < 0 ? chunk.length : newline;
+      if (!skipping) {
+        if (pending.length + end - start > MAX_STDOUT_LINE_BUFFER) {
+          skipping = true;
+          pending = '';
+          onOverflow();
+        } else {
+          pending += chunk.slice(start, end);
+        }
+      }
+      if (newline < 0) break;
+      if (!skipping) onLine(pending);
+      skipping = false;
+      pending = '';
+      start = end + 1;
+    }
+  }
+  return { write, end: () => write('\n') };
+}
+
 export interface ParsedCodexEvent {
   threadId?: string;
   agentMessage?: string;
@@ -412,7 +439,6 @@ export class CodexCliRunner implements AgentRunner {
       let sessionId: string | null = options.resumeSessionId?.trim() || null;
       let lastAgentMessage = '';
       let failedMessage: string | null = null;
-      let stdoutBuf = '';
       let stderrTail = '';
       let observedExitCode: number | null = null;
       let observedExitSignal: string | null = null;
@@ -437,10 +463,7 @@ export class CodexCliRunner implements AgentRunner {
         settled = true;
         clearAllTimers();
 
-        if (!spawnErr && stdoutBuf.trim()) {
-          handleStdoutLine(stdoutBuf);
-          stdoutBuf = '';
-        }
+        if (!spawnErr) stdout.end();
 
         let fileMessage = '';
         try {
@@ -561,15 +584,12 @@ export class CodexCliRunner implements AgentRunner {
         }
       };
 
+      const stdout = createCodexLineReader(handleStdoutLine, () =>
+        options.onLogLine?.(`[输出截断] 单条 CLI 事件超过 ${MAX_STDOUT_LINE_BUFFER} 字符，已跳过。`),
+      );
       child.stdout?.setEncoding('utf8').on('data', (chunk: string) => {
         options.onActivity?.(new Date().toISOString(), turnCompleted ? 'exiting' : 'running');
-        stdoutBuf += chunk;
-        const lines = stdoutBuf.split(/\r?\n/);
-        stdoutBuf = lines.pop() ?? '';
-        if (stdoutBuf.length > MAX_STDOUT_LINE_BUFFER) {
-          stdoutBuf = stdoutBuf.slice(0, MAX_STDOUT_LINE_BUFFER);
-        }
-        for (const line of lines) handleStdoutLine(line);
+        stdout.write(chunk);
       });
 
       child.stderr?.setEncoding('utf8').on('data', (text: string) => {
