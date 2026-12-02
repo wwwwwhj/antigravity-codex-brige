@@ -227,7 +227,9 @@ export class LocalGitHelper implements GitHelper {
         return;
       }
 
-      let output = '';
+      let head = '';
+      let tail = '';
+      let clipped = false;
       let timedOut = false;
       let aborted = false;
       let settled = false;
@@ -240,14 +242,19 @@ export class LocalGitHelper implements GitHelper {
         resolve(result);
       };
 
-      const append = (chunk: Buffer) => {
-        if (output.length < MAX_VERIFY_OUTPUT_CHARS * 2) {
-          output += chunk.toString('utf8');
+      const half = MAX_VERIFY_OUTPUT_CHARS / 2;
+      const append = (chunk: string) => {
+        const take = Math.min(half - head.length, chunk.length);
+        head += chunk.slice(0, take);
+        tail += chunk.slice(take);
+        if (tail.length > half) {
+          clipped = true;
+          tail = tail.slice(-half);
         }
       };
 
-      child.stdout?.on('data', append);
-      child.stderr?.on('data', append);
+      child.stdout?.setEncoding('utf8').on('data', append);
+      child.stderr?.setEncoding('utf8').on('data', append);
 
       const onAbort = () => {
         aborted = true;
@@ -279,11 +286,15 @@ export class LocalGitHelper implements GitHelper {
           : timedOut
             ? '\n[verify command timed out]'
             : '';
+        const marker = '\n... [truncated] ...\n';
+        const output = clipped || head.length + tail.length + suffix.length > MAX_VERIFY_OUTPUT_CHARS
+          ? head + marker + tail.slice(-(half - marker.length - suffix.length))
+          : head + tail;
         finish({
           command,
           passed: !aborted && !timedOut && code === 0,
           exitCode: code,
-          output: truncateText((output + suffix).trim(), MAX_VERIFY_OUTPUT_CHARS),
+          output: (output + suffix).trim(),
           durationMs: Date.now() - start,
         });
       });

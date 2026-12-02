@@ -7,6 +7,16 @@ import { it } from 'node:test';
 import { LocalGitHelper } from '../src/server/git-utils.ts';
 import { BridgeStore, writeJsonAtomic } from '../src/server/store.ts';
 
+it('keeps both the setup and final error of verbose host verification within its budget', async () => {
+  const command = `"${process.execPath}" -e "console.log('setup' + 'x'.repeat(18000)); console.error('最后的错误'); process.exitCode = 1"`;
+  const result = await new LocalGitHelper().runVerifyCommand(process.cwd(), command, 10_000);
+  assert.equal(result.exitCode, 1);
+  assert.ok(result.output.startsWith('setup'));
+  assert.match(result.output, /\[truncated\]/);
+  assert.ok(result.output.endsWith('最后的错误'));
+  assert.ok(result.output.length <= 8000);
+});
+
 it('reviews literal Unicode paths and renames from a repository subdirectory', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-diff-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
