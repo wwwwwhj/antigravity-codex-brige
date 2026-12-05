@@ -1,61 +1,172 @@
 # Antigravity Codex Bridge
 
-An **Antigravity MCP App Plugin** for **unattended autonomous orchestration** of your local official **Codex CLI** (including the CLI bundled with **Codex Desktop**) on long-running coding tasks.
+An **Antigravity MCP App Plugin**（v0.4.0）——用于将 **Antigravity** 与本地官方 **Codex CLI**（含 **Codex Desktop** 内置 CLI）安全桥接，实现**无人值守的长任务自主编排、审查与自动返工闭环**。
 
-- **Panel = Presets & Live Control Plane**: Configure default model, reasoning effort, default sandbox, template suites, concurrency slots, FIFO queue policy, long-task timeouts (up to 4 hours), auto-verify toggle, and monitor live logs/diffs or cancel/intervene at any time.
-- **Antigravity = Autonomous Orchestrator**: Dispatches to local Codex CLI, receives a completion notification in the originating desktop conversation, inspects the actual diff and verification results with `get_codex_task`, and sends rework back to Codex. Clients without desktop notifications use `wait_codex_task`.
+在启用 Codex Bridge 的会话中，职责被清晰隔离：
+- **Antigravity = 架构师、任务拆解者、代码审查者与验收门禁**
+- **Codex CLI = 唯一的代码实现者与修复者**
+- **Bridge 控制面板 = 预设管理、并发/队列调度、实时日志与 `git diff` 审查工作台**
 
-## Key Features
+---
 
-- **Zero Manual Confirmation Gate**: Antigravity directly executes tasks via `dispatch_codex_task` inheriting panel presets (`defaultModel`, `defaultReasoningEffort`, `defaultSandbox`, `template_id`, `allowAutoVerify`).
-- **Built for Long-Running Unattended Orchestration**:
-  - Event-driven `wait_codex_task` (`mode: "all" | "any"`, default 300s) returns compact status only. Follow `nextAction` and wait on `pendingIds`; retrieve results once with `get_codex_task` for review.
-  - After 15 minutes without observable activity, AGY stops automatic waiting and reports to the user; Codex stays in the background. Cancelled queued tasks become `aborted`. Hourly-limit expiry wakes queued work without model polling.
-  - Automatic dispatch stops after four consecutive execution/verification failures (initial attempt + three reworks), or immediately after quota/auth/rate-limit errors. The counter survives restart; successful execution and verification reset it. Users can recover via manual panel dispatch.
-  - Stop hooks persist a once-per-run continuation limit. `get_codex_task` applies log/diff limits to both text and structured output. These safeguards reduce orchestration waste; normal AGY reasoning and background Codex execution still consume their respective allowances.
-  - Configurable execution timeout including **unlimited (`timeoutMinutes: 0`, recommended for `/goal`)** up to 240 minutes, plus optional unlimited hourly dispatches (`hourlyCap: 0`).
-  - Default **local FIFO queue** (`overflowPolicy: "queue"`) with global concurrency limit (`1..8`) and per-workspace write lock.
-  - Full autonomous lifecycle MCP tools: `list_codex_presets`, `dispatch_codex_task`, `wait_codex_task`, `get_codex_task`, `list_codex_tasks`, `cancel_codex_task`, `open_codex_bridge`.
-- **Orca-Style Responsive Panel UI**:
-  - `Project -> Branch -> Codex Session` collapsible tree with cross-project conversation attribution.
-  - Customizable multi-set instruction templates persisted locally in `${PLUGIN_DATA}/templates.json`.
-  - On Windows, select a running task and click **实时查看** to open a read-only Windows Terminal window (Windows Console Host fallback). It replays up to 256,000 characters from this run and follows new CLI events, including command output and replies. Closing the window leaves the task running.
-  - Real local `git diff` viewer and one-click cancel / re-dispatch / edit controls.
-- **Zero Credential Proxying**: Invokes your official local `codex.exe` (`codex exec --json`), automatically detecting `PATH` or Codex Desktop's newest versioned binary under `%LOCALAPPDATA%\OpenAI\Codex\bin\`.
-- **Session Resume**: Re-dispatching the same task resumes its Codex session when compatible and enabled; otherwise it starts a fresh session. Workspace edits are retained.
+## 工作流总览
 
-## Development & Installation
+```mermaid
+flowchart LR
+    A["Antigravity (Architect & Reviewer)"] -->|"1. list_codex_presets / dispatch_codex_task"| B["Bridge Scheduler (Concurrency / FIFO Queue / Workspace Lock)"]
+    B -->|"2. codex exec --json + Host Verify"| C["Local Official Codex CLI"]
+    C -->|"3a. Desktop Sidecar (wait_seconds=0)"| D["end_turn -> agentapi send-message"]
+    C -->|"3b. Fallback Client"| E["wait_codex_task (mode: all | any)"]
+    D --> F["4. get_codex_task (Summary, Diff, Verify Result)"]
+    E --> F
+    F -->|"5a. Defect Found"| G["dispatch_codex_task(task_id) -> codex exec resume"]
+    G --> B
+    F -->|"5b. Acceptance Passed"| H["Deliver to User"]
+```
+
+---
+
+## 核心特性
+
+### 1. 零凭证代理（Zero Credential Proxying）
+- 直接调用本地官方 `codex` / `codex.exe`（`codex exec --json`，通过 stdin 传入 prompt 并配合 `-o` 获取最终回复）。
+- 自动检测 `PATH` 中的 `codex`，或扫描 `%LOCALAPPDATA%\OpenAI\Codex\bin\` 下最新版本的 Codex Desktop 内置二进制文件，也支持在面板设置中手动指定 `codexPath`。
+- 绝不读取、提取或代理 `~/.codex/auth.json`、Token 或 Cookie，也绝不启用危险的绕过沙箱参数。
+
+### 2. 分角色预设与模板套装（Role Presets & Template Suites）
+- 通过 `cli_role`（`execute` / `review`）区分实现与审核任务，面板可分别为默认执行与默认审核配置独立的模型与推理强度（`minimal` / `low` / `medium` / `high` / `xhigh`）。
+- 内置角色模板 `codex-execute`、`codex-review`，以及前端 / TypeScript、Python 后端、通用迁移与文档等多个开箱即用的模板套装，持久化存储于 `${PLUGIN_DATA}/templates.json`，支持在面板中自由增删改。
+
+### 3. 会话级编排护栏（Session-Scoped Delegation Hooks）
+- 内置 `PreToolUse` / `PostToolUse` / `Stop` 生命周期钩子（`plugin/hooks.json` -> `dist/hook.mjs`），支持 `strict`（严格闭环）、`advisory`（软引导）和 `off` 三种模式。
+- 严格按会话隔离：未接入 Codex Bridge 的会话完全不受影响；在 `strict` 模式下，一旦当前会话触发 Codex Bridge 编排，`PreToolUse` 钩子会拦截对工作区源码的直接编辑（除非用户显式要求直接修改或放行），强制变更通过 Codex 返工闭环完成。
+
+### 4. 长任务调度、队列与安全熔断
+- **并发与队列控制**：全局并发上限 `1..8`，支持 `overflowPolicy: "queue"`（本地 FIFO 队列自动补位）或 `"block"`，并配备同工作区写锁（`workspaceWriteLock`），自动串行化同一目录的写入任务。
+- **灵活超时与配额窗口**：支持单任务超时设置（`0` 表示不限时，推荐搭配 `/goal` 使用；最高可配至 240 分钟）与每小时软上限（`hourlyCap: 0` 表示不限；配额窗口到期后自动唤醒排队任务，无需模型轮询）。
+- **连续失败熔断与风控保护**：同一任务连续执行或验收失败达到 4 次（首次执行 + 最多 3 次自动返工）后自动停止派发；遇到 429 限流、配额耗尽、认证或计费异常时立即熔断并如实上报，不自动重试。熔断计数跨重启持久化，用户处理问题后可在面板手动重新派发以恢复。
+- **静默等待保护**：`wait_codex_task` 在超过 15 分钟无任何可观测活动时自动结束等待并回报，后台 Codex 进程不会被强行中止。
+
+### 5. 桌面完成通知（Sidecar）与事件驱动等待
+- **桌面 Sidecar 通知（`codex-bridge/completion`）**：桌面端默认 `wait_seconds=0` 派发后，Bridge 会确认 Sidecar 就绪并返回 `nextAction: "end_turn"`，让 Antigravity 结束当前回合。待 Codex 执行与宿主验收命令全部完成后，Sidecar 通过 `agentapi send-message` 精确唤醒原桌面会话进行代码审查。具备投递状态持久化与 Sidecar 重启补发机制，避免崩溃后重复或漏发通知。
+- **无通知客户端兜底**：不支持桌面唤醒的客户端可按 `nextAction: "wait"` 调用事件驱动的 `wait_codex_task`（`mode: "all" | "any"`，默认超时 300s），仅等待未完成的 `pendingIds`，无需轮询。
+
+### 6. 自动续跑原会话（Session Resume on Rework）
+- 在代码审查发现缺陷并向同一 `task_id` 派发返工时，若面板开启了 `autoResumeRework` 且 `cwd`、`sandbox` 未变更且非 `ephemeral` 模式，Bridge 会自动使用 `codex exec resume <session_id>` 延续原有 Codex 上下文，实现精准、低开销的局部修复；若续跑失败则自动回退至全新 `codex exec` 会话，工作区改动保留。
+
+### 7. 响应式 MCP App 工作台界面
+- 基于 `@modelcontextprotocol/ext-apps` 构建，单文件自包含打包为 `dist/app.html`，兼容严格 CSP。
+- 参考 OpenAI Codex 风格设计，自动跟随 Antigravity 宿主深色/浅色主题，并适配窄侧边栏（`aux_pane`）与全局宽屏（`global`）两种视图。
+- 提供 `Project -> Branch -> Codex Session` 可折叠任务树与跨项目会话归因、Markdown 渲染与时间线日志、真实本地 `git diff` 预览（支持跳转到工作区文件）、只读 **Session Snapshot（会话快照）** 查看器（读取 `~/.codex/sessions`），以及 Windows 平台一键打开只读 **实时终端（`实时查看`）**（优先拉起 Windows Terminal，回退至 `conhost.exe`，支持重放最近 256,000 字符并实时跟踪输出，关闭终端窗口不影响后台任务运行）。
+
+---
+
+## 环境要求与快速开始
+
+### 前置条件
+- **Node.js 22+**（运行服务端及 `node --experimental-strip-types` 单元测试所需）
+- 已安装并完成登录认证的本地官方 **Codex CLI**（或已安装 **Codex Desktop**）
+- **Antigravity** 客户端
+
+### 安装与构建
 
 ```bash
-# Install dependencies (Node 22+ recommended for running unit tests)
+git clone https://github.com/wwwwwhj/antigravity-codex-brige.git
+cd antigravity-codex-brige
+
+# 安装依赖
 npm install
 
-# Typecheck and run unit tests
+# 类型检查与单元测试
 npm run typecheck
 npm test
 
-# Build dist/server.mjs + dist/app.html and install to ~/.gemini/config/plugins/codex-bridge
+# 构建全部产物并安装插件到 ~/.gemini/config/plugins/codex-bridge
 npm run install-plugin
 ```
 
-After running `npm run install-plugin`, restart the `codex-bridge_codex_bridge` server in Antigravity's **MCP Servers** settings (or via `RefreshMcpServers`) so the new server binary takes effect.
+`npm run install-plugin` 会构建 `dist/server.mjs`、`dist/hook.mjs`、`dist/completion.mjs`、`dist/viewer.mjs` 与 `dist/app.html`，并将其与 `plugin/` 目录同步复制至 `~/.gemini/config/plugins/codex-bridge`。
 
-### Desktop completion notifications
+安装完成后，请在 Antigravity 的 **MCP Servers** 设置中重启或刷新 `codex-bridge_codex_bridge` 服务（或触发 `RefreshMcpServers`），以加载最新构建的 MCP 服务二进制。
 
-Enable the plugin Sidecar in the Antigravity App. Its entry in `~/.gemini/config/config.json` is `sidecars["codex-bridge/completion"].enabled = true`. Keep the App and the Bridge MCP server running while Codex works. Closing the MCP server cancels its active jobs. [Google Sidecar configuration](https://antigravity.google/docs/sidecars)
+---
 
-For a desktop dispatch with the default `wait_seconds=0`, the bridge uses the host's conversation ID and checks that the Sidecar is listening. The `end_turn` response lets the agent finish the current turn. After execution and verification, the Sidecar invokes the App's `agentapi send-message` with the task and run IDs. A new run on the same task receives a new ID. Cancelled runs do not send a review prompt. Inline waits, manual panel dispatches and clients without the desktop callback keep their existing workflows.
+## 桌面完成通知配置（Sidecar）
 
-The task panel shows delivery status. A restarted Sidecar picks up undelivered results. If the App rejects a message or exits during delivery, open the dispatching conversation and ask it to review the task ID shown in the panel. The bridge records the delivery attempt before calling `agentapi` to avoid duplicate prompts after a crash.
+如需在桌面端享受“派发即结束回合，Codex 完成后自动唤醒原会话审查”的体验，请在 Antigravity App 中启用插件 Sidecar。对应 `~/.gemini/config/config.json` 中的配置项为：
 
-If startup reports `Failed to load bridge data`, back up the named JSON file, repair it or restore a known-good copy, then restart the bridge. The bridge does not replace unreadable or invalid JSON with defaults.
+```json
+{
+  "sidecars": {
+    "codex-bridge/completion": {
+      "enabled": true
+    }
+  }
+}
+```
 
-## Architecture
+- 在 Codex 执行期间，请保持 Antigravity App 与 Bridge MCP Server 运行；关闭 MCP Server 会终止其托管的活跃任务。
+- 详情可参考官方 [Google Sidecar configuration](https://antigravity.google/docs/sidecars)。
+- 面板会显示每轮运行的桌面通知投递状态（`pending` / `unconfirmed` / `sent` / `read` / `failed`）；若 Sidecar 重启，会自动补发尚未投递的完结结果；若投递因 App 退出失败，可在对应桌面会话中直接要求 Antigravity 审查面板中显示的 `task_id`。
 
-- `src/server/codex-runner.ts` — `AgentRunner` interface + `CodexCliRunner` (`codex exec --json`, `-o`, stdin prompt, process-tree supervision).
-- `src/server/scheduler.ts` — Autonomous dispatch, template inheritance, event-driven `waitForTasks`, global concurrency cap, FIFO queue pump, workspace write lock, and verification runner.
-- `src/server/git-utils.ts` — Local `git status` / `git diff` collector and verification command runner.
-- `src/server/store.ts` — Atomic JSON persistence in `${PLUGIN_DATA}`.
-- `src/server/index.ts` — MCP Server exposing autonomous orchestration tools + MCP App resource (`ui://codex-bridge/app.html`).
-- `src/ui/` — Self-contained MCP App UI built with `@modelcontextprotocol/ext-apps`.
-- `plugin/` — Antigravity plugin manifest, `mcp_config.json`, logo, and bundled `codex-bridge` skill.
+---
+
+## MCP 工具参考（模型可见工具）
+
+| 工具名 | 作用说明 |
+| --- | --- |
+| `open_codex_bridge` | 打开或刷新 Codex Bridge 工作台面板（侧边栏 `aux_pane` 或全页 `global`）。 |
+| `list_codex_presets` | 读取当前面板预设（模型、推理强度、沙箱、并发、超时、闭环模式、Binary 状态）与模板套装列表。 |
+| `dispatch_codex_task` | 直接向本地 Codex CLI 派发新任务或向既有 `task_id` 派发返工；支持 `cli_role`、`template_id`、`verify_command` 与 `wait_seconds`。 |
+| `wait_codex_task` | 事件驱动等待单个或多个任务（`mode: "all" | "any"`，默认 300s），返回紧凑状态与下一步 `nextAction`。 |
+| `get_codex_task` | 获取指定 `task_id`（及可选 `run_id`）的执行状态、Codex 摘要、宿主机验收结果、本地 `git diff` 预览与近期日志。 |
+| `list_codex_tasks` | 按状态、工作目录或会话 ID 列出近期任务元数据、并发槽位占用与队列深度（不跨项目泄露私有 prompt）。 |
+| `cancel_codex_task` | 中止正在运行的 Codex CLI 任务（终止进程树）或从本地 FIFO 队列中移除排队任务。 |
+| `push_codex_draft` | 仅在用户显式要求手动审阅前暂存草稿时使用，向面板保存一个未执行的任务草稿。 |
+
+> 注：工作台前端界面还会通过 `app_*` 私有应用工具（`visibility: ["app"]`）与后端直连交互，不消耗模型上下文或 Token。
+
+---
+
+## 项目架构
+
+```text
+├── plugin/                         # Antigravity 插件清单与分发配置
+│   ├── plugin.json                 # 插件元数据与推荐提示词
+│   ├── mcp_config.json             # MCP Server 启动配置（server.mjs + --data-dir）
+│   ├── hooks.json                  # PreToolUse / PostToolUse / Stop 钩子声明
+│   ├── sidecars/completion/        # Desktop 完成唤醒 Sidecar 清单
+│   ├── skills/codex-bridge/        # 内置 codex-bridge 编排规范 Skill
+│   └── assets/logo.svg             # 插件图标
+├── src/
+│   ├── server/
+│   │   ├── index.ts                # MCP Server 入口、工具注册与 App Resource 服务
+│   │   ├── scheduler.ts            # 并发调度、FIFO 队列、工作区写锁、验收与返工上限控制
+│   │   ├── codex-runner.ts         # CodexCliRunner（Binary 自动探测、JSONL 解析、进程树管理）
+│   │   ├── git-utils.ts            # 本地 git status / git diff 采集与宿主验收命令执行
+│   │   ├── store.ts                # ${PLUGIN_DATA} 原子 JSON 持久化与防损坏校验
+│   │   ├── data-dir-lock.ts        # 单实例数据目录独占锁
+│   │   ├── desktop-wake.ts         # 桌面唤醒协议与 Sidecar 投递状态管理
+│   │   ├── live-terminal.ts        # 本地 SSE 实时终端日志流与 Windows Terminal 拉起
+│   │   ├── viewer.ts               # Windows 独立终端查看器进程
+│   │   └── session-snapshot.ts     # 只读读取 ~/.codex/sessions 下的 rollout 会话快照
+│   ├── hooks/
+│   │   ├── cli.ts                  # dist/hook.mjs 入口
+│   │   └── delegation-guard.ts     # 会话级严格闭环拦截与跨进程状态锁
+│   ├── sidecar/
+│   │   └── completion.ts           # 桌面 Sidecar 守护进程（调用 agentapi send-message）
+│   ├── shared/                     # 共享类型定义、默认预设模板套装与返工守卫逻辑
+│   └── ui/                         # 响应式工作台前端（index.html + main.ts + timeline-logs.ts）
+├── scripts/
+│   ├── build.mjs                   # esbuild 打包服务端、钩子、Sidecar、查看器与内联 app.html
+│   └── install-plugin.mjs          # 复制 plugin/ 与 dist/ 到 ~/.gemini/config/plugins/codex-bridge
+└── tests/                          # Node 内置 test runner 单元测试套件
+```
+
+---
+
+## 数据持久化与故障排查
+
+- **数据目录**：默认位于 `${PLUGIN_DATA}`（即 `~/.gemini/config/plugin-data/codex-bridge`），也可通过 `--data-dir=` 或 `CODEX_BRIDGE_DATA_DIR` 指定。同一数据目录受单服务端实例文件锁保护。
+- **JSON 损坏保护**：若启动时报错 `Failed to load bridge data`，请先备份报错提示的 JSON 文件，修复格式或恢复已知可用副本后再重启 Bridge。Bridge 不会静默用默认值覆盖损坏的持久化文件。
+- **更多设计文档**：工作台的产品定位与主题设计规范可参考 [PRODUCT.md](PRODUCT.md) 与 [DESIGN.md](DESIGN.md)。
