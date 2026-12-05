@@ -13,7 +13,7 @@ import type {
   TemplateSuite,
 } from '../shared/types.ts';
 import { normalizeReasoningEffort } from '../shared/default-presets.ts';
-import { ACCOUNT_OR_RATE_LIMIT_ERROR_RE, getReworkStopReason, getWaitStopReason } from '../shared/task-guards.ts';
+import { ACCOUNT_OR_RATE_LIMIT_ERROR_RE, getReworkStopReason, getWaitStopReason, hasResumableSession } from '../shared/task-guards.ts';
 import type { AgentRunner, RunningHandle } from './codex-runner.ts';
 import { canonicalizeCwd, type GitHelper } from './git-utils.ts';
 import { createIdleProcessState, type BridgeStore } from './store.ts';
@@ -42,6 +42,7 @@ interface ActiveExecutionControl {
 }
 
 interface DispatchOptions {
+  continueOnly?: boolean;
   draftPrompt?: string;
   approvedCommand?: string;
   approvedCwd?: string;
@@ -57,6 +58,7 @@ export interface PushDraftInput {
   conversationTitle: string;
   sandbox?: SandboxMode;
   verifyCommand?: string;
+  cliRole?: BridgeTask['cliRole'];
   templateId?: string;
   templateName?: string;
   model?: string;
@@ -74,6 +76,7 @@ export interface AutonomousDispatchInput {
   conversationTitle?: string;
   sandbox?: SandboxMode;
   verifyCommand?: string;
+  cliRole?: BridgeTask['cliRole'];
   templateId?: string;
   templateName?: string;
   useTemplatePrompt?: boolean;
@@ -99,6 +102,7 @@ export interface UpdateDraftInput {
   cwd?: string;
   sandbox?: SandboxMode;
   verifyCommand?: string;
+  cliRole?: BridgeTask['cliRole'];
   templateId?: string;
   templateName?: string;
   model?: string;
@@ -141,7 +145,7 @@ export class BridgeScheduler {
   private readonly preparingDispatch = new Set<string>();
   private readonly queue = new Map<
     string,
-    { prompt: string; resumeSession?: boolean }
+    { prompt: string; resumeSession?: boolean; continueOnly?: boolean }
   >();
   private readonly stateListeners = new Set<(taskId: string) => void>();
   private cachedBinary: CodexBinaryInfo;
@@ -253,6 +257,7 @@ export class BridgeScheduler {
     const settings = this.store.getSettings();
     const now = new Date().toISOString();
 
+    const cliRole = input.cliRole ?? (input.templateId === 'codex-review' ? 'review' : 'execute');
     const task: BridgeTask = {
       id: `task_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`,
       conversationId: input.conversationId.trim() || 'manual',
@@ -260,6 +265,7 @@ export class BridgeScheduler {
       project: repo.project,
       cwd: resolvedCwd,
       branch: repo.branch,
+      cliRole,
       templateId: input.templateId || '',
       templateName: input.templateName || '自由指令',
       title: input.title.trim() || `${repo.project} Codex 任务`,
@@ -269,9 +275,9 @@ export class BridgeScheduler {
         input.sandbox === 'read-only' || input.sandbox === 'workspace-write'
           ? input.sandbox
           : settings.defaultSandbox,
-      model: (input.model ?? settings.defaultModel ?? '').trim(),
+      model: (input.model ?? (cliRole === 'review' ? settings.reviewDefaultModel : settings.defaultModel)).trim(),
       reasoningEffort: normalizeReasoningEffort(
-        input.reasoningEffort !== undefined ? input.reasoningEffort : settings.defaultReasoningEffort,
+        input.reasoningEffort ?? (cliRole === 'review' ? settings.reviewDefaultReasoningEffort : settings.defaultReasoningEffort),
       ),
       ephemeral: input.ephemeral ?? settings.defaultEphemeral,
       codexSessionId: null,
@@ -334,6 +340,15 @@ export class BridgeScheduler {
     if (input.sandbox === 'read-only' || input.sandbox === 'workspace-write') {
       task.sandbox = input.sandbox;
     }
+    const previousRole = task.cliRole ?? (task.templateId === 'codex-review' ? 'review' : 'execute');
+    const nextRole = input.cliRole ?? (input.templateId === undefined ? previousRole
+      : input.templateId === 'codex-review' ? 'review' : 'execute');
+    if (nextRole !== previousRole) {
+      const settings = this.store.getSettings();
+      task.model = nextRole === 'review' ? settings.reviewDefaultModel : settings.defaultModel;
+      task.reasoningEffort = nextRole === 'review' ? settings.reviewDefaultReasoningEffort : settings.defaultReasoningEffort;
+    }
+    task.cliRole = nextRole;
     if (typeof input.templateId === 'string') task.templateId = input.templateId;
     if (typeof input.templateName === 'string') task.templateName = input.templateName;
     if (typeof input.model === 'string') task.model = input.model.trim();
@@ -432,6 +447,7 @@ export class BridgeScheduler {
         cwd: typeof input.cwd === 'string' && input.cwd.trim() ? input.cwd.trim() : undefined,
         sandbox: resolvedSandbox,
         verifyCommand: resolvedVerify !== undefined ? resolvedVerify : undefined,
+        cliRole: input.cliRole,
         templateId: tpl?.id ?? (typeof input.templateId === 'string' ? input.templateId : undefined),
         templateName: tpl?.name ?? (typeof input.templateName === 'string' ? input.templateName : undefined),
         model: resolvedModel !== undefined ? resolvedModel : undefined,
@@ -464,6 +480,7 @@ export class BridgeScheduler {
         conversationTitle: (input.conversationTitle || 'Antigravity 自动编排').trim(),
         sandbox: resolvedSandbox ?? settings.defaultSandbox,
         verifyCommand: resolvedVerify ?? '',
+        cliRole: input.cliRole,
         templateId: tpl?.id ?? (input.templateId || ''),
         templateName: tpl?.name ?? (input.templateName || '自动派发'),
         model: resolvedModel,
@@ -647,7 +664,7 @@ export class BridgeScheduler {
 
   private dispatchPreparedTask(
     taskId: string,
-    { draftPrompt, approvedCommand, approvedCwd, resumeSession, desktopConversationId }: DispatchOptions,
+    { draftPrompt, approvedCommand, approvedCwd, resumeSession, desktopConversationId, continueOnly }: DispatchOptions,
   ): DispatchResponse {
     const task = this.store.getTask(taskId);
     if (!task) {
@@ -676,13 +693,16 @@ export class BridgeScheduler {
       return { ok: false, status: 'blocked', message: '请确认在宿主机执行的验收命令及目录', task };
     }
 
-    const promptToRun = (draftPrompt ?? task.draftPrompt).trim();
+    if (continueOnly && !hasResumableSession(task)) {
+      return { ok: false, status: 'blocked', message: '当前任务没有可继续的原会话', task };
+    }
+    const promptToRun = continueOnly ? '继续' : (draftPrompt ?? task.draftPrompt).trim();
     if (!promptToRun) {
       return { ok: false, status: 'error', message: '指令内容不能为空', task };
     }
 
     const guard = this.evaluateGuard(task);
-    const draftChanged = draftPrompt !== undefined && draftPrompt !== task.draftPrompt;
+    const draftChanged = !continueOnly && draftPrompt !== undefined && draftPrompt !== task.draftPrompt;
     if (draftChanged) {
       task.draftPrompt = draftPrompt;
       task.updatedAt = new Date().toISOString();
@@ -697,15 +717,7 @@ export class BridgeScheduler {
       };
     }
 
-    const canResume = Boolean(
-      resumeSession &&
-        task.codexSessionId?.trim() &&
-        !task.ephemeral &&
-        (!task.lastSessionMeta ||
-          (!task.lastSessionMeta.ephemeral &&
-            task.lastSessionMeta.cwd === task.cwd &&
-            task.lastSessionMeta.sandbox === task.sandbox)),
-    );
+    const canResume = Boolean((continueOnly || resumeSession) && hasResumableSession(task));
     const resumedSessionId = canResume ? task.codexSessionId!.trim() : null;
 
     // Each accepted dispatch owns its callback, including queued rework on a previously reviewed task.
@@ -718,7 +730,7 @@ export class BridgeScheduler {
         task.updatedAt = new Date().toISOString();
         this.flushTaskUpsert(task);
       } else {
-        this.startExecution(task, promptToRun, canResume);
+        this.startExecution(task, promptToRun, canResume, continueOnly);
       }
     } catch (err) {
       Object.assign(task, beforeDispatch);
@@ -726,7 +738,7 @@ export class BridgeScheduler {
       return { ok: false, status: 'error', message: `派发失败：${(err as Error).message}`, task };
     }
     if (guard.blocked) {
-      this.queue.set(task.id, { prompt: promptToRun, resumeSession: canResume });
+      this.queue.set(task.id, { prompt: promptToRun, resumeSession: canResume, continueOnly });
       this.pumpQueue();
       return {
         ok: true,
@@ -896,7 +908,7 @@ export class BridgeScheduler {
     this.notifyStateChange(task.id);
   }
 
-  private startExecution(task: BridgeTask, prompt: string, resumeSession = false): void {
+  private startExecution(task: BridgeTask, prompt: string, resumeSession = false, continueOnly = false): void {
     const settings = this.store.getSettings();
     const now = new Date().toISOString();
     const resumeSessionId =
@@ -933,6 +945,13 @@ export class BridgeScheduler {
       id: task.desktopWake?.runId ?? randomUUID(),
       kind: 'run',
       timestamp: now,
+      launch: {
+        role: task.cliRole ?? (task.templateId === 'codex-review' ? 'review' : 'execute'),
+        model: task.model,
+        reasoningEffort: task.reasoningEffort,
+        sandbox: task.sandbox,
+        resumed: Boolean(resumeSessionId),
+      },
       text: resumeSessionId ? `[resume] 续跑已有 Codex 会话: ${resumeSessionId}` : '',
       ...(resumeSessionId ? { sessionId: resumeSessionId } : {}),
     };
@@ -1033,7 +1052,7 @@ export class BridgeScheduler {
     const executeAndMaybeFallback = async () => {
       const firstRes = await handle.promise;
       if (
-        resumeSessionId &&
+        !continueOnly && resumeSessionId &&
         !firstRes.success &&
         !firstRes.aborted &&
         !firstRes.timedOut &&
@@ -1266,7 +1285,7 @@ export class BridgeScheduler {
       if (!guard.blocked) {
         const beforeStart = { ...task };
         try {
-          this.startExecution(task, pending.prompt, Boolean(pending.resumeSession));
+          this.startExecution(task, pending.prompt, Boolean(pending.resumeSession), pending.continueOnly);
         } catch (err) {
           this.queue.delete(taskId);
           const now = new Date().toISOString();

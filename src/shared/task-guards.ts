@@ -5,6 +5,12 @@ export const MAX_CONSECUTIVE_FAILURES = 4; // 首次失败 + 最多三次自动�
 export const ACCOUNT_OR_RATE_LIMIT_ERROR_RE =
   /(?:\b(?:429|401|403)\b|rate[\s_-]?limit|too many requests|quota|usage[\s_-]?limit|billing|unauthorized|forbidden|\baccount\b|\bbanned\b|suspend|invalid[\s_-]?api[\s_-]?key|authentication|login required)/i;
 
+export function hasResumableSession(task: BridgeTask): boolean {
+  const meta = task.lastSessionMeta;
+  return Boolean(task.codexSessionId?.trim() && !task.ephemeral &&
+    (!meta || (!meta.ephemeral && meta.cwd === task.cwd && meta.sandbox === task.sandbox)));
+}
+
 export function getWaitStopReason(
   tasks: BridgeTask[], now = Date.now(), activityTasks: BridgeTask[] = tasks,
 ): string | null {

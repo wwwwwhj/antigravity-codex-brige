@@ -67,12 +67,38 @@ export const DEFAULT_SETTINGS: BridgeSettings = {
   delegationLoopMode: 'strict',
   autoResumeRework: true,
   modelOptions: [...MODEL_PRESETS],
+  reviewDefaultModel: '',
+  reviewDefaultReasoningEffort: '',
   defaultModel: '',
   defaultReasoningEffort: '',
   codexPath: '',
 };
 
+export const DEFAULT_REVIEW_PROMPT = '根据本次任务只读审核需求或代码。审核需求时，对照原文检查目标、范围、歧义、冲突、边界场景和验收标准，指出待确认的问题及其影响。审核代码时，对照需求检查正确性、回归风险和测试覆盖。按严重程度列出发现，引用对应需求条目或代码位置；未发现问题时说明检查范围。';
+
+export const ROLE_SUITE: TemplateSuite = {
+  id: 'codex-task-roles',
+  name: '执行与审核',
+  templates: [
+    {
+      id: 'codex-execute',
+      name: '执行任务',
+      sandbox: 'workspace-write',
+      verifyCommand: '',
+      prompt: '根据本次需求完成实现或修复，遵循项目约定。验证受影响的行为，汇报改动和验证结果。',
+    },
+    {
+      id: 'codex-review',
+      name: '审核任务',
+      sandbox: 'read-only',
+      verifyCommand: '',
+      prompt: DEFAULT_REVIEW_PROMPT,
+    },
+  ],
+};
+
 export const DEFAULT_SUITES: TemplateSuite[] = [
+  ROLE_SUITE,
   {
     id: 'frontend-ts',
     name: '前端 / TypeScript 套装',

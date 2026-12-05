@@ -64,8 +64,21 @@ export function signalDesktopResult(dataDir: string): boolean {
   }
 }
 
+// 读取回执单独持久化，避免 Sidecar 稍后写入发送结果时覆盖读取状态。
+export function acknowledgeDesktopRead(dataDir: string, runId: string): void {
+  if (!UUID.test(runId)) throw new Error('无效的运行 ID');
+  const dir = path.join(dataDir, WAKE_DIR);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try {
+    fs.writeFileSync(path.join(dir, runId + '.read'), new Date().toISOString(), { flag: 'wx', mode: 0o600 });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+  }
+}
+
 export function desktopDelivery(dataDir: string, runId: string): DesktopDelivery {
   if (!UUID.test(runId)) return 'failed';
+  if (fs.existsSync(path.join(dataDir, WAKE_DIR, runId + '.read'))) return 'read';
   try {
     const value = fs.readFileSync(path.join(dataDir, WAKE_DIR, `${runId}.receipt`), 'utf8');
     return value === 'sent' || value === 'failed' ? value : 'unconfirmed';
@@ -83,6 +96,7 @@ export function watchDesktopResults(
     const wake = task.desktopWake;
     if (!wake || (task.status !== 'done' && task.status !== 'failed') || !task.finishedAt ||
         !UUID.test(wake.runId) || !UUID.test(wake.conversationId) || !TASK_ID.test(task.id)) return;
+    if (fs.existsSync(path.join(dir, wake.runId + '.read'))) return;
     const receipt = path.join(dir, `${wake.runId}.receipt`);
     try {
       // agentapi has no idempotency key. A crash after acceptance must not send a second review prompt.

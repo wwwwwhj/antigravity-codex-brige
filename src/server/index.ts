@@ -1,3 +1,4 @@
+import { readSessionSnapshot } from './session-snapshot.ts';
 import fs from 'node:fs';
 import { acquireDataDirLock } from './data-dir-lock.ts';
 import os from 'node:os';
@@ -15,7 +16,7 @@ import { cleanupStaleOutputFiles, CodexCliRunner } from './codex-runner.ts';
 import { canonicalizeCwd, cleanupOrphanCodexPid, LocalGitHelper } from './git-utils.ts';
 import { BridgeScheduler } from './scheduler.ts';
 import { BridgeStore } from './store.ts';
-import { desktopConversationId, probeDesktopSidecar } from './desktop-wake.ts';
+import { acknowledgeDesktopRead, desktopConversationId, probeDesktopSidecar } from './desktop-wake.ts';
 import type {
   BridgeSettings,
   BridgeTask,
@@ -99,7 +100,7 @@ function buildPresetLoopGuidance(settings: BridgeSettings): string {
     '- 角色分工：Antigravity 仅负责架构规划、轻量化定位、任务拆解、代码审查与验收；Codex CLI 负责所有源码编写、重构、测试补全与审查返工。',
     '- 独立任务可以并行派发。派发返回 end_turn 时结束当前回合，桌面完成通知会带回 task_id 和 run_id，届时读取一次结果。',
     '- 仅对返回 wait 的任务调用 wait_codex_task，长等待使用 timeout_seconds=300，后续仅等待 pendingIds。stop 时停止编排并汇报。',
-    `- 审核返工闭环：发现缺陷时，通过 dispatch_codex_task(task_id="<id>", prompt="...") 交回 Codex 并遵循本轮 nextAction。${resumeNote}`,
+    `- 审核返工闭环：仅对有证据且影响本次验收的缺陷回派，注明未满足项和复核方法。建议可随交付简述。通过 dispatch_codex_task(task_id="<id>", prompt="...") 交回 Codex 并遵循本轮 nextAction。${resumeNote}`,
   ].join('\n');
 }
 
@@ -125,10 +126,10 @@ function buildReviewLoopFooter(tasks: BridgeTask[], settings: BridgeSettings): s
     const ids = needsRework.map((t) => t.id).join(', ');
     const targetId = needsRework.length === 1 ? needsRework[0].id : '<id>';
     return [
-      `\n[Codex Bridge 闭环指令 · 需回派 Codex 修复]`,
+      `\n[Codex Bridge 闭环指令 · 检查失败原因]`,
       `存在失败或验收未通过的任务 (${ids})。${hardRule}`,
       `安全红线：若失败原因为限流 (429)、配额耗尽、认证/登录失效或账号/计费异常，请立即停止自动重试并如实汇报给用户，切勿反复重试触发风控。`,
-      `若为代码或测试问题，请调用 dispatch_codex_task(task_id="${targetId}", prompt="...") 派回 Codex 返工${resumeHint}，按返回的 nextAction 接续复核（首次失败后最多自动返工 3 次）。`,
+      `若有证据表明本次改动或测试存在影响验收的缺陷，请调用 dispatch_codex_task(task_id="${targetId}", prompt="...") 派回 Codex 返工${resumeHint}，按返回的 nextAction 接续复核（首次失败后最多自动返工 3 次）。`,
     ].join('\n');
   }
 
@@ -136,7 +137,7 @@ function buildReviewLoopFooter(tasks: BridgeTask[], settings: BridgeSettings): s
   return [
     `\n[Codex Bridge 闭环指令 · 审查与返工]`,
     `请核查上述 Codex 摘要、git diff 与验收结果。`,
-    `如审查发现问题，${hardRule}请调用 dispatch_codex_task(task_id="${singleId}", prompt="<具体文件/问题/期望修改>") 交回 Codex 返工${resumeHint}，遵循派发返回的 nextAction。验收通过后推进下一子任务或汇总交付。`,
+    `若有证据表明本次需求未满足，或改动引入正确性、安全或数据丢失风险，${hardRule}请调用 dispatch_codex_task(task_id="${singleId}", prompt="<具体文件/问题/期望修改>") 交回 Codex 返工${resumeHint}，遵循派发返回的 nextAction。返工只复核原问题和受影响行为。验收通过即交付或推进已计划的下一项。纯审核任务交付发现即结束，普通建议不触发返工。`,
   ].join('\n');
 }
 
@@ -279,6 +280,7 @@ const TOOLS = [
           type: 'string',
           description: 'Optional short label for the source Antigravity conversation.',
         },
+        cli_role: { type: 'string', enum: ['execute', 'review'], description: 'Choose the CLI defaults by task purpose. Requirements and code audits use review.' },
         template_id: {
           type: 'string',
           description:
@@ -428,6 +430,7 @@ const TOOLS = [
           type: 'string',
           description: 'Optional shell verification command (e.g. npm test, pytest -q).',
         },
+        cli_role: { type: 'string', enum: ['execute', 'review'], description: 'Choose the CLI defaults by task purpose. Requirements and code audits use review.' },
         template_id: { type: 'string', description: 'Optional template ID if drafted from a preset.' },
         template_name: { type: 'string', description: 'Optional template display name.' },
         model: {
@@ -484,6 +487,13 @@ const TOOLS = [
 
   // ---- App-only tools (UI drives backend directly without spending model tokens) ----
   {
+    name: 'app_session_snapshot',
+    title: 'Read Codex session snapshot',
+    description: 'Read visible messages and shell output for the selected task run.',
+    inputSchema: { type: 'object', required: ['task_id', 'run_id'], properties: { task_id: { type: 'string' }, run_id: { type: 'string' } } },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
     name: 'app_open_live_terminal',
     title: '实时查看',
     description: 'Open a read-only terminal for the selected active run.',
@@ -502,32 +512,6 @@ const TOOLS = [
     _meta: { ui: { visibility: ['app'] } },
   },
   {
-    name: 'app_create_draft',
-    title: 'Create Manual Draft',
-    description: 'Internal UI tool to create a manual draft for a project.',
-    inputSchema: {
-      type: 'object',
-      required: ['cwd'],
-      properties: {
-        title: { type: 'string' },
-        prompt: { type: 'string' },
-        cwd: { type: 'string' },
-        conversation_id: { type: 'string' },
-        conversation_title: { type: 'string' },
-        sandbox: { type: 'string', enum: ['read-only', 'workspace-write'] },
-        verify_command: { type: 'string' },
-        template_id: { type: 'string' },
-        template_name: { type: 'string' },
-        model: { type: 'string' },
-        reasoning_effort: {
-          type: 'string',
-          enum: ['', 'minimal', 'low', 'medium', 'high', 'xhigh'],
-        },
-      },
-    },
-    _meta: { ui: { visibility: ['app'] } },
-  },
-  {
     name: 'app_update_draft',
     title: 'Update Draft',
     description: 'Internal UI tool to edit draft fields before dispatching.',
@@ -541,6 +525,7 @@ const TOOLS = [
         cwd: { type: 'string' },
         sandbox: { type: 'string', enum: ['read-only', 'workspace-write'] },
         verify_command: { type: 'string' },
+        cli_role: { type: 'string', enum: ['execute', 'review'], description: 'Choose the CLI defaults by task purpose. Requirements and code audits use review.' },
         template_id: { type: 'string' },
         template_name: { type: 'string' },
         model: { type: 'string' },
@@ -572,9 +557,10 @@ const TOOLS = [
     description: 'Internal UI tool triggered only by explicit user button click to start a new Codex CLI run.',
     inputSchema: {
       type: 'object',
-      required: ['task_id', 'draft_prompt'],
+      required: ['task_id'],
       properties: {
         task_id: { type: 'string' },
+        continue_only: { type: 'boolean' },
         draft_prompt: { type: 'string' },
         approved_command: { type: 'string' },
         approved_cwd: { type: 'string' },
@@ -731,6 +717,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             ? args.sandbox
             : undefined,
         verifyCommand: typeof args.verify_command === 'string' ? args.verify_command : undefined,
+        cliRole: args.cli_role === 'review' || args.cli_role === 'execute' ? args.cli_role : undefined,
         templateId: typeof args.template_id === 'string' ? args.template_id : undefined,
         templateName: typeof args.template_name === 'string' ? args.template_name : undefined,
         useTemplatePrompt:
@@ -951,6 +938,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             ? args.sandbox
             : undefined,
         verifyCommand: typeof args.verify_command === 'string' ? args.verify_command : '',
+        cliRole: args.cli_role === 'review' || args.cli_role === 'execute' ? args.cli_role : undefined,
         templateId: typeof args.template_id === 'string' ? args.template_id : '',
         templateName: typeof args.template_name === 'string' ? args.template_name : '自定义指令',
         model: typeof args.model === 'string' ? args.model : undefined,
@@ -1000,7 +988,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           : 4000;
 
       const footer = buildReviewLoopFooter([task], scheduler.getSnapshot().settings);
-      return {
+      const result = {
         content: [
           {
             type: 'text',
@@ -1018,6 +1006,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           ...(includeLogs ? { logs: getLatestLogTail(task) } : {}),
         } },
       };
+      if (typeof args.run_id === 'string') {
+        acknowledgeDesktopRead(store.dataDir, args.run_id);
+        result.structuredContent.task.desktopDelivery = 'read';
+      }
+      return result;
     }
 
     case 'list_codex_presets': {
@@ -1026,7 +1019,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       const presetHeader = [
         '## 面板当前预设与护栏配置',
         `- Codex CLI: ${snap.codexBinary.found ? `${snap.codexBinary.version || 'ready'} (${snap.codexBinary.source})` : '未检测到'}`,
-        `- 默认模型: ${s.defaultModel || '(跟随 ~/.codex/config.toml)'} | 默认思考强度: ${s.defaultReasoningEffort || '(跟随 config.toml)'}`,
+        `- 审核 CLI 默认模型: ${s.reviewDefaultModel || '(跟随 config.toml)'} | 默认思考强度: ${s.reviewDefaultReasoningEffort || '(跟随 config.toml)'}`,
+        `- 执行 CLI 默认模型: ${s.defaultModel || '(跟随 ~/.codex/config.toml)'} | 默认思考强度: ${s.defaultReasoningEffort || '(跟随 config.toml)'}`,
         `- 可选模型列表: ${s.modelOptions.length ? s.modelOptions.join(', ') : '(空)'}`,
         `- 默认权限: ${s.defaultSandbox} | 默认 --ephemeral: ${s.defaultEphemeral} | 允许自动验收命令: ${s.allowAutoVerify}`,
         `- 委派闭环模式: ${s.delegationLoopMode} | 返工自动续跑原会话: ${s.autoResumeRework}`,
@@ -1041,7 +1035,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           suite.templates
             .map(
               (t) =>
-                `- [${t.id}] ${t.name} | sandbox=${t.sandbox}${t.model ? ` | model=${t.model}` : ''}${t.reasoningEffort ? ` | effort=${t.reasoningEffort}` : ''}${t.ephemeral ? ' | ephemeral=true' : ''}${t.verifyCommand ? ` | verify=\`${t.verifyCommand}\`` : ''}`,
+                `- [${t.id}] ${t.name} | prompt=${t.prompt} | sandbox=${t.sandbox}${t.model ? ` | model=${t.model}` : ''}${t.reasoningEffort ? ` | effort=${t.reasoningEffort}` : ''}${t.ephemeral ? ' | ephemeral=true' : ''}${t.verifyCommand ? ` | verify=\`${t.verifyCommand}\`` : ''}`,
             )
             .join('\n'),
       );
@@ -1060,6 +1054,14 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     }
 
     // ---- App-only handlers ----
+    case 'app_session_snapshot': {
+      const task = scheduler.getTask(String(args.task_id));
+      const run = task?.events.find(e => e.kind === 'run' && e.id === args.run_id);
+      if (!task || !run) throw new Error('未找到所选运行');
+      const snapshot = await readSessionSnapshot(run.sessionId);
+      return { content: [], structuredContent: { session: snapshot?.entries.length ? snapshot : null } };
+    }
+
     case 'app_open_live_terminal':
       await scheduler.openLiveTerminal(String(args.task_id), String(args.run_id));
       return { content: [{ type: 'text', text: '实时终端已打开' }] };
@@ -1072,29 +1074,6 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       }
       return snapshotResult('ok');
 
-    case 'app_create_draft': {
-      const task = await scheduler.pushDraft({
-        title: String(args.title || '新建 Codex 任务'),
-        prompt: String(args.prompt || ''),
-        cwd: String(args.cwd || process.cwd()),
-        conversationId: String(args.conversation_id || 'manual'),
-        conversationTitle: String(args.conversation_title || '面板手动创建'),
-        sandbox:
-          args.sandbox === 'read-only' || args.sandbox === 'workspace-write'
-            ? args.sandbox
-            : undefined,
-        verifyCommand: typeof args.verify_command === 'string' ? args.verify_command : '',
-        templateId: typeof args.template_id === 'string' ? args.template_id : '',
-        templateName: typeof args.template_name === 'string' ? args.template_name : '自由指令',
-        model: typeof args.model === 'string' ? args.model : undefined,
-        reasoningEffort:
-          typeof args.reasoning_effort === 'string'
-            ? normalizeReasoningEffort(args.reasoning_effort)
-            : undefined,
-      });
-      return snapshotResult('created', { focusTaskId: task.id });
-    }
-
     case 'app_update_draft': {
       const task = await scheduler.updateDraft({
         taskId: String(args.task_id || ''),
@@ -1106,6 +1085,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             ? args.sandbox
             : undefined,
         verifyCommand: typeof args.verify_command === 'string' ? args.verify_command : undefined,
+        cliRole: args.cli_role === 'review' || args.cli_role === 'execute' ? args.cli_role : undefined,
         templateId: typeof args.template_id === 'string' ? args.template_id : undefined,
         templateName: typeof args.template_name === 'string' ? args.template_name : undefined,
         model: typeof args.model === 'string' ? args.model : undefined,
@@ -1124,11 +1104,18 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     }
 
     case 'app_dispatch_approved_task': {
-      if (typeof args.draft_prompt !== 'string') {
+      if (args.continue_only !== true && typeof args.draft_prompt !== 'string') {
         throw new Error('派发时必须提供本次确认的完整指令');
       }
-      const res = scheduler.dispatchTask(String(args.task_id || ''), {
-        draftPrompt: args.draft_prompt,
+      const taskId = String(args.task_id || '');
+      const task = scheduler.getTask(taskId);
+      // 面板可从其他对话打开，续跑结果仍应交回原派单会话。
+      const origin = task?.desktopWake?.conversationId ??
+        (desktopId && desktopId === task?.conversationId ? desktopId : undefined);
+      const res = scheduler.dispatchTask(taskId, {
+        desktopConversationId: origin,
+        continueOnly: args.continue_only === true,
+        draftPrompt: typeof args.draft_prompt === 'string' ? args.draft_prompt : undefined,
         approvedCommand: typeof args.approved_command === 'string' ? args.approved_command : undefined,
         approvedCwd: typeof args.approved_cwd === 'string' ? args.approved_cwd : undefined,
       });

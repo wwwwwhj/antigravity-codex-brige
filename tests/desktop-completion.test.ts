@@ -97,8 +97,15 @@ it('hands desktop runs back to their exact conversation after verification, incl
   assert.ok(message.includes(first.taskId) && message.includes(first.task.runId));
   assert.doesNotMatch(message, /private spec/);
   const review = { task_id: first.taskId, run_id: first.task.runId, include_logs: false };
-  assert.equal((await call('get_codex_task', review)).task.verifyResult?.output.trim(), '42');
+  await call('get_codex_task', { task_id: first.taskId });
   assert.equal((await call('get_codex_task', review, other)).nextAction, 'stop');
+  assert.equal(desktopDelivery(dir, first.task.runId), 'sent');
+  assert.equal((await call('get_codex_task', review)).task.verifyResult?.output.trim(), '42');
+  assert.equal(desktopDelivery(dir, first.task.runId), 'read');
+  const receipt = path.join(dir, 'desktop-wake', first.task.runId + '.read');
+  const firstRead = fs.readFileSync(receipt, 'utf8');
+  await call('get_codex_task', review);
+  assert.equal(fs.readFileSync(receipt, 'utf8'), firstRead);
 
   fs.unlinkSync(finish);
   const rework = await call('dispatch_codex_task', { task_id: first.taskId, prompt: 'rework' });
@@ -116,6 +123,19 @@ it('hands desktop runs back to their exact conversation after verification, incl
   await stopSidecar();
   await startSidecar();
   assert.equal(calls().length, 2);
+
+  fs.unlinkSync(path.join(dir, 'reject-message'));
+  await call('app_dispatch_approved_task', {
+    task_id: first.taskId, draft_prompt: 'manual rerun', approved_command: args.verify_command, approved_cwd: dir,
+  }, other);
+  await until(() => calls().length === 3);
+  const manual = calls()[2];
+  assert.equal(manual[1], origin);
+  assert.ok(manual[2].includes(first.taskId));
+  assert.ok(!manual[2].includes(rework.task.runId));
+  await stopSidecar();
+  await startSidecar();
+  assert.equal(calls().length, 3);
 
   fs.unlinkSync(finish);
   const untrusted = await call('dispatch_codex_task', args, null);

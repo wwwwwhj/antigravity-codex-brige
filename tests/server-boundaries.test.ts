@@ -53,7 +53,7 @@ it('isolates panel data and admits one server per data directory', async (t) => 
   assert.doesNotMatch(JSON.stringify(unchanged), /PRIVATE_(LOG|DIFF|HISTORY)_MARKER/);
   const restarted = await poll((beforeRestart.structuredContent as { taskVersions: Versions }).taskVersions);
   assert.deepEqual(restarted.delta.tasks.map(task => task.id), Object.keys(known));
-  const created = await next.callTool({ name: 'app_create_draft', arguments: { cwd: dir, title: 'New' } });
+  const created = await next.callTool({ name: 'push_codex_draft', arguments: { cwd: dir, title: 'New', prompt: 'Test draft', conversation_id: 'test', conversation_title: 'Test' } });
   const newId = (created.structuredContent as { focusTaskId: string }).focusTaskId;
   const added = await poll(known);
   assert.deepEqual(added.delta.tasks.map(t => t.id), [newId]);

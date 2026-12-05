@@ -116,3 +116,22 @@ it('retries writeJsonAtomic with backoff on transient Windows lock errors and cl
   assert.equal(failDelays.length, 7);
   assert.deepEqual(fs.readdirSync(dir), ['tasks.json']);
 });
+
+it('adds role presets once and respects subsequent removal', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-roles-'));
+  try {
+    const custom = { id: 'custom', name: 'Custom', templates: [] };
+    fs.writeFileSync(path.join(dir, 'templates.json'), JSON.stringify([custom]));
+    const store = new BridgeStore(dir);
+    const [roles, preserved] = store.getSuites();
+    assert.deepEqual(preserved, custom);
+    assert.deepEqual(roles.templates.map(t => [t.id, t.sandbox]), [
+      ['codex-execute', 'workspace-write'],
+      ['codex-review', 'read-only'],
+    ]);
+    store.saveSuites([custom]);
+    assert.deepEqual(new BridgeStore(dir).getSuites(), [custom]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

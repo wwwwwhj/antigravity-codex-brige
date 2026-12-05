@@ -1,3 +1,6 @@
+import MarkdownIt from 'markdown-it';
+import type { SessionEntry } from '../shared/types.ts';
+import { hasResumableSession } from '../shared/task-guards.ts';
 import {
   App,
   applyDocumentTheme,
@@ -22,7 +25,10 @@ import {
 } from '../shared/default-presets.ts';
 import { timelineWithLogs } from './timeline-logs.ts';
 
+const transcriptMarkdown = new MarkdownIt({ html: false }).disable(['image', 'link', 'autolink']);
+
 interface ToolStructuredPayload {
+  session?: { entries: SessionEntry[]; truncated: boolean } | null;
   snapshot?: BridgeSnapshot;
   delta?: BridgeSnapshot;
   taskVersions?: Record<string, string>;
@@ -42,6 +48,7 @@ const app = new App({ name: 'Codex Bridge', version: '0.1.0' }, {});
 const uiState = {
   snapshot: null as BridgeSnapshot | null,
   taskVersions: undefined as Record<string, string> | undefined,
+  editingDispatchId: null as string | null,
   selectedTaskId: null as string | null,
   pendingFocusTaskId: null as string | null,
   currentConversationId: null as string | null,
@@ -49,9 +56,9 @@ const uiState = {
   viewportMode: 'wide' as 'wide' | 'medium' | 'narrow',
   leftOpen: true,
   inspectorOpen: true,
-  inspectorTab: 'settings' as 'diff' | 'templates' | 'settings',
+  inspectorTab: 'diff' as 'diff' | 'templates' | 'settings',
   searchQuery: '',
-  collapsedProjects: {} as Record<string, boolean>,
+  collapsedProjects: new Set<string>(),
   expandedLogs: {} as Record<string, boolean>,
   expandedCards: new Map<string, boolean>(),
   activeSuiteId: '',
@@ -64,14 +71,28 @@ const uiState = {
   canSendMessage: false,
 };
 
-const STATUS_META: Record<TaskStatus, { label: string; cn: string; dot: string; pill: string }> = {
-  waiting_approval: { label: 'WAITING', cn: '待确认', dot: 'dot-warn', pill: 'pill-warn' },
-  queued: { label: 'QUEUED', cn: '排队中', dot: 'dot-info', pill: 'pill-info' },
-  working: { label: 'WORKING', cn: '执行中', dot: 'dot-info', pill: 'pill-solid-info' },
-  done: { label: 'DONE', cn: '已完成', dot: 'dot-ok', pill: 'pill-ok' },
-  failed: { label: 'FAILED', cn: '失败', dot: 'dot-danger', pill: 'pill-danger' },
-  aborted: { label: 'ABORTED', cn: '已中止', dot: 'dot-muted', pill: '' },
+const STATUS_META: Record<TaskStatus, { cn: string; dot: string; badge: string }> = {
+  waiting_approval: { cn: '待确认', dot: 'dot-warn', badge: 'badge-warn' },
+  queued: { cn: '排队中', dot: 'dot-info', badge: 'badge-info' },
+  working: { cn: '执行中', dot: 'dot-info', badge: 'badge-info' },
+  done: { cn: '已完成', dot: 'dot-ok', badge: 'badge-ok' },
+  failed: { cn: '失败', dot: 'dot-danger', badge: 'badge-danger' },
+  aborted: { cn: '已中止', dot: 'dot-muted', badge: '' },
 };
+
+const ICON_PATHS = {
+  branch: '<circle cx="6" cy="6" r="2"/><circle cx="6" cy="18" r="2"/><circle cx="18" cy="6" r="2"/><path d="M6 8v8m12-8c0 5-4 7-12 7"/>',
+  chevron: '<path d="m9 6 6 6-6 6"/>',
+  check: '<path d="m5 12 4 4L19 6"/>',
+  close: '<path d="m6 6 12 12M18 6 6 18"/>',
+  arrow: '<path d="M4 12h15m-6-6 6 6-6 6"/>',
+  minus: '<path d="M5 12h14"/>',
+  plus: '<path d="M5 12h14m-7-7v14"/>',
+};
+
+function ico(name: keyof typeof ICON_PATHS, cls = ''): string {
+  return `<svg class="ico ${cls}" viewBox="0 0 24 24" aria-hidden="true">${ICON_PATHS[name]}</svg>`;
+}
 
 function esc(str: unknown): string {
   return String(str ?? '')
@@ -79,6 +100,15 @@ function esc(str: unknown): string {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+}
+
+function diffStats(files: BridgeTask['files']): string {
+  const total = files.reduce((sum, file) => {
+    sum.additions += file.additions;
+    sum.deletions += file.deletions;
+    return sum;
+  }, { additions: 0, deletions: 0 });
+  return `<span class="mono tabular shrink-0"><span class="diff-mini-add">+${total.additions}</span> <span class="diff-mini-del">-${total.deletions}</span></span>`;
 }
 
 function formatDuration(ms: number): string {
@@ -90,12 +120,8 @@ function formatDuration(ms: number): string {
 }
 
 function formatClock(iso: string): string {
-  try {
-    const d = new Date(iso);
-    return d.toTimeString().slice(0, 5);
-  } catch {
-    return '';
-  }
+  const date = new Date(iso);
+  return Number.isNaN(date.getTime()) ? '' : date.toTimeString().slice(0, 5);
 }
 
 function showToast(msg: string): void {
@@ -117,14 +143,7 @@ function getTasks(): BridgeTask[] {
 }
 
 function getSelectedTask(): BridgeTask | null {
-  const tasks = getTasks();
-  if (tasks.length === 0) return null;
-  if (uiState.selectedTaskId) {
-    const found = tasks.find((t) => t.id === uiState.selectedTaskId);
-    if (found) return found;
-  }
-  uiState.selectedTaskId = tasks[0].id;
-  return tasks[0];
+  return getTasks().find(task => task.id === uiState.selectedTaskId) ?? null;
 }
 
 function getSuites(): TemplateSuite[] {
@@ -170,7 +189,10 @@ async function callAppTool(
 function applyPanelDelta(base: BridgeSnapshot, delta: BridgeSnapshot, versions: Record<string, string>, progress: TaskProgress[]): void {
   const byId = new Map(base.tasks.map(task => [task.id, task]));
   for (const task of delta.tasks) byId.set(task.id, task);
-  for (const item of progress) Object.assign(byId.get(item.id)!, item);
+  for (const item of progress) {
+    const task = byId.get(item.id);
+    if (task) Object.assign(task, item);
+  }
   const ids = Object.keys(versions);
   uiState.taskVersions = versions;
   uiState.snapshot = { ...delta, tasks: ids.map(id => byId.get(id)!) };
@@ -181,12 +203,14 @@ function applyPanelDelta(base: BridgeSnapshot, delta: BridgeSnapshot, versions: 
   }
   for (const item of progress) {
     const elapsed = formatDuration(item.elapsedMs);
-    const treeTimer = document.querySelector(`[data-elapsed-task="${CSS.escape(item.id)}"]`);
-    if (treeTimer) treeTimer.textContent = elapsed;
+    for (const timer of document.querySelectorAll(`[data-elapsed-task="${CSS.escape(item.id)}"]`)) {
+      timer.textContent = elapsed;
+    }
     if (uiState.selectedTaskId === item.id) {
-      document.getElementById('stage-timer')!.textContent = elapsed;
+      document.getElementById('stage-timer')?.replaceChildren(elapsed);
       const badge = document.getElementById('stage-process');
-      if (badge) badge.innerHTML = renderProcessBadge(byId.get(item.id)!);
+      const task = byId.get(item.id);
+      if (badge && task) badge.innerHTML = renderProcessBadge(task);
     }
   }
 }
@@ -255,10 +279,10 @@ function schedulePollingIfNeeded(): void {
 }
 
 // ==================== RESPONSIVE ORCA LAYOUT ====================
-function syncViewport(isInitial = false): void {
+function syncViewport(isInitial = false): boolean {
   const shell = document.getElementById('app-shell');
   const w = shell?.clientWidth || window.innerWidth;
-  const next: 'wide' | 'medium' | 'narrow' = w >= 1000 ? 'wide' : w >= 660 ? 'medium' : 'narrow';
+  const next = w >= 1080 ? 'wide' : w >= 680 ? 'medium' : 'narrow';
   const changed = next !== uiState.viewportMode;
   uiState.viewportMode = next;
 
@@ -275,13 +299,13 @@ function syncViewport(isInitial = false): void {
     }
   }
   applyPaneClasses();
+  return changed;
 }
 
 function applyPaneClasses(): void {
   const left = document.getElementById('left-rail')!;
   const right = document.getElementById('right-inspector')!;
   const backdrop = document.getElementById('drawer-backdrop')!;
-  const topSlot = document.getElementById('slot-pill-top')!;
 
   const leftOverlay = uiState.viewportMode === 'narrow';
   const rightOverlay = uiState.viewportMode !== 'wide';
@@ -295,7 +319,9 @@ function applyPaneClasses(): void {
   const anyOverlay = (leftOverlay && uiState.leftOpen) || (rightOverlay && uiState.inspectorOpen);
   backdrop.classList.toggle('hidden', !anyOverlay);
 
-  topSlot.classList.toggle('hidden', uiState.leftOpen && !leftOverlay);
+  const leftDocked = uiState.leftOpen && !leftOverlay;
+  document.getElementById('slot-pill-top')!.classList.toggle('hidden', leftDocked);
+  document.getElementById('btn-toggle-left')!.classList.toggle('hidden', leftDocked);
 }
 
 function closeOverlays(): void {
@@ -306,13 +332,43 @@ function closeOverlays(): void {
 }
 
 function toggleLeft(): void {
+  const focusedId = document.activeElement?.id;
   uiState.leftOpen = !uiState.leftOpen;
   if (uiState.leftOpen && uiState.viewportMode === 'narrow') uiState.inspectorOpen = false;
   applyPaneClasses();
   renderTopButtons();
+  if (!uiState.leftOpen && focusedId === 'btn-close-left') {
+    document.getElementById('btn-toggle-left')?.focus();
+  } else if (uiState.leftOpen && uiState.viewportMode !== 'narrow' && focusedId === 'btn-toggle-left') {
+    document.getElementById('btn-close-left')?.focus();
+  }
+}
+
+let settingsOpener: HTMLElement | null = null;
+
+function leaveSettings(): void {
+  document.getElementById('right-inspector')!.append(document.getElementById('inspector-body')!);
+  document.getElementById('workspace-toast-anchor')!.after(document.getElementById('toast')!);
+  document.getElementById('settings-page')!.classList.add('hidden');
+  document.getElementById('app-shell')!.classList.remove('settings-open');
+  renderInspector();
+  const opener = settingsOpener?.getClientRects().length ? settingsOpener : document.getElementById('btn-ins-settings');
+  opener?.focus();
+  settingsOpener = null;
 }
 
 function openInspector(tab: 'diff' | 'templates' | 'settings', toggleIfSame = false): void {
+  if (tab === 'settings') {
+    const page = document.getElementById('settings-page')!;
+    settingsOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    document.getElementById('app-shell')!.classList.add('settings-open');
+    page.classList.remove('hidden');
+    page.append(document.getElementById('toast')!, document.getElementById('inspector-body')!);
+    renderInspector();
+    document.getElementById('inspector-body')!.scrollTop = 0;
+    document.getElementById('settings-back')!.focus();
+    return;
+  }
   if (toggleIfSame && uiState.inspectorOpen && uiState.inspectorTab === tab) {
     uiState.inspectorOpen = false;
   } else {
@@ -335,7 +391,7 @@ function computeGuard(task: BridgeTask): { blocked: boolean; canQueue: boolean; 
     return {
       blocked: true,
       canQueue: false,
-      reason: '未检测到本地 codex.exe，请在「预设」中指定路径。',
+      reason: '未检测到本地 codex.exe，请在「设置」中指定路径。',
     };
   }
   if (settings.hourlyCap > 0 && hourlyCounter.count >= settings.hourlyCap) {
@@ -375,7 +431,6 @@ function computeGuard(task: BridgeTask): { blocked: boolean; canQueue: boolean; 
 // ==================== RENDER ====================
 function renderAll(): void {
   applyPaneClasses();
-  renderConcurrencyPills();
   renderTopButtons();
   renderOrcaTree();
   renderStage();
@@ -390,29 +445,42 @@ function renderConcurrencyPills(): void {
   const activeCount = getTasks().filter((t) =>
     ['working', 'waiting_approval', 'queued'].includes(t.status),
   ).length;
-  document.getElementById('left-active-count')!.textContent = String(activeCount);
+  document.getElementById('left-running-count')!.textContent = String(run);
+  const active = document.getElementById('left-active-count')!;
+  active.textContent = String(activeCount);
+  active.classList.toggle('hidden', uiState.leftOpen || activeCount === 0);
 
-  const pillLeft = document.getElementById('slot-pill-left')!;
-  const pillTop = document.getElementById('slot-pill-top')!;
-  pillLeft.textContent = `${run}/${max}`;
-  pillTop.textContent = `槽位 ${run}/${max}`;
+  const cli = document.getElementById('left-cli-dot')!;
+  const binary = snap?.codexBinary;
+  cli.className = `dot ${!binary ? 'dot-muted' : binary.found ? 'dot-ok' : 'dot-danger'}`;
+  cli.title = !binary ? '本地 Codex CLI 尚未探测' : binary.found ? '本地 Codex CLI 已就绪' : '未检测到本地 Codex CLI';
 
-  const extraCls = run >= max ? 'pill-warn' : run > 0 ? 'pill-info' : 'pill-ok';
-  pillLeft.className = `pill mono ${extraCls}`;
-  const hideTop = uiState.leftOpen && uiState.viewportMode !== 'narrow';
-  pillTop.className = `pill mono ${extraCls} ${hideTop ? 'hidden' : ''}`;
+  for (const id of ['slot-pill-left', 'slot-pill-top']) {
+    const pill = document.getElementById(id)!;
+    pill.textContent = `${run}/${max}`;
+    pill.classList.toggle('is-full', run >= max);
+    pill.classList.toggle('is-busy', run > 0 && run < max);
+  }
 }
 
 function renderTopButtons(): void {
+  renderConcurrencyPills();
   const task = getSelectedTask();
-  (['diff', 'templates', 'settings'] as const).forEach((tab) => {
-    const b = document.getElementById(`btn-ins-${tab}`)!;
-    const active = uiState.inspectorOpen && uiState.inspectorTab === tab;
-    b.style.borderColor = active ? 'var(--border-info)' : '';
-    b.style.fontWeight = active ? '600' : '';
-  });
+  for (const tab of ['diff', 'templates'] as const) {
+    const selected = uiState.inspectorTab === tab;
+    const button = document.getElementById(`btn-ins-${tab}`)!;
+    button.classList.toggle('active', uiState.inspectorOpen && selected);
+    button.setAttribute('aria-pressed', String(uiState.inspectorOpen && selected));
+    const inspectorTab = document.getElementById(`ins-tab-${tab}`)!;
+    inspectorTab.classList.toggle('active', selected);
+    inspectorTab.setAttribute('aria-selected', String(selected));
+  }
+  const overview = document.getElementById('btn-overview')!;
+  overview.classList.toggle('active', !task);
+  if (task) overview.removeAttribute('aria-current');
+  else overview.setAttribute('aria-current', 'page');
   document.getElementById('btn-ins-diff')!.textContent =
-    task && task.files.length > 0 ? `变更(${task.files.length})` : '变更';
+    task && task.files.length > 0 ? `变更 ${task.files.length}` : '变更';
 }
 
 function renderOrcaTree(): void {
@@ -429,16 +497,20 @@ function renderOrcaTree(): void {
   );
 
   if (filtered.length === 0) {
-    tree.innerHTML = `<div class="empty-box">暂无任务记录。<br/>在右侧配置预设后，直接让 Antigravity 编排长任务并自动派发给 Codex CLI。</div>`;
+    tree.innerHTML = `<div class="empty-box">${q ? '没有匹配的任务' : '暂无任务'}</div>`;
     return;
   }
 
-  const byProject = new Map<string, { cwd: string; branches: Map<string, BridgeTask[]> }>();
-  for (const t of filtered) {
-    let proj = byProject.get(t.project);
+  tree.innerHTML = projectTree(filtered);
+}
+
+function projectTree(tasks: BridgeTask[]): string {
+  const byProject = new Map<string, { name: string; branches: Map<string, BridgeTask[]> }>();
+  for (const t of tasks) {
+    let proj = byProject.get(t.cwd);
     if (!proj) {
-      proj = { cwd: t.cwd, branches: new Map() };
-      byProject.set(t.project, proj);
+      proj = { name: t.project, branches: new Map() };
+      byProject.set(t.cwd, proj);
     }
     const list = proj.branches.get(t.branch) ?? [];
     list.push(t);
@@ -446,8 +518,8 @@ function renderOrcaTree(): void {
   }
 
   const parts: string[] = [];
-  for (const [projName, data] of byProject.entries()) {
-    const collapsed = !!uiState.collapsedProjects[projName];
+  for (const [cwd, data] of byProject.entries()) {
+    const collapsed = uiState.collapsedProjects.has(cwd);
     const total = Array.from(data.branches.values()).reduce((sum, arr) => sum + arr.length, 0);
 
     let branchesHtml = '';
@@ -460,26 +532,27 @@ function renderOrcaTree(): void {
             const sm = STATUS_META[t.status];
             const isCur =
               uiState.currentConversationId && t.conversationId === uiState.currentConversationId;
+            const working = t.status === 'working';
             return `
               <button class="task-item ${sel ? 'selected' : ''}" data-select-task="${esc(t.id)}">
-                <div class="row min-w-0">
+                <span class="row min-w-0">
                   <span class="dot ${sm.dot}"></span>
-                  <span class="truncate" style="flex:1;font-size:12px;font-weight:500">${esc(t.title)}</span>
-                  <span class="mono shrink-0" data-elapsed-task="${esc(t.id)}" style="font-size:11px;color:var(--text-secondary)">
-                    ${t.status === 'working' ? formatDuration(t.elapsedMs) : sm.cn}
+                  <span class="task-item-title truncate">${esc(t.title)}</span>
+                  <span class="task-item-right mono tabular" ${working ? `data-elapsed-task="${esc(t.id)}"` : ''}>
+                    ${working ? formatDuration(t.elapsedMs) : t.status === 'done' && t.files.length ? diffStats(t.files) : sm.cn}
                   </span>
-                </div>
-                <div class="row-between" style="padding-left:13px;font-size:11px;color:var(--text-secondary)">
+                </span>
+                <span class="task-item-meta">
                   <span class="truncate">${esc(t.conversationTitle)}${isCur ? ' · 当前' : ''}</span>
-                  <span class="mono shrink-0" style="opacity:0.75">#${esc(t.conversationId.slice(-4))}</span>
-                </div>
+                  <time class="mono tabular shrink-0">${formatClock(t.updatedAt || t.createdAt)}</time>
+                </span>
               </button>
             `;
           })
           .join('');
         branchParts.push(`
           <div class="stack-sm">
-            <div class="branch-label mono"><span>⎇</span><span class="truncate">${esc(branch)}</span></div>
+            <div class="branch-label mono">${ico('branch', 'ico-sm')}<span class="truncate">${esc(branch)}</span></div>
             <div class="stack-sm">${itemsHtml}</div>
           </div>
         `);
@@ -488,21 +561,20 @@ function renderOrcaTree(): void {
     }
 
     parts.push(`
-      <div class="stack-sm">
+      <div class="proj-group">
         <div class="proj-header">
-          <button class="row min-w-0" data-toggle-proj="${esc(projName)}" style="flex:1;text-align:left">
-            <span class="mono" style="color:var(--text-secondary)">${collapsed ? '▸' : '▾'}</span>
-            <span class="mono truncate">${esc(projName)}</span>
-            <span class="mono" style="font-size:11px;color:var(--text-tertiary);font-weight:400">${total}</span>
+          <button class="row min-w-0" data-toggle-proj="${esc(cwd)}" aria-expanded="${!collapsed}" title="${esc(cwd)}">
+            ${ico('chevron', 'ico-chev ico-sm')}
+            <span class="truncate">${esc(data.name)}</span>
+            <span class="proj-count mono tabular">${total}</span>
           </button>
-          <button class="btn-ghost" data-add-proj-cwd="${esc(data.cwd)}" title="在此项目新建草稿">+</button>
         </div>
         ${branchesHtml}
       </div>
     `);
   }
 
-  tree.innerHTML = parts.join('');
+  return parts.join('');
 }
 
 function renderProcessBadge(task: BridgeTask): string {
@@ -521,17 +593,17 @@ function renderProcessBadge(task: BridgeTask): string {
       ? Math.max(0, Math.round((Date.now() - Date.parse(proc.lastEventAt)) / 1000))
       : null;
     const idleHint = idleSec !== null ? ` · 活跃 ${idleSec}s 前` : '';
-    const cls = idleSec !== null && idleSec >= 60 ? 'pill-warn' : 'pill-info';
-    return `<span class="pill mono ${cls}">${esc(pidLabel)} · ${esc(phaseMap[proc.phase] || proc.phase)}${esc(idleHint)}</span>`;
+    const cls = idleSec !== null && idleSec >= 60 ? 'badge-warn' : 'badge-info';
+    return `<span class="badge mono ${cls}">${esc(pidLabel)} · ${esc(phaseMap[proc.phase] || proc.phase)}${esc(idleHint)}</span>`;
   }
   if (proc.phase === 'exited') {
     if (proc.cleanExit === true) {
-      return `<span class="pill mono pill-ok">子进程正常退出 · ${esc(pidLabel)} · code ${proc.exitCode ?? 0}</span>`;
+      return `<span class="badge mono badge-ok" title="子进程正常退出">${proc.pid ? `${esc(pidLabel)} · ` : ''}code ${proc.exitCode ?? 0}</span>`;
     }
     const detail = proc.exitSignal
       ? `signal ${proc.exitSignal}`
       : `code ${proc.exitCode ?? 'unknown'}`;
-    return `<span class="pill mono pill-danger">子进程异常退出 · ${esc(pidLabel)} · ${esc(detail)}</span>`;
+    return `<span class="badge mono badge-danger">异常退出 · ${esc(pidLabel)} · ${esc(detail)}</span>`;
   }
   return '';
 }
@@ -540,238 +612,297 @@ function renderExecutionLog(taskId: string, run?: TaskEvent, label = '执行日�
   if (!run?.text) return '';
   const key = `${taskId}:${run.id}`;
   return `
-    <details class="execution-log" data-execution-log="${esc(key)}" ${uiState.expandedLogs[key] ? 'open' : ''}>
-      <summary class="link-btn">${label}</summary>
+    <details class="sub-disclosure" data-execution-log="${esc(key)}" ${uiState.expandedLogs[key] ? 'open' : ''}>
+      <summary>${ico('chevron', 'ico-chev ico-xs')}${label}</summary>
       <pre class="code-box" tabindex="0">${esc(run.text)}</pre>
     </details>
   `;
 }
 
-function timelineCard(taskId: string, section: string, header: string, body: string, text = ''): string {
+function disclosure(taskId: string, section: string, header: string, body: string, cls = 'sub-disclosure', defaultOpen = false): string {
   const key = `${taskId}:${section}`;
-  const open = uiState.expandedCards.get(key) ?? (text.length <= 480 && text.split('\n').length <= 8);
-  return `<details class="card timeline-card" data-card="${esc(key)}" ${open ? 'open' : ''}>
-    <summary class="card-head">${header}</summary>
-    <div class="card-body">${body}</div>
+  const open = uiState.expandedCards.get(key) ?? defaultOpen;
+  const chevron = ico('chevron', 'ico-chev ico-xs');
+  return `<details class="${cls}" data-card="${esc(key)}" ${open ? 'open' : ''}>
+    <summary>${cls === 'timeline-card' ? `<span class="chev-wrap">${chevron}</span>` : chevron}${header}</summary>
+    <div class="step-body">${body}</div>
   </details>`;
 }
 
-function renderRunRecord(taskId: string, run: TaskEvent, text: string, failed = false): string {
-  return timelineCard(taskId, `run:${run.id}`, `
-        <div class="row min-w-0">
-          <span class="dot ${failed ? 'dot-danger' : 'dot-muted'}"></span>
-          <span>${failed ? 'Codex CLI 执行失败' : 'Codex CLI 执行记录'}</span>
-        </div>
-        <span class="mono shrink-0">${formatClock(run.timestamp)}</span>
-      `, `
-        ${text ? `<div class="pre-block">${esc(text)}</div>` : ''}
-        ${renderExecutionLog(taskId, run)}
-      `, text);
+function isLongText(text: string): boolean {
+  return text.length > 480 || text.split('\n').length > 8;
+}
+
+function timelineCard(taskId: string, section: string, header: string, body: string, text: string): string {
+  return disclosure(taskId, section, header, body, 'timeline-card', !isLongText(text));
+}
+
+function renderPrompt(key: string, text: string): string {
+  const long = isLongText(text);
+  const expanded = uiState.expandedCards.get(key) === true;
+  return `<div class="prompt-text ${long && !expanded ? 'is-clamped' : ''}">${esc(text)}</div>
+    ${long ? `<button class="link-btn prompt-toggle" data-toggle-prompt="${esc(key)}" aria-expanded="${expanded}">${expanded ? '收起指令' : '展开指令'}</button>` : ''}`;
+}
+
+function snapshotButton(event: TaskEvent): string {
+  return `<button class="btn-ghost btn-sm" data-session-run="${esc(event.id)}">面板查看</button>`;
+}
+
+function renderRunDetails(task: BridgeTask, run?: TaskEvent): string {
+  if (!run) return '';
+  const rows: [string, string][] = [
+    ['Run ID', `${run.id.startsWith('legacy-') ? '旧记录未保存' : run.id}`],
+    ['开始', `${new Date(run.timestamp).toLocaleString()}`],
+  ];
+  if (run.sessionId) rows.push(['Codex 会话', `${run.sessionId}`]);
+  if (run.launch) {
+    const { role, resumed, model, reasoningEffort, sandbox } = run.launch;
+    rows.push(['启动', `${role === 'review' ? '审核' : '执行'} CLI · ${resumed ? '续跑' : '新会话'} · ${sandbox}`],
+      ['派发配置', `${model || 'CLI 默认模型'} · ${reasoningEffort || 'CLI 默认思考强度'}`]);
+  }
+  // 进程、验收和通知是任务上的最新状态，不能挪到早期轮次。
+  if (run.timestamp === task.startedAt) {
+    const proc = task.process;
+    if (proc) {
+      rows.push(['进程', `${proc.phase}${proc.pid ? ' · PID ' + proc.pid : ''}`]);
+      if (proc.lastEventAt) rows.push(['最近进程事件', `${new Date(proc.lastEventAt).toLocaleString()}`]);
+      if (proc.exitCode != null || proc.exitSignal) rows.push(['退出', `${[proc.exitCode != null ? 'code ' + proc.exitCode : '', proc.exitSignal].filter(Boolean).join(' · ')}`]);
+    }
+    if (task.finishedAt) rows.push(['结束', `${new Date(task.finishedAt).toLocaleString()}`]);
+    if (task.errorMessage) rows.push(['任务错误', `${task.errorMessage}`]);
+    if (task.verifyResult) {
+      const v = task.verifyResult;
+      rows.push(['验收', `${v.passed ? '通过' : '失败'} · ${v.command} · ${v.durationMs} ms${v.exitCode != null ? ' · code ' + v.exitCode : ''}`]);
+    }
+    const wake = task.desktopWake;
+    if (wake?.runId === run.id) {
+      const status = { pending: '等待发送', sent: '已发送，等待 AGY 读取', read: 'AGY 已读取', unconfirmed: '发送结果未确认', failed: '发送失败' };
+      rows.push(['完成通知', `${wake.delivery ? status[wake.delivery] : '已登记'}`], ['目标 AGY 会话', `${wake.conversationId}`]);
+    } else if (!wake) rows.push(['完成通知', '本轮未登记自动回传目标']);
+  }
+  return `<dl class="run-facts">${rows.map(([label, value]) =>
+    `<div><dt>${esc(label)}</dt><dd>${esc(value)}</dd></div>`,
+  ).join('')}</dl>`;
+}
+
+function renderRunDisclosures(task: BridgeTask, run?: TaskEvent, includeLog = true): string {
+  if (!run) return '';
+  return `<div class="disclosure-row">
+    ${disclosure(task.id, `facts:${run.id}`, '运行详情', renderRunDetails(task, run))}
+    ${includeLog ? renderExecutionLog(task.id, run) : ''}
+  </div>`;
+}
+
+function renderRunRecord(task: BridgeTask, run: TaskEvent, text: string, failed = false): string {
+  return `<section class="run-step">
+    <div class="run-step-head">
+      <span class="run-step-label"><span class="dot ${failed ? 'dot-danger' : 'dot-muted'}"></span>${failed ? 'Codex CLI 执行失败' : 'Codex CLI 执行记录'}</span>
+      <div class="run-step-actions"><time class="muted mono tabular">${formatClock(run.timestamp)}</time>${snapshotButton(run)}</div>
+    </div>
+    ${text ? timelineCard(task.id, `run:${run.id}`, '运行结果', `<pre class="pre-block">${esc(text)}</pre>`, text) : ''}
+    ${renderRunDisclosures(task, run)}
+  </section>`;
+}
+
+function renderOverview(): string {
+  const tasks = getTasks();
+  const running = tasks.filter(task => task.status === 'working');
+  const queued = tasks.filter(task => task.status === 'queued');
+  const recent = tasks.filter(task => task.status !== 'working' && task.status !== 'queued')
+    .sort((a, b) => (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt)).slice(0, 8);
+  const max = uiState.snapshot?.settings.maxConcurrent ?? 1;
+  const list = (items: BridgeTask[]) => `<div class="overview-list">${items.map(task => {
+    const sm = STATUS_META[task.status];
+    const working = task.status === 'working';
+    return `<button class="overview-row" data-select-task="${esc(task.id)}">
+      <span class="dot ${sm.dot}"></span>
+      <span class="overview-row-main">
+        <span class="overview-row-title truncate">${esc(task.title)}</span>
+        <span class="overview-row-meta">${esc(task.project)} ${ico('branch', 'ico-xs')} ${esc(task.branch)} · ${esc(task.conversationTitle)}</span>
+      </span>
+      <span class="task-item-right mono tabular" ${working ? `data-elapsed-task="${esc(task.id)}"` : ''}>${working ? formatDuration(task.elapsedMs) : sm.cn}</span>
+    </button>`;
+  }).join('')}</div>`;
+  return `<div class="thread-inner">
+    <header class="overview-head">
+      <h1 class="overview-title">正在运行</h1>
+      <span class="overview-sub tabular">运行 ${running.length} · 排队 ${queued.length} · 槽位 ${running.length}/${max}</span>
+    </header>
+    ${running.length || queued.length ? list([...running, ...queued]) : ''}
+    ${recent.length ? `<h2 class="overview-section-label">最近任务</h2>${list(recent)}` : ''}
+    ${tasks.length ? '' : `<div class="empty-box stack-sm">
+      <span>${uiState.snapshot ? '暂无任务' : '正在加载任务…'}</span>
+      ${uiState.snapshot ? '<button class="btn" data-open-settings="1">打开设置</button>' : ''}
+    </div>`}
+  </div>`;
 }
 
 function renderStage(): void {
   const task = getSelectedTask();
-  const subbar = document.getElementById('stage-subbar')!;
   const stream = document.getElementById('timeline-stream')!;
-  const focusedCard = document.activeElement?.matches('.timeline-card > summary')
-    ? document.activeElement.parentElement?.dataset.card : undefined;
+  const focusedSummary = document.activeElement?.matches('summary') && stream.contains(document.activeElement)
+    ? document.activeElement.parentElement?.dataset : undefined;
+  const focusedPrompt = stream.contains(document.activeElement) && document.activeElement instanceof HTMLElement
+    ? document.activeElement.dataset.togglePrompt : undefined;
   // Read the live DOM before replacing it, including toggles made just before a poll.
   for (const card of stream.querySelectorAll<HTMLDetailsElement>('details[data-card]')) {
     uiState.expandedCards.set(card.dataset.card!, card.open);
   }
-  const composerWrap = document.getElementById('composer-wrap')!;
+  for (const log of stream.querySelectorAll<HTMLDetailsElement>('details[data-execution-log]')) {
+    uiState.expandedLogs[log.dataset.executionLog!] = log.open;
+  }
 
+  document.getElementById('stage-dot')!.className = `dot ${task ? STATUS_META[task.status].dot : 'dot-muted'}`;
+  document.getElementById('stage-title')!.textContent = task?.title ?? '运行总览';
+  const projectCrumb = document.getElementById('stage-project-crumb')!;
+  projectCrumb.textContent = task?.project ?? '';
+  projectCrumb.classList.toggle('hidden', !task);
+  document.getElementById('stage-crumb-sep')!.classList.toggle('hidden', !task);
+  document.getElementById('composer-wrap')!.classList.toggle('hidden', !task);
   if (!task) {
-    document.getElementById('stage-dot')!.className = 'dot dot-muted';
-    document.getElementById('stage-title')!.textContent = 'Codex Bridge';
-    subbar.classList.add('hidden');
-    composerWrap.classList.add('hidden');
-
-    const bin = uiState.snapshot?.codexBinary;
-    const s = uiState.snapshot?.settings;
-    stream.innerHTML = `
-      <div class="empty-box" style="margin-top:24px">
-        <div style="font-weight:600;color:var(--text-primary);margin-bottom:6px">Codex Bridge 无人自动编排已就绪</div>
-        <div style="margin-bottom:8px">
-          本机 Codex CLI：${
-            bin?.found
-              ? `<span style="color:var(--text-success)">${esc(bin.version || '已检测到')} (${esc(bin.source)})</span>`
-              : `<span style="color:var(--text-warning)">未检测到，请点右上角「预设」配置路径</span>`
-          }
-        </div>
-        ${
-          s
-            ? `<div class="mono" style="font-size:11px;color:var(--text-secondary);margin-bottom:10px">
-                默认模型: ${esc(s.defaultModel || '跟随 config.toml')} · 思考: ${esc(s.defaultReasoningEffort || '默认')} · 权限: ${esc(s.defaultSandbox)} · 闭环: ${esc((s.delegationLoopMode ?? 'strict') === 'strict' ? '严格拦截' : s.delegationLoopMode === 'advisory' ? '软引导' : '关闭')} · 续跑: ${s.autoResumeRework !== false ? '开' : '关'} · 并发: ${s.maxConcurrent} (${s.overflowPolicy === 'queue' ? '自动排队' : '严格阻止'}) · 超时: ${s.timeoutMinutes === 0 ? '不限' : `${s.timeoutMinutes}m`}
-              </div>`
-            : ''
-        }
-        <div>Antigravity 通过 <span class="mono">dispatch_codex_task</span> 派发任务。启用桌面完成通知后，执行与验收结果会送回派发会话。</div>
-      </div>
-    `;
+    stream.innerHTML = renderOverview();
     return;
   }
 
-  subbar.classList.remove('hidden');
-  composerWrap.classList.remove('hidden');
-
   const sm = STATUS_META[task.status];
-  const isCross = Boolean(
-    uiState.currentConversationId &&
-      task.conversationId !== 'manual' &&
-      task.conversationId !== uiState.currentConversationId,
-  );
-
-  document.getElementById('stage-dot')!.className = `dot ${sm.dot}`;
-  document.getElementById('stage-title')!.textContent = task.title;
-  const pill = document.getElementById('stage-state-pill')!;
-  pill.textContent = sm.label;
-  pill.className = `pill mono ${sm.pill}`;
-  document.getElementById('stage-conv-name')!.textContent =
-    `${task.conversationTitle} (#${task.conversationId.slice(-4)})`;
-  document.getElementById('stage-cross-badge')!.classList.toggle('hidden', !isCross);
-  document.getElementById('stage-repo-branch')!.textContent = `${task.project} ⎇ ${task.branch}`;
-  document.getElementById('stage-timer')!.textContent = formatDuration(task.elapsedMs);
-
+  const isCross = uiState.currentConversationId && task.conversationId !== 'manual' && task.conversationId !== uiState.currentConversationId;
+  const taskId = esc(task.id);
   const { events, unassignedLogs } = timelineWithLogs(task);
-  const liveRun = task.status === 'working'
-    ? events.find(event => event.kind === 'run' && event.timestamp === task.startedAt)
-    : undefined;
-  const terminalButton = document.getElementById('btn-live-terminal')!;
-  terminalButton.classList.toggle('hidden', !liveRun);
-  terminalButton.dataset.runId = liveRun?.id ?? '';
-  let html = timelineCard(task.id, 'spec', `
-        <div class="row min-w-0">
-          <span style="font-weight:600" class="shrink-0">派单规格</span>
-          <span class="pill truncate">${esc(task.templateName || '自由指令')}</span>
-        </div>
-        <div class="row shrink-0">
-          ${task.model ? `<span class="pill mono">${esc(task.model)}</span>` : ''}
-          ${task.reasoningEffort ? `<span class="pill mono">${esc(task.reasoningEffort)}</span>` : ''}
-          <span class="mono" style="font-size:11px;color:var(--text-secondary)">${esc(task.sandbox)}</span>
-          ${task.status !== 'working' && task.status !== 'queued' ? `<button class="btn-ghost" data-edit-meta="${esc(task.id)}" title="编辑标题、工作目录与验收命令" style="font-size:11px">编辑</button>` : ''}
-          ${task.status !== 'working' ? `<button class="btn-ghost" data-delete-task="${esc(task.id)}" title="删除任务" style="font-size:11px">删除</button>` : ''}
-        </div>
-      `, `
-        <div class="row-between" style="flex-wrap:wrap">
-          <div style="font-size:11px;color:var(--text-secondary)" class="mono truncate" title="${esc(task.cwd)}">
-            cwd: ${esc(task.cwd)}
-          </div>
-          <span id="stage-process">${renderProcessBadge(task)}</span>
-        </div>
-        <pre class="pre-block">${esc(task.draftPrompt || '(请在下方输入固定指令)')}</pre>
-        ${
-          task.verifyCommand
-            ? `<div class="row-between" style="padding-top:6px;border-top:1px solid var(--border-secondary);font-size:12px">
-                <span style="color:var(--text-secondary)" class="shrink-0">验收命令</span>
-                <code class="mono truncate">${esc(task.verifyCommand)}</code>
-              </div>`
-            : ''
-        }
-        ${unassignedLogs ? renderExecutionLog(
-          task.id, { id: 'legacy-unassigned', kind: 'run', text: unassignedLogs, timestamp: task.createdAt },
-          '无法关联轮次的旧日志',
-        ) : ''}
-      `, task.draftPrompt);
+  let html = `<header class="thread-header">
+    <div class="thread-title-row">
+      <h1 class="thread-title">${esc(task.title)}</h1>
+      <span class="badge ${sm.badge}">${sm.cn}</span>
+      <span class="muted mono tabular" id="stage-timer">${formatDuration(task.elapsedMs)}</span>
+    </div>
+    <div class="thread-meta-row">
+      <div class="thread-meta-items">
+        <span>${esc(task.project)}</span>
+        <span class="row mono">${ico('branch', 'ico-sm')} ${esc(task.branch)}</span>
+        <span title="${esc(task.conversationId)}">${esc(task.conversationTitle)} (#${esc(task.conversationId.slice(-4))})</span>
+        ${isCross ? '<span class="badge badge-warn">非当前窗口</span>' : ''}
+        <span id="stage-process">${renderProcessBadge(task)}</span>
+      </div>
+      <div class="row shrink-0">
+        <button class="btn-ghost btn-sm" data-copy-task-id="${taskId}">复制 ID</button>
+        ${task.status !== 'working' && task.status !== 'queued' ? `<button class="btn-ghost btn-sm" data-edit-meta="${taskId}" title="编辑标题、工作目录与验收命令">编辑</button>` : ''}
+        ${task.status !== 'working' ? `<button class="btn-ghost btn-sm" data-delete-task="${taskId}">删除</button>` : ''}
+      </div>
+    </div>
+  </header>
+  <section class="prompt-block">
+    <div class="prompt-chips">
+      <span class="micro-chip">${esc(task.templateName || '自由指令')}</span>
+      <span class="micro-chip mono">${esc(task.model || 'CLI 默认模型')}</span>
+      <span class="micro-chip mono">${esc(task.reasoningEffort || 'CLI 默认思考强度')}</span>
+      <span class="micro-chip mono">${esc(task.sandbox)}</span>
+      ${task.verifyCommand ? `<span class="micro-chip mono truncate" title="${esc(task.verifyCommand)}">验收 ${esc(task.verifyCommand)}</span>` : ''}
+    </div>
+    ${renderPrompt(`${task.id}:spec`, task.draftPrompt || '请在下方输入任务指令')}
+    ${disclosure(task.id, 'spec:meta', '任务标识与目录', `
+      <dl class="run-facts">
+        <div><dt>cwd</dt><dd class="mono">${esc(task.cwd)}</dd></div>
+        <div><dt>Task ID</dt><dd class="mono">${taskId} <button class="link-btn" data-copy-task-id="${taskId}" aria-label="复制 Task ID">复制</button></dd></div>
+        <div><dt>来源会话 ID</dt><dd class="mono">${esc(task.conversationId)}</dd></div>
+        ${task.codexSessionId ? `<div><dt>Codex 会话 ID</dt><dd class="mono">${esc(task.codexSessionId)}</dd></div>` : ''}
+      </dl>
+      ${unassignedLogs ? renderExecutionLog(task.id, { id: 'legacy-unassigned', kind: 'run', text: unassignedLogs, timestamp: task.createdAt }, '无法关联轮次的旧日志') : ''}
+    `, 'prompt-meta-disclosure')}
+  </section>`;
 
   let run: TaskEvent | undefined;
   let hasCurrentResult = false;
   for (const ev of events) {
     if (ev.kind === 'spec') continue;
     if (ev.kind === 'run' || ev.kind === 'followup') {
-      if (run) html += renderRunRecord(task.id, run, '');
+      if (run) html += renderRunRecord(task, run, '');
       run = ev.kind === 'run' ? ev : undefined;
       if (ev.kind === 'run') continue;
     }
     if (ev.kind === 'followup') {
-      html += timelineCard(task.id, `event:${ev.id}`, `<span>历史返工</span><span class="mono">${formatClock(ev.timestamp)}</span>`,
-        `<pre class="pre-block">${esc(ev.text)}</pre>`, ev.text);
+      html += `<section class="run-step"><div class="prompt-block">
+        <div class="run-step-head"><span class="run-step-label">返工指令</span><time class="muted mono tabular">${formatClock(ev.timestamp)}</time></div>
+        ${renderPrompt(`${task.id}:event:${ev.id}`, ev.text)}
+      </div></section>`;
     } else if (ev.kind === 'codex') {
       const isCurrent = !task.startedAt || (run ? run.timestamp === task.startedAt : ev.timestamp >= task.startedAt);
       hasCurrentResult ||= isCurrent;
-      html += timelineCard(task.id, `event:${ev.id}`, `
-            <div class="row">
-              <span class="dot dot-ok"></span>
-              <span style="font-weight:600">Codex CLI 完成</span>
-            </div>
-            <span class="mono truncate" style="font-size:11px;color:var(--text-secondary)" title="${esc(ev.sessionId || '')}">${esc(ev.sessionId || '')} · ${formatClock(ev.timestamp)}</span>
-          `, `
-            <pre class="pre-block">${esc(ev.text)}</pre>
-            ${
-              isCurrent && task.verifyResult
-                ? `<div style="padding:6px 8px;border-radius:6px;background:var(--bg-primary);border:1px solid ${task.verifyResult.passed ? 'var(--border-success)' : 'var(--border-danger)'}" class="stack-sm">
-                    <div class="row-between" style="font-size:12px">
-                      <span style="font-weight:600;color:${task.verifyResult.passed ? 'var(--text-success)' : 'var(--text-danger)'}">${task.verifyResult.passed ? 'VERIFY PASS' : 'VERIFY FAIL'}</span>
-                      <code class="mono truncate">${esc(task.verifyResult.command)}</code>
-                    </div>
-                    ${task.verifyResult.output ? `<pre class="code-box" style="border-top:none;padding:4px 0;max-height:110px">${esc(task.verifyResult.output)}</pre>` : ''}
-                  </div>`
-                : ''
-            }
-            ${
-              isCurrent && task.files.length > 0
-                ? `<div class="row-between" style="font-size:12px">
-                    <span style="color:var(--text-secondary)">检测到 ${task.files.length} 个改动文件</span>
-                    <button class="link-btn" data-open-diff="1">在右侧检视 Diff →</button>
-                  </div>`
-                : ''
-            }
-            ${run === liveRun ? '' : renderExecutionLog(task.id, run)}
-          `, ev.text);
+      const session = ev.sessionId || run?.sessionId;
+      const verify = isCurrent ? task.verifyResult : null;
+      const reply = `<div class="md-prose">${transcriptMarkdown.render(ev.text)}</div>`;
+      html += `<section class="run-step">
+        <div class="run-step-head">
+          <span class="run-step-label"><span class="diff-mini-add row">${ico('check', 'ico-sm')}</span>Codex 完成</span>
+          <div class="run-step-actions">
+            ${session ? `<span class="muted mono" title="${esc(session)}">${esc(session.slice(0, 8))}</span>` : ''}
+            <time class="muted mono tabular">${formatClock(ev.timestamp)}</time>
+            ${snapshotButton(run ?? ev)}
+          </div>
+        </div>
+        ${isCurrent ? reply : timelineCard(task.id, `event:${ev.id}`, '回复', reply, ev.text)}
+        ${verify ? `<div class="verify-strip ${verify.passed ? '' : 'is-fail'}">
+          <div class="verify-head"><span class="verify-label">${verify.passed ? ico('check', 'ico-sm') : ico('close', 'ico-sm')}${verify.passed ? '验收通过' : '验收失败'}</span>
+            <code class="mono truncate" title="${esc(verify.command)}">${esc(verify.command)}</code></div>
+          ${verify.output ? disclosure(task.id, `verify:${ev.id}`, '验收输出', `<pre class="code-box" tabindex="0">${esc(verify.output)}</pre>`) : ''}
+        </div>` : ''}
+        ${isCurrent && task.files.length ? `<button class="diff-summary-bar" data-open-diff="1">
+          <span>${task.files.length} 个改动文件</span><span class="row">${diffStats(task.files)}${ico('arrow', 'ico-sm')}</span>
+        </button>` : ''}
+        ${renderRunDisclosures(task, run)}
+      </section>`;
       run = undefined;
     } else if (run) {
       hasCurrentResult ||= run.timestamp === task.startedAt;
-      html += renderRunRecord(task.id, run, ev.text, ev.kind === 'error');
+      html += renderRunRecord(task, run, ev.text, ev.kind === 'error');
       run = undefined;
     } else {
-      html += timelineCard(task.id, `event:${ev.id}`,
-        `<span class="row"><span class="dot ${ev.kind === 'error' ? 'dot-danger' : 'dot-muted'}"></span>${ev.kind === 'error' ? '执行错误' : '系统记录'}</span><span class="mono">${formatClock(ev.timestamp)}</span>`,
-        `<pre class="pre-block">${esc(ev.text)}</pre>`, ev.text);
+      html += `<section class="run-step">${timelineCard(task.id, `event:${ev.id}`,
+        `<span class="run-step-label"><span class="dot ${ev.kind === 'error' ? 'dot-danger' : 'dot-muted'}"></span>${ev.kind === 'error' ? '执行错误' : '系统记录'}</span><time class="muted mono tabular">${formatClock(ev.timestamp)}</time>`,
+        `<pre class="pre-block">${esc(ev.text)}</pre>`, ev.text)}</section>`;
     }
   }
 
   if (task.status === 'working' && !hasCurrentResult) {
-    html += timelineCard(task.id, `working:${task.startedAt}`, `
-            <div class="row">
-              <span class="dot dot-info"></span>
-              <span style="font-weight:600;font-size:12px">本机官方 Codex CLI 执行中...</span>
-            </div>
-          `, `
-          <span class="mono truncate" style="font-size:11px;color:var(--text-secondary)">会话 ${esc((run ? run.sessionId : task.codexSessionId) || 'starting')}</span>
-          ${run === liveRun ? '' : renderExecutionLog(task.id, run)}
-        `);
+    const liveRun = run?.timestamp === task.startedAt ? run : undefined;
+    const session = liveRun?.sessionId || task.codexSessionId;
+    if (run && !liveRun) html += renderRunRecord(task, run, '');
+    html += `<section class="run-step">
+      <div class="live-banner">
+        <div class="thread-meta-items">
+          <span class="run-step-label"><span class="dot dot-info"></span>Codex 正在执行</span>
+          <span class="muted mono" title="${esc(session)}">${session ? `会话 ${esc(session.slice(0, 8))}` : '正在建立会话'}</span>
+        </div>
+        ${liveRun ? `<div class="run-step-actions">${snapshotButton(liveRun)}<button class="btn live-action" data-live-run="${esc(liveRun.id)}" data-task-id="${taskId}" title="在独立终端中查看本轮执行">终端打开</button></div>` : ''}
+      </div>
+      ${renderRunDisclosures(task, liveRun, false)}
+    </section>`;
   } else if (run) {
-    html += renderRunRecord(task.id, run, task.errorMessage || '', task.status === 'failed');
+    html += renderRunRecord(task, run, task.errorMessage || '', task.status === 'failed');
   }
 
   if (task.status === 'queued') {
-    html += timelineCard(task.id, 'queued', `
-          <div class="row min-w-0">
-            <span class="dot dot-info"></span>
-            <span class="truncate">排队中</span>
-          </div>
-          <button class="link-btn shrink-0" data-cancel-task="${esc(task.id)}">取消排队</button>
-        `, '已进入本地等待队列，槽位释放后自动启动');
+    html += `<div class="banner row-between"><span class="row"><span class="dot dot-info"></span>排队中，槽位释放后自动启动</span>
+      <button class="link-btn shrink-0" data-cancel-task="${taskId}">取消排队</button></div>`;
   } else if (task.status === 'waiting_approval') {
-    html += `<div class="banner">草稿待派发：可直接微调参数并点击「立即派发」手动触发。Antigravity 自动编排任务会直接跳过此阶段运行。</div>`;
+    html += '<div class="banner banner-warn">草稿待确认。可调整参数后立即派发。</div>';
   }
 
   const delivery = task.desktopWake?.delivery;
   if (delivery) {
     const labels = {
       pending: '结果已就绪，等待桌面 Sidecar 回传。',
-      unconfirmed: '桌面通知尚未确认。若原会话没有收到，可在该会话中按任务 ID 审查结果。',
-      sent: '已向派发会话发送审查通知。',
-      failed: '桌面通知发送失败。请在派发会话中按任务 ID 审查结果。',
+      unconfirmed: '桌面通知尚未确认。可在原会话按任务 ID 审查结果。',
+      sent: '已发送通知，等待 AGY 读取。',
+      read: 'AGY 已读取本轮任务结果。',
+      failed: '桌面通知发送失败。可在原会话按任务 ID 审查结果。',
     };
-    html += `<div class="banner${delivery === 'failed' ? ' banner-danger' : ''}">${labels[delivery]} <span class="mono">${esc(task.id)}</span></div>`;
+    html += `<div class="delivery-note${delivery === 'failed' ? ' banner-danger' : ''}">${labels[delivery]} <span class="mono">${taskId}</span></div>`;
   }
-  stream.innerHTML = html;
-  if (focusedCard) {
-    stream.querySelector<HTMLElement>(`[data-card="${CSS.escape(focusedCard)}"] > summary`)?.focus({ preventScroll: true });
-  }
+  stream.innerHTML = `<div class="thread-inner">${html}</div>`;
+  const focus = focusedPrompt ? `[data-toggle-prompt="${CSS.escape(focusedPrompt)}"]` :
+    focusedSummary?.card ? `[data-card="${CSS.escape(focusedSummary.card)}"] > summary` :
+    focusedSummary?.executionLog ? `[data-execution-log="${CSS.escape(focusedSummary.executionLog)}"] > summary` : '';
+  if (focus) stream.querySelector<HTMLElement>(focus)?.focus({ preventScroll: true });
 }
-
 function renderComposer(): void {
   const task = getSelectedTask();
   if (!task) return;
@@ -779,6 +910,13 @@ function renderComposer(): void {
   const tSelect = document.getElementById('composer-template-select') as HTMLSelectElement;
   const suites = getSuites();
   const locked = task.status === 'working' || task.status === 'queued';
+  if (locked || uiState.editingDispatchId !== task.id) uiState.editingDispatchId = null;
+  const editing = uiState.editingDispatchId === task.id;
+  const editButton = document.getElementById('btn-edit-dispatch')!;
+  editButton.classList.toggle('hidden', locked);
+  editButton.setAttribute('aria-expanded', String(editing));
+  editButton.textContent = editing ? '收起编辑' : task.startedAt ? '编辑并重新派发' : '编辑派单';
+  document.getElementById('dispatch-editor')!.classList.toggle('hidden', !editing);
   tSelect.disabled = locked;
   tSelect.innerHTML =
     `<option value="">套用模板...</option>` +
@@ -825,12 +963,11 @@ function renderComposer(): void {
   const permBtn = document.getElementById('composer-perm-btn') as HTMLButtonElement;
   permBtn.disabled = locked;
   permBtn.textContent = task.sandbox === 'read-only' ? '只读沙箱' : '允许改文件';
-  permBtn.style.borderColor =
-    task.sandbox === 'workspace-write' ? 'var(--border-warning)' : 'var(--border-primary)';
+  permBtn.classList.toggle('is-warn', task.sandbox === 'workspace-write');
 
   const ephBtn = document.getElementById('composer-ephemeral-btn') as HTMLButtonElement;
   ephBtn.disabled = locked;
-  ephBtn.textContent = task.ephemeral ? '不存 Codex 历史' : '保存 Codex 历史';
+  ephBtn.textContent = task.ephemeral ? '临时会话' : '保存历史';
 
   const ta = document.getElementById('composer-input') as HTMLTextAreaElement;
   const pending = uiState.draftEdits.get(task.id)?.prompt;
@@ -849,6 +986,9 @@ function renderComposer(): void {
   const guard = computeGuard(task);
   const guardEl = document.getElementById('composer-guard')!;
   const btn = document.getElementById('btn-primary-action') as HTMLButtonElement;
+  const continueBtn = document.getElementById('btn-continue') as HTMLButtonElement;
+  continueBtn.classList.toggle('hidden', locked || editing || !hasResumableSession(task));
+  continueBtn.disabled = guard.blocked && !guard.canQueue;
   const handoffBtn = document.getElementById('btn-handoff')!;
   const copyReviewBtn = document.getElementById('btn-copy-review')!;
   handoffBtn.classList.toggle('hidden', task.status !== 'done' || !uiState.canSendMessage);
@@ -879,78 +1019,78 @@ function renderComposer(): void {
   } else {
     guardEl.classList.add('hidden');
     btn.disabled = false;
-    btn.textContent = task.startedAt ? '重新派发' : '立即派发';
+    btn.textContent = task.startedAt ? '开启新会话并派发' : '立即派发';
     btn.className = 'btn-primary';
   }
+  btn.classList.toggle('hidden', !!task.startedAt && !editing && !locked);
 }
 
 let lastInspectorFormHtml = '';
 
-function renderInspector(): void {
-  if (!uiState.inspectorOpen) return;
+function renderUnifiedDiff(diff: string): string {
+  if (!diff.trim()) return '<span class="diff-line">(binary or empty diff)</span>';
+  return diff.replace(/\r?\n$/, '').split(/\r?\n/).map(line => {
+    let cls = '';
+    if (/^(diff --git|index |--- |\+\+\+ )/.test(line)) cls = 'is-meta';
+    else if (line.startsWith('@@')) cls = 'is-hunk';
+    else if (line.startsWith('+') && !line.startsWith('+++')) cls = 'is-add';
+    else if (line.startsWith('-') && !line.startsWith('---')) cls = 'is-del';
+    return `<span class="diff-line ${cls}">${esc(line)}</span>`;
+  }).join('\n');
+}
 
-  (['diff', 'templates', 'settings'] as const).forEach((t) => {
-    document.getElementById(`ins-tab-${t}`)!.classList.toggle('active', uiState.inspectorTab === t);
-  });
+function renderInspector(): void {
+  const settingsOpen = !document.getElementById('settings-page')!.classList.contains('hidden');
+  if (!settingsOpen && !uiState.inspectorOpen) return;
+  const tab = settingsOpen ? 'settings' : uiState.inspectorTab;
 
   const body = document.getElementById('inspector-body')!;
   const task = getSelectedTask();
   const snap = uiState.snapshot;
   let formHtml: string;
 
-  if (uiState.inspectorTab === 'diff') {
-    lastInspectorFormHtml = '';
-    if (!task || task.files.length === 0) {
-      body.innerHTML = `<div class="empty-box">当前线程暂无文件变更。<br/>派发允许改文件的任务完成后，这里将展示真实 <span class="mono">git diff</span>。</div>`;
-      return;
-    }
-    body.innerHTML = `
-      <div class="row-between" style="font-size:12px;color:var(--text-secondary)">
-        <span>改动文件 (${task.files.length})</span>
-        <span class="mono">${esc(task.project)}</span>
+  if (tab === 'diff') {
+    formHtml = task?.files.length ? `
+      <div class="row-between overview-sub">
+        <span class="shrink-0">${task.files.length} 个改动文件</span>
+        ${diffStats(task.files)}
+        <span class="mono truncate" title="${esc(task.project)}">${esc(task.project)}</span>
       </div>
-      ${task.files
-        .map(
-          (f) => `
-        <div class="card">
-          <div class="card-head">
-            <button class="link-btn mono truncate" data-open-file="${esc(f.absPath)}" title="在侧边栏打开源文件">${esc(f.path)}</button>
-            <span class="mono shrink-0" style="font-size:11px">
-              <span style="color:var(--text-success)">+${f.additions}</span>
-              <span style="color:var(--text-danger);margin-left:4px">-${f.deletions}</span>
-            </span>
-          </div>
-          <pre class="code-box">${esc(f.diff || '(binary or empty diff)')}</pre>
-        </div>
-      `,
-        )
-        .join('')}
-    `;
-    return;
-  } else if (uiState.inspectorTab === 'templates') {
+      ${task.files.map(f => `
+        <details open class="diff-file">
+          <summary>
+            ${ico('chevron', 'ico-chev ico-xs')}
+            <button class="diff-file-path mono truncate" data-open-file="${esc(f.absPath)}" title="${esc(f.path)}">${esc(f.path)}</button>
+            ${diffStats([f])}
+          </summary>
+          <pre class="diff-code" tabindex="0">${renderUnifiedDiff(f.diff || '')}</pre>
+        </details>
+      `).join('')}
+    ` : '<div class="empty-box">当前线程暂无文件变更</div>';
+  } else if (tab === 'templates') {
     const suites = getSuites();
     const active = getActiveSuite();
     formHtml = `
       <div class="stack-sm">
         <div class="row-between">
           <span style="font-weight:600;font-size:12px">模板套装 (${suites.length})</span>
-          <button class="link-btn" data-toggle-new-suite="1">+ 新建套装</button>
+          <button class="link-btn row" data-toggle-new-suite="1">${ico('plus', 'ico-xs')}新建套装</button>
         </div>
         ${
           uiState.showNewSuite
-            ? `<div class="row">
-                <input id="new-suite-name" class="input" placeholder="套装名称..." />
+            ? `<div class="editor-panel">
+                <input id="new-suite-name" class="input" placeholder="套装名称" aria-label="套装名称" />
                 <button class="btn-primary shrink-0" data-create-suite="1">创建</button>
               </div>`
             : ''
         }
-        <div class="row" style="flex-wrap:wrap">
+        <div class="row wrap">
           ${suites
             .map(
               (s) => `
-            <div class="pill ${s.id === active?.id ? 'pill-solid-info' : ''}" style="padding:2px 8px">
-              <button data-select-suite="${esc(s.id)}" style="color:inherit">${esc(s.name)}</button>
-              ${suites.length > 1 ? `<button data-delete-suite="${esc(s.id)}" style="color:inherit;opacity:0.75;margin-left:3px">×</button>` : ''}
+            <div class="suite-chip ${s.id === active?.id ? 'active' : ''}">
+              <button class="truncate" title="${esc(s.name)}" data-select-suite="${esc(s.id)}" aria-pressed="${s.id === active?.id}">${esc(s.name)}</button>
+              ${suites.length > 1 ? `<button class="row" data-delete-suite="${esc(s.id)}" aria-label="删除套装 ${esc(s.name)}">${ico('close', 'ico-xs')}</button>` : ''}
             </div>
           `,
             )
@@ -958,14 +1098,12 @@ function renderInspector(): void {
         </div>
       </div>
 
-      <div class="divider"></div>
-
       ${
         active
           ? `
         <div class="row-between">
           <span style="font-size:12px;color:var(--text-secondary)" class="truncate">${esc(active.name)}</span>
-          <button class="btn shrink-0" data-open-tpl-editor="__new__">+ 模板</button>
+          <button class="btn shrink-0" data-open-tpl-editor="__new__">${ico('plus', 'ico-xs')}新建模板</button>
         </div>
         ${
           uiState.editingTemplateId
@@ -975,8 +1113,7 @@ function renderInspector(): void {
                     ? null
                     : active.templates.find((x) => x.id === uiState.editingTemplateId) ?? null;
                 return `
-                  <div class="card" style="border-color:var(--border-info)">
-                    <div class="card-body">
+                  <div class="editor-panel">
                       <input id="ed-tpl-name" class="input" placeholder="模板名称" value="${esc(editing?.name || '')}" />
                       <select id="ed-tpl-sandbox" class="select">
                         <option value="workspace-write" ${editing?.sandbox !== 'read-only' ? 'selected' : ''}>允许改文件 (workspace-write)</option>
@@ -1017,7 +1154,6 @@ function renderInspector(): void {
                         <button class="btn" data-close-tpl-editor="1">取消</button>
                         <button class="btn-primary" data-save-tpl="1">保存</button>
                       </div>
-                    </div>
                   </div>
                 `;
               })()
@@ -1030,20 +1166,18 @@ function renderInspector(): void {
               : active.templates
                   .map(
                     (t) => `
-              <div class="card">
-                <div class="card-body" style="gap:4px">
+              <div class="tpl-item">
                   <div class="row-between">
                     <span style="font-weight:600;font-size:12px" class="truncate">${esc(t.name)}</span>
                     <div class="row shrink-0">
                       <button class="link-btn" data-apply-tpl="${esc(t.id)}">套用</button>
-                      <button class="btn-ghost" data-open-tpl-editor="${esc(t.id)}" style="font-size:11px">改</button>
-                      <button class="btn-ghost" data-delete-tpl="${esc(t.id)}" style="font-size:11px;color:var(--text-danger)">删</button>
+                      <button class="btn-ghost btn-sm" data-open-tpl-editor="${esc(t.id)}">编辑</button>
+                      <button class="btn-ghost btn-sm" data-delete-tpl="${esc(t.id)}">删除</button>
                     </div>
                   </div>
-                  <div style="font-size:11px;color:var(--text-secondary)" class="truncate">${esc(t.prompt)}</div>
-                  ${t.model || t.reasoningEffort ? `<div class="mono truncate" style="font-size:11px;color:var(--text-info)">${esc([t.model || '默认模型', t.reasoningEffort || '默认思考'].join(' · '))}</div>` : ''}
-                  ${t.verifyCommand ? `<div class="mono truncate" style="font-size:11px;color:var(--text-tertiary)">验收: ${esc(t.verifyCommand)}</div>` : ''}
-                </div>
+                  <div class="tpl-prompt-preview">${esc(t.prompt)}</div>
+                  ${t.model || t.reasoningEffort ? `<div class="mono truncate setting-hint">${esc([t.model || '默认模型', t.reasoningEffort || '默认思考'].join(' · '))}</div>` : ''}
+                  ${t.verifyCommand ? `<div class="mono truncate setting-hint" title="${esc(t.verifyCommand)}">验收 ${esc(t.verifyCommand)}</div>` : ''}
               </div>
             `,
                   )
@@ -1064,239 +1198,167 @@ function renderInspector(): void {
       return;
     }
 
+    const switchButton = (action: string, label: string, checked: boolean) =>
+      `<button class="switch-btn" role="switch" aria-label="${label}" aria-checked="${checked}" data-${action}="1"></button>`;
+    const loopMode = s.delegationLoopMode ?? 'strict';
+    const modelOptions = Array.isArray(s.modelOptions) ? s.modelOptions : MODEL_PRESETS;
     formHtml = `
-      <div class="stack">
-        <div class="stack-sm">
-          <div style="font-weight:600;font-size:12px">无人编排预设与并发护栏</div>
-          <div style="font-size:11px;color:var(--text-secondary)">Antigravity 自动派发任务时直接沿用以下预设，无需人工二次确认。</div>
-        </div>
-
-        <div class="card">
-          <div class="card-body stack">
-            <div class="stack-sm">
-              <div style="font-weight:600;font-size:12px">委派审核闭环模式（仅限使用本插件的会话）</div>
-              <div style="font-size:11px;color:var(--text-secondary)">未调用本插件的普通对话零打扰；调用后控制 AGY 是否允许亲自改源码。</div>
-              <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:5px">
-                <button class="card" data-set-loop-mode="strict" style="text-align:left;padding:6px 7px;border-color:${(s.delegationLoopMode ?? 'strict') === 'strict' ? 'var(--border-info)' : 'var(--border-primary)'}">
-                  <div style="font-weight:600;font-size:11px">严格闭环</div>
-                  <div style="font-size:10px;color:var(--text-secondary)">拦截改源码并强制回派 Codex</div>
-                </button>
-                <button class="card" data-set-loop-mode="advisory" style="text-align:left;padding:6px 7px;border-color:${s.delegationLoopMode === 'advisory' ? 'var(--border-info)' : 'var(--border-primary)'}">
-                  <div style="font-weight:600;font-size:11px">软引导</div>
-                  <div style="font-size:10px;color:var(--text-secondary)">仅工具协议提示，不拦截</div>
-                </button>
-                <button class="card" data-set-loop-mode="off" style="text-align:left;padding:6px 7px;border-color:${s.delegationLoopMode === 'off' ? 'var(--border-info)' : 'var(--border-primary)'}">
-                  <div style="font-weight:600;font-size:11px">关闭</div>
-                  <div style="font-size:10px;color:var(--text-secondary)">纯工具模式，无闭环介入</div>
-                </button>
-              </div>
-            </div>
-
-            <div class="divider"></div>
-
-            <div class="row-between">
+      <div class="settings-container">
+        <section class="settings-group" aria-labelledby="settings-orchestration">
+          <h2 id="settings-orchestration" class="settings-group-title">编排与闭环</h2>
+          <div class="settings-panel">
+            <div class="setting-row-stack">
               <div>
-                <div style="font-weight:500;font-size:12px">返工自动续跑原会话</div>
-                <div style="font-size:11px;color:var(--text-secondary)">同 task_id 返工优先 codex exec resume，会话不可用时回退新会话</div>
+                <div class="setting-label">委派审核闭环模式</div>
+                <div class="setting-hint">仅影响使用本插件的会话</div>
               </div>
-              <button class="pill ${s.autoResumeRework !== false ? 'pill-solid-info' : ''}" data-toggle-autoresume="1">
-                ${s.autoResumeRework !== false ? '已开启' : '已关闭'}
-              </button>
-            </div>
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="card-body row-between">
-            <div>
-              <div style="font-weight:500;font-size:12px">最大同时运行 Codex 数</div>
-              <div style="font-size:11px;color:var(--text-secondary)">跨项目全局生效（1~8）</div>
-            </div>
-            <div class="row">
-              <button class="btn" data-adj-concurrent="-1">-</button>
-              <span class="mono" style="min-width:20px;text-align:center;font-weight:600">${s.maxConcurrent}</span>
-              <button class="btn" data-adj-concurrent="1">+</button>
-            </div>
-          </div>
-        </div>
-
-        <div class="stack-sm">
-          <div style="font-size:12px;font-weight:500">超出并发上限时</div>
-          <div class="grid-2">
-            <button class="card" data-set-policy="queue" style="text-align:left;padding:8px;border-color:${s.overflowPolicy === 'queue' ? 'var(--border-info)' : 'var(--border-primary)'}">
-              <div style="font-weight:600;font-size:12px">本地排队（推荐）</div>
-              <div style="font-size:11px;color:var(--text-secondary)">长任务顺位自动执行</div>
-            </button>
-            <button class="card" data-set-policy="block" style="text-align:left;padding:8px;border-color:${s.overflowPolicy === 'block' ? 'var(--border-info)' : 'var(--border-primary)'}">
-              <div style="font-weight:600;font-size:12px">严格阻止</div>
-              <div style="font-size:11px;color:var(--text-secondary)">超限直接返回拒绝</div>
-            </button>
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="card-body stack">
-            <div class="row-between" style="font-size:12px">
-              <div>
-                <div style="font-weight:500;font-size:12px">默认执行权限</div>
-                <div style="font-size:11px;color:var(--text-secondary)">AGY 未指定 sandbox 时默认沿用</div>
+              <div class="choice-grid-3" role="group" aria-label="委派审核闭环模式">
+                ${[
+                  ['strict', '严格闭环', '拦截改源码并回派 Codex'],
+                  ['advisory', '软引导', '仅提供工具协议提示'],
+                  ['off', '关闭', '仅使用工具'],
+                ].map(([mode, title, hint]) => `
+                  <button class="choice-card ${loopMode === mode ? 'selected' : ''}" data-set-loop-mode="${mode}" aria-pressed="${loopMode === mode}">
+                    <span class="choice-card-title">${title}</span><span class="choice-card-desc">${hint}</span>
+                  </button>`).join('')}
               </div>
-              <select id="set-default-sandbox" class="select" style="width:auto;padding:2px 6px">
+            </div>
+            <div class="setting-row">
+              <div><div class="setting-label">返工自动续跑原会话</div><div class="setting-hint">原会话不可用时启动新会话</div></div>
+              ${switchButton('toggle-autoresume', '返工自动续跑原会话', s.autoResumeRework !== false)}
+            </div>
+          </div>
+        </section>
+
+        <section class="settings-group" aria-labelledby="settings-guards">
+          <h2 id="settings-guards" class="settings-group-title">并发与护栏</h2>
+          <div class="settings-panel">
+            <div class="setting-row">
+              <div><div class="setting-label">最大同时运行 Codex 数</div><div class="setting-hint">跨项目全局生效（1–8）</div></div>
+              <div class="stepper mono tabular" role="group" aria-label="最大同时运行 Codex 数">
+                <button data-adj-concurrent="-1" aria-label="减少并发数" ${s.maxConcurrent <= 1 ? 'disabled' : ''}>${ico('minus', 'ico-sm')}</button>
+                <span>${s.maxConcurrent}</span>
+                <button data-adj-concurrent="1" aria-label="增加并发数" ${s.maxConcurrent >= 8 ? 'disabled' : ''}>${ico('plus', 'ico-sm')}</button>
+              </div>
+            </div>
+            <div class="setting-row-stack">
+              <div class="setting-label">超出并发上限时</div>
+              <div class="choice-grid-2" role="group" aria-label="超出并发上限时">
+                ${[
+                  ['queue', '本地排队', '槽位释放后按顺序执行'],
+                  ['block', '严格阻止', '超限时拒绝派发'],
+                ].map(([policy, title, hint]) => `
+                  <button class="choice-card ${s.overflowPolicy === policy ? 'selected' : ''}" data-set-policy="${policy}" aria-pressed="${s.overflowPolicy === policy}">
+                    <span class="choice-card-title">${title}</span><span class="choice-card-desc">${hint}</span>
+                  </button>`).join('')}
+              </div>
+            </div>
+            <div class="setting-row">
+              <div><div class="setting-label">同目录写保护锁</div><div class="setting-hint">禁止同仓库并发改文件</div></div>
+              ${switchButton('toggle-wslock', '同目录写保护锁', s.workspaceWriteLock)}
+            </div>
+            <div class="setting-row">
+              <label class="setting-label" for="set-timeout-min">单次超时上限</label>
+              <select id="set-timeout-min" class="select setting-select">
+                ${[...new Set([0, 10, 30, 60, 120, 240, s.timeoutMinutes])].sort((a, b) => a - b).map(min =>
+                  `<option value="${min}" ${s.timeoutMinutes === min ? 'selected' : ''}>${min === 0 ? '不限（推荐 /goal）' : min >= 60 && min % 60 === 0 ? `${min / 60} 小时` : `${min} 分钟`}</option>`,
+                ).join('')}
+              </select>
+            </div>
+            <div class="setting-row">
+              <span class="setting-label">本小时本地派发计数</span>
+              <div class="row"><span class="mono tabular" id="settings-hourly-count"></span><button class="link-btn" data-reset-hourly="1">重置</button></div>
+            </div>
+            <div class="setting-row">
+              <label class="setting-label" for="set-hourly-cap">每小时软上限</label>
+              <select id="set-hourly-cap" class="select setting-select">
+                ${[...new Set([0, 20, 50, 100, 200, s.hourlyCap])].sort((a, b) => a - b).map(cap =>
+                  `<option value="${cap}" ${s.hourlyCap === cap ? 'selected' : ''}>${cap === 0 ? '不限' : `${cap} 次/时`}</option>`,
+                ).join('')}
+              </select>
+            </div>
+          </div>
+        </section>
+
+        <section class="settings-group" aria-labelledby="settings-defaults">
+          <h2 id="settings-defaults" class="settings-group-title">默认执行与模型</h2>
+          <div class="settings-panel">
+            <div class="setting-row">
+              <div><label class="setting-label" for="set-default-sandbox">默认执行权限</label><div class="setting-hint">Antigravity 未指定沙箱时使用</div></div>
+              <select id="set-default-sandbox" class="select setting-select">
                 <option value="workspace-write" ${s.defaultSandbox !== 'read-only' ? 'selected' : ''}>允许改文件</option>
                 <option value="read-only" ${s.defaultSandbox === 'read-only' ? 'selected' : ''}>只读分析</option>
               </select>
             </div>
-
-            <div class="divider"></div>
-
-            <div class="row-between">
-              <div>
-                <div style="font-weight:500;font-size:12px">允许自动执行验收命令</div>
-                <div style="font-size:11px;color:var(--text-secondary)">Codex 完成后自动在宿主机跑 verify_command</div>
-              </div>
-              <button class="pill ${s.allowAutoVerify ? 'pill-solid-info' : ''}" data-toggle-autoverify="1">
-                ${s.allowAutoVerify ? '已开启' : '已关闭'}
-              </button>
+            <div class="setting-row">
+              <div><div class="setting-label">允许自动执行验收命令</div><div class="setting-hint">Codex 完成后在宿主机运行验收命令</div></div>
+              ${switchButton('toggle-autoverify', '允许自动执行验收命令', s.allowAutoVerify)}
             </div>
-
-            <div class="divider"></div>
-
-            <div class="row-between">
-              <div>
-                <div style="font-weight:500;font-size:12px">同目录写保护锁</div>
-                <div style="font-size:11px;color:var(--text-secondary)">禁止同仓库并发改文件</div>
-              </div>
-              <button class="pill ${s.workspaceWriteLock ? 'pill-solid-info' : ''}" data-toggle-wslock="1">
-                ${s.workspaceWriteLock ? '已开启' : '已关闭'}
-              </button>
+            <div class="setting-row">
+              <div><div class="setting-label">默认临时会话</div><div class="setting-hint">临时会话不会写入 Codex Desktop 历史</div></div>
+              ${switchButton('toggle-ephemeral-def', '默认临时会话', s.defaultEphemeral)}
             </div>
-
-            <div class="divider"></div>
-
-            <div class="row-between">
-              <div>
-                <div style="font-weight:500;font-size:12px">默认临时会话 (--ephemeral)</div>
-                <div style="font-size:11px;color:var(--text-secondary)">不写入 Codex Desktop 历史</div>
-              </div>
-              <button class="pill ${s.defaultEphemeral ? 'pill-solid-info' : ''}" data-toggle-ephemeral-def="1">
-                ${s.defaultEphemeral ? '开启' : '关闭'}
-              </button>
-            </div>
-
-            <div class="divider"></div>
-
-            <div class="stack-sm">
-              <div class="row-between">
-                <div style="font-weight:500;font-size:12px">可用模型列表</div>
-                <button class="link-btn" data-reset-models="1">恢复默认</button>
-              </div>
-              <div style="font-size:11px;color:var(--text-secondary)">供派发栏与模板下拉选用；留空默认模型将沿用 ~/.codex/config.toml</div>
-              <div class="row" style="flex-wrap:wrap">
-                ${(() => {
-                  const list = Array.isArray(s.modelOptions) ? s.modelOptions : [...MODEL_PRESETS];
-                  if (list.length === 0) {
-                    return `<span style="font-size:11px;color:var(--text-tertiary)">暂无自定义模型，点击下方添加</span>`;
-                  }
-                  return list
-                    .map(
-                      (m) => `
-                        <div class="pill mono" style="padding:2px 7px">
-                          <span>${esc(m)}</span>
-                          <button data-remove-model="${esc(m)}" title="移除模型" style="color:inherit;opacity:0.75;margin-left:3px">×</button>
-                        </div>
-                      `,
-                    )
-                    .join('');
-                })()}
+            <div class="setting-row-stack">
+              <div class="row-between"><span class="setting-label">可用模型列表</span><button class="link-btn" data-reset-models="1">恢复默认</button></div>
+              <div class="row wrap">
+                ${modelOptions.map(m => `<span class="model-tag mono">
+                  <span class="truncate" title="${esc(m)}">${esc(m)}</span>
+                  <button data-remove-model="${esc(m)}" aria-label="移除模型 ${esc(m)}">${ico('close', 'ico-xs')}</button>
+                </span>`).join('') || '<span class="setting-hint">暂无可选模型</span>'}
               </div>
               <div class="row">
-                <input id="set-add-model" class="input mono" placeholder="添加模型名，如 gpt-5.4..." />
+                <input id="set-add-model" class="input mono" placeholder="添加模型名" aria-label="模型名" />
                 <button class="btn shrink-0" data-add-model="1">添加</button>
               </div>
-              <div class="row-between" style="font-size:12px;margin-top:2px">
-                <span style="color:var(--text-secondary)">默认模型</span>
-                <select id="set-default-model" class="select mono" style="width:auto;max-width:155px;padding:2px 6px">
-                  <option value="" ${!(s.defaultModel || '').trim() ? 'selected' : ''}>跟随 config.toml</option>
-                  ${Array.from(
-                    new Set([
-                      ...(Array.isArray(s.modelOptions) ? s.modelOptions : MODEL_PRESETS),
-                      ...((s.defaultModel || '').trim() ? [(s.defaultModel || '').trim()] : []),
-                    ]),
-                  )
-                    .map(
-                      (m) =>
-                        `<option value="${esc(m)}" ${m === (s.defaultModel || '').trim() ? 'selected' : ''}>${esc(m)}</option>`,
-                    )
-                    .join('')}
-                </select>
-              </div>
-              <div class="row-between" style="font-size:12px">
-                <span style="color:var(--text-secondary)">默认思考强度</span>
-                <select id="set-default-effort" class="select mono" style="width:auto;padding:2px 6px">
-                  ${REASONING_EFFORT_OPTIONS.map(
-                    (opt) =>
-                      `<option value="${esc(opt.value)}" ${opt.value === normalizeReasoningEffort(s.defaultReasoningEffort) ? 'selected' : ''}>${esc(opt.value ? opt.label : '跟随 config.toml')}</option>`,
-                  ).join('')}
-                </select>
+              <div class="role-defaults-grid">
+                ${(['execute', 'review'] as const).map(role => {
+                  const model = (role === 'review' ? s.reviewDefaultModel : s.defaultModel) || '';
+                  const effort = role === 'review' ? s.reviewDefaultReasoningEffort : s.defaultReasoningEffort;
+                  return `<div class="role-default-box" role="group" aria-labelledby="set-${role}-heading">
+                    <div id="set-${role}-heading" class="role-default-title">${role === 'review' ? '审核 CLI 默认' : '执行 CLI 默认'}</div>
+                    <div class="row-between wrap">
+                      <label for="set-${role}-model">默认模型</label>
+                      <select id="set-${role}-model" class="select mono setting-select">
+                        <option value="">跟随 config.toml</option>
+                        ${[...new Set([...modelOptions, ...(model ? [model] : [])])].map(m =>
+                          `<option value="${esc(m)}" ${m === model ? 'selected' : ''}>${esc(m)}</option>`,
+                        ).join('')}
+                      </select>
+                    </div>
+                    <div class="row-between wrap">
+                      <label for="set-${role}-effort">默认思考强度</label>
+                      <select id="set-${role}-effort" class="select mono setting-select">
+                        ${REASONING_EFFORT_OPTIONS.map(opt =>
+                          `<option value="${esc(opt.value)}" ${opt.value === normalizeReasoningEffort(effort) ? 'selected' : ''}>${esc(opt.value ? opt.label : '跟随 config.toml')}</option>`,
+                        ).join('')}
+                      </select>
+                    </div>
+                  </div>`;
+                }).join('')}
               </div>
             </div>
+          </div>
+        </section>
 
-            <div class="divider"></div>
-
-            <div class="row-between" style="font-size:12px">
-              <span style="color:var(--text-secondary)">单次超时上限</span>
-              <select id="set-timeout-min" class="select" style="width:auto;padding:2px 6px">
-                ${[0, 10, 30, 60, 120, 240]
-                  .concat([0, 10, 30, 60, 120, 240].includes(s.timeoutMinutes) ? [] : [s.timeoutMinutes])
-                  .sort((a, b) => a - b)
-                  .map(
-                    (min) =>
-                      `<option value="${min}" ${s.timeoutMinutes === min ? 'selected' : ''}>${min === 0 ? '不限（推荐 /goal）' : min >= 60 && min % 60 === 0 ? `${min / 60} 小时` : `${min} 分钟`}</option>`,
-                  )
-                  .join('')}
-              </select>
+        <section class="settings-group" aria-labelledby="settings-cli">
+          <h2 id="settings-cli" class="settings-group-title">本地 Codex CLI</h2>
+          <div class="settings-panel">
+            <div class="setting-row">
+              <div class="stack-sm min-w-0">
+                <span class="row"><span class="dot ${bin.found ? 'dot-ok' : 'dot-danger'}"></span>${bin.found ? `已就绪 · ${esc(bin.version || 'codex')} (${esc(bin.source)})` : '未检测到本地 Codex CLI'}</span>
+                ${bin.path ? `<code class="mono truncate setting-hint" title="${esc(bin.path)}">${esc(bin.path)}</code>` : ''}
+              </div>
+              <button class="link-btn shrink-0" data-detect-codex="1">重新探测</button>
             </div>
-
-            <div class="row-between" style="font-size:12px">
-              <span style="color:var(--text-secondary)">本小时本地派发计数</span>
+            <div class="setting-row-stack">
+              <label class="setting-label" for="set-codex-path">可执行文件路径</label>
               <div class="row">
-                <span class="mono" id="settings-hourly-count"></span>
-                <button class="link-btn" data-reset-hourly="1">重置</button>
+                <input id="set-codex-path" class="input mono" placeholder="留空自动探测，或输入绝对路径" value="${esc(s.codexPath)}" />
+                <button class="btn shrink-0" data-save-codex-path="1">保存</button>
               </div>
             </div>
-
-            <div class="row-between" style="font-size:12px">
-              <span style="color:var(--text-secondary)">每小时软上限</span>
-              <select id="set-hourly-cap" class="select" style="width:auto;padding:2px 6px">
-                ${[0, 20, 50, 100, 200]
-                  .concat([0, 20, 50, 100, 200].includes(s.hourlyCap) ? [] : [s.hourlyCap])
-                  .sort((a, b) => a - b)
-                  .map(
-                    (cap) =>
-                      `<option value="${cap}" ${s.hourlyCap === cap ? 'selected' : ''}>${cap === 0 ? '不限' : `${cap} 次/时`}</option>`,
-                  )
-                  .join('')}
-              </select>
-            </div>
           </div>
-        </div>
-
-        <div class="card">
-          <div class="card-body stack-sm">
-            <div class="row-between">
-              <span style="font-weight:600;font-size:12px">本地官方 Codex CLI</span>
-              <button class="link-btn" data-detect-codex="1">重新探测</button>
-            </div>
-            <div style="font-size:11px;color:${bin.found ? 'var(--text-success)' : 'var(--text-danger)'}">
-              ${bin.found ? `已就绪 · ${esc(bin.version || 'codex')} (${esc(bin.source)})` : '未检测到本地 codex 可执行文件'}
-            </div>
-            ${bin.path ? `<div class="mono truncate" style="font-size:11px;color:var(--text-secondary)" title="${esc(bin.path)}">${esc(bin.path)}</div>` : ''}
-            <div class="row" style="margin-top:4px">
-              <input id="set-codex-path" class="input mono" placeholder="留空自动探测，或填绝对路径..." value="${esc(s.codexPath)}" />
-              <button class="btn shrink-0" data-save-codex-path="1">保存</button>
-            </div>
-          </div>
-        </div>
+        </section>
       </div>
     `;
   }
@@ -1343,14 +1405,10 @@ function openTaskFormDialog(opts: {
   title?: string;
   cwd?: string;
   verifyCommand?: string;
-  sandbox?: SandboxMode;
-  showSandbox?: boolean;
-}): Promise<{ title: string; cwd: string; verifyCommand: string; sandbox: SandboxMode } | null> {
+}): Promise<{ title: string; cwd: string; verifyCommand: string } | null> {
   return new Promise((resolve) => {
     const dialog = document.createElement('dialog');
     dialog.className = 'form-dialog';
-    const defaultSb: SandboxMode =
-      opts.sandbox ?? uiState.snapshot?.settings.defaultSandbox ?? 'workspace-write';
     dialog.innerHTML = `
       <div class="stack">
         <div style="font-weight:600;font-size:13px">${esc(opts.heading)}</div>
@@ -1362,17 +1420,6 @@ function openTaskFormDialog(opts: {
           <label>项目绝对路径 (cwd)</label>
           <input class="input mono" data-f-cwd="1" placeholder="例如 E:\\codespace\\my-app" value="${esc(opts.cwd ?? '')}" />
         </div>
-        ${
-          opts.showSandbox
-            ? `<div>
-                <label>执行权限</label>
-                <select class="select" data-f-sandbox="1">
-                  <option value="workspace-write" ${defaultSb === 'workspace-write' ? 'selected' : ''}>允许改文件 (workspace-write)</option>
-                  <option value="read-only" ${defaultSb === 'read-only' ? 'selected' : ''}>只读分析 (read-only)</option>
-                </select>
-              </div>`
-            : ''
-        }
         <div>
           <label>验收命令（可选，Codex 完成后在宿主机自动运行）</label>
           <input class="input mono" data-f-verify="1" placeholder="例如 npm test" value="${esc(opts.verifyCommand ?? '')}" />
@@ -1383,7 +1430,7 @@ function openTaskFormDialog(opts: {
         </div>
       </div>
     `;
-    const cleanup = (value: { title: string; cwd: string; verifyCommand: string; sandbox: SandboxMode } | null) => {
+    const cleanup = (value: { title: string; cwd: string; verifyCommand: string } | null) => {
       dialog.remove();
       resolve(value);
     };
@@ -1395,11 +1442,8 @@ function openTaskFormDialog(opts: {
       }
       const titleVal = (dialog.querySelector('[data-f-title]') as HTMLInputElement).value.trim();
       const verifyVal = (dialog.querySelector('[data-f-verify]') as HTMLInputElement).value.trim();
-      const sbEl = dialog.querySelector('[data-f-sandbox]') as HTMLSelectElement | null;
-      const sbVal: SandboxMode =
-        sbEl?.value === 'read-only' ? 'read-only' : sbEl?.value === 'workspace-write' ? 'workspace-write' : defaultSb;
       dialog.close('ok');
-      cleanup({ title: titleVal, cwd: cwdVal, verifyCommand: verifyVal, sandbox: sbVal });
+      cleanup({ title: titleVal, cwd: cwdVal, verifyCommand: verifyVal });
     };
     dialog.querySelector('[data-f-cancel]')!.addEventListener('click', () => {
       dialog.close('cancel');
@@ -1417,6 +1461,7 @@ function openTaskFormDialog(opts: {
 }
 
 function wireEvents(): void {
+  document.getElementById('settings-back')!.addEventListener('click', leaveSettings);
   document.getElementById('drawer-backdrop')!.addEventListener('click', closeOverlays);
   document.getElementById('btn-toggle-left')!.addEventListener('click', toggleLeft);
   document.getElementById('btn-close-left')!.addEventListener('click', toggleLeft);
@@ -1431,18 +1476,6 @@ function wireEvents(): void {
     showToast('已同步最新状态');
   });
 
-  const terminalButton = document.getElementById('btn-live-terminal') as HTMLButtonElement;
-  terminalButton.addEventListener('click', async () => {
-    const task = getSelectedTask();
-    if (!task || !terminalButton.dataset.runId) return;
-    terminalButton.disabled = true;
-    try {
-      await callAppTool('app_open_live_terminal', { task_id: task.id, run_id: terminalButton.dataset.runId });
-    } finally {
-      terminalButton.disabled = false;
-    }
-  });
-
   document.getElementById('slot-pill-left')!.addEventListener('click', () => openInspector('settings'));
   document.getElementById('slot-pill-top')!.addEventListener('click', () => openInspector('settings'));
   document.getElementById('btn-left-settings')!.addEventListener('click', () => openInspector('settings'));
@@ -1451,35 +1484,13 @@ function wireEvents(): void {
 
   document.getElementById('btn-ins-diff')!.addEventListener('click', () => openInspector('diff', true));
   document.getElementById('btn-ins-templates')!.addEventListener('click', () => openInspector('templates', true));
-  document.getElementById('btn-ins-settings')!.addEventListener('click', () => openInspector('settings', true));
+  document.getElementById('btn-ins-settings')!.addEventListener('click', () => openInspector('settings'));
   document.getElementById('ins-tab-diff')!.addEventListener('click', () => openInspector('diff'));
   document.getElementById('ins-tab-templates')!.addEventListener('click', () => openInspector('templates'));
-  document.getElementById('ins-tab-settings')!.addEventListener('click', () => openInspector('settings'));
 
   document.getElementById('search-input')!.addEventListener('input', (e) => {
     uiState.searchQuery = (e.target as HTMLInputElement).value;
     renderOrcaTree();
-  });
-
-  document.getElementById('btn-new-manual')!.addEventListener('click', async () => {
-    const existingCwd = getSelectedTask()?.cwd || '';
-    const form = await openTaskFormDialog({
-      heading: '手动新建 Codex 任务',
-      submitLabel: '创建',
-      title: '新建 Codex 任务',
-      cwd: existingCwd,
-      showSandbox: true,
-    });
-    if (!form) return;
-    await callAppTool('app_create_draft', {
-      cwd: form.cwd,
-      title: form.title || '新建 Codex 任务',
-      prompt: '',
-      verify_command: form.verifyCommand,
-      conversation_id: uiState.currentConversationId || 'manual',
-      conversation_title: uiState.currentConversationTitle || '手动创建',
-      sandbox: form.sandbox,
-    });
   });
 
   // Composer controls
@@ -1568,15 +1579,15 @@ function wireEvents(): void {
     uiState.draftEdits.set(task.id, { prompt: val, timer });
   });
 
-  document.getElementById('btn-primary-action')!.addEventListener('click', async () => {
+  async function runPanelAction(continueOnly: boolean) {
     const task = getSelectedTask();
     if (!task) return;
     if (task.status === 'working' || task.status === 'queued') {
-      await callAppTool('app_cancel_task', { task_id: task.id });
+      if (!continueOnly) await callAppTool('app_cancel_task', { task_id: task.id });
       return;
     }
     const prompt = (document.getElementById('composer-input') as HTMLTextAreaElement).value;
-    if (!prompt.trim()) {
+    if (!continueOnly && !prompt.trim()) {
       showToast('指令内容不能为空');
       return;
     }
@@ -1600,12 +1611,25 @@ function wireEvents(): void {
       dialog.remove();
       if (decision !== 'approve' || getSelectedTask()?.id !== task.id) return;
     }
+    if (continueOnly) {
+      await callAppTool('app_dispatch_approved_task', { task_id: task.id, ...approval, continue_only: true });
+      return;
+    }
     const edit = uiState.draftEdits.get(task.id);
     clearTimeout(edit?.timer);
     const result = await callAppTool('app_dispatch_approved_task', { task_id: task.id, ...approval, draft_prompt: prompt });
     const saved = result?.snapshot?.tasks.some((updated) => updated.id === task.id && updated.draftPrompt === prompt);
     if (edit && edit === uiState.draftEdits.get(task.id) && saved) discardDraftEdit(task.id);
+  }
+  document.getElementById('btn-primary-action')!.addEventListener('click', () => runPanelAction(false));
+  document.getElementById('btn-edit-dispatch')!.addEventListener('click', () => {
+    const task = getSelectedTask();
+    if (!task) return;
+    uiState.editingDispatchId = uiState.editingDispatchId === task.id ? null : task.id;
+    renderComposer();
+    if (uiState.editingDispatchId) document.getElementById('composer-input')!.focus();
   });
+  document.getElementById('btn-continue')!.addEventListener('click', () => runPanelAction(true));
 
   document.getElementById('btn-copy-review')!.addEventListener('click', async () => {
     const task = getSelectedTask();
@@ -1649,7 +1673,7 @@ function wireEvents(): void {
   });
 
   // Delegated click handlers for dynamic trees, stream, and inspector
-  document.getElementById('orca-tree')!.addEventListener('click', async (e) => {
+  function handleTreeClick(e: Event) {
     const target = (e.target as HTMLElement).closest('button');
     if (!target) return;
     if (target.dataset.selectTask) {
@@ -1658,19 +1682,12 @@ function wireEvents(): void {
       renderAll();
     } else if (target.dataset.toggleProj) {
       const p = target.dataset.toggleProj;
-      uiState.collapsedProjects[p] = !uiState.collapsedProjects[p];
+      if (uiState.collapsedProjects.has(p)) uiState.collapsedProjects.delete(p);
+      else uiState.collapsedProjects.add(p);
       renderOrcaTree();
-    } else if (target.dataset.addProjCwd) {
-      await callAppTool('app_create_draft', {
-        cwd: target.dataset.addProjCwd,
-        title: '新建固定任务草稿',
-        prompt: '',
-        conversation_id: uiState.currentConversationId || 'manual',
-        conversation_title: uiState.currentConversationTitle || '手动创建',
-        sandbox: 'read-only',
-      });
     }
-  });
+  }
+  document.getElementById('orca-tree')!.addEventListener('click', handleTreeClick);
 
   const timeline = document.getElementById('timeline-stream')!;
   timeline.addEventListener('toggle', (e) => {
@@ -1679,10 +1696,90 @@ function wireEvents(): void {
       uiState.expandedLogs[details.dataset.executionLog] = details.open;
     }
   }, true);
+  document.getElementById('btn-overview')!.addEventListener('click', () => {
+    uiState.selectedTaskId = null;
+    uiState.pendingFocusTaskId = null;
+    if (uiState.viewportMode === 'narrow') uiState.leftOpen = false;
+    renderAll();
+  });
+  let snapshotRequest = 0;
+  let snapshotRunId = '';
+  document.getElementById('session-back')!.addEventListener('click', () => {
+    snapshotRequest++;
+    document.getElementById('session-page')!.classList.add('hidden');
+    document.getElementById('app-shell')!.classList.remove('session-open');
+    document.getElementById('session-content')!.replaceChildren();
+    (timeline.querySelector<HTMLButtonElement>(`[data-session-run="${CSS.escape(snapshotRunId)}"]`) ??
+      document.getElementById('stage-title'))?.focus();
+  });
   timeline.addEventListener('click', async (e) => {
     const target = (e.target as HTMLElement).closest('button');
     if (!target) return;
-    if (target.dataset.openDiff) {
+    if (target.dataset.sessionRun) {
+      e.preventDefault();
+      const task = getSelectedTask();
+      if (!task) return;
+      const run = timelineWithLogs(task).events.find(event =>
+        (event.kind === 'run' || event.kind === 'codex') && event.id === target.dataset.sessionRun,
+      );
+      if (!run) return;
+      snapshotRunId = run.id;
+      const request = ++snapshotRequest;
+      const content = document.getElementById('session-content')!;
+      document.getElementById('session-title')!.textContent = task.title;
+      document.getElementById('app-shell')!.classList.add('session-open');
+      document.getElementById('session-page')!.classList.remove('hidden');
+      document.getElementById('session-back')!.focus();
+      document.getElementById('session-scroll')!.scrollTop = 0;
+      content.textContent = '正在读取会话…';
+      const capturedAt = new Date().toLocaleTimeString();
+      const fallback = run.text;
+      const result = run.kind !== 'run' || run.id.startsWith('legacy-') ? null :
+        await callAppTool('app_session_snapshot', { task_id: task.id, run_id: run.id }, true);
+      if (request !== snapshotRequest) return;
+      const session = result?.session;
+      const heading = session ? `会话快照 · ${capturedAt}${session.truncated ? ' · 仅最近 2 MiB' : ''}` :
+        `未取得本地会话 · ${run.kind === 'run' ? '本轮 Bridge 日志' : '本轮 Codex 回复'} · ${capturedAt}`;
+      content.innerHTML = `<small class="session-meta">${esc(heading)}</small>` + (session ? session.entries.map(entry => {
+        if (entry.kind === 'output') return `<details class="sub-disclosure"><summary>${ico('chevron', 'ico-chev ico-xs')}命令输出</summary><pre class="cmd-block" tabindex="0">${esc(entry.text)}</pre></details>`;
+        if (entry.kind === 'command') return `<pre class="cmd-block" tabindex="0">$ ${esc(entry.text)}</pre>`;
+        return `<section class="${entry.kind === 'user' ? 'user-turn' : 'assistant-turn'}">
+          <strong class="turn-role">${entry.kind === 'user' ? '用户' : 'Codex'}</strong>
+          <div class="md-prose">${transcriptMarkdown.render(entry.text)}</div>
+        </section>`;
+      }).join('') : run.kind === 'codex' ? `<div class="md-prose">${transcriptMarkdown.render(fallback)}</div>` :
+        `<pre class="cmd-block" tabindex="0">${esc(fallback || '本轮暂无日志')}</pre>`);
+      return;
+    }
+    if (target.dataset.liveRun) {
+      e.preventDefault();
+      target.disabled = true;
+      try {
+        await callAppTool('app_open_live_terminal', { task_id: target.dataset.taskId, run_id: target.dataset.liveRun });
+      } finally {
+        target.disabled = false;
+      }
+      return;
+    }
+    if (target.dataset.selectTask) {
+      handleTreeClick(e);
+    } else if (target.dataset.openSettings) {
+      openInspector('settings');
+    } else if (target.dataset.togglePrompt) {
+      const key = target.dataset.togglePrompt;
+      const expanded = uiState.expandedCards.get(key) !== true;
+      uiState.expandedCards.set(key, expanded);
+      target.previousElementSibling?.classList.toggle('is-clamped', !expanded);
+      target.setAttribute('aria-expanded', String(expanded));
+      target.textContent = expanded ? '收起指令' : '展开指令';
+    } else if (target.dataset.copyTaskId) {
+      try {
+        await navigator.clipboard.writeText(target.dataset.copyTaskId);
+        showToast('已复制 Task ID');
+      } catch {
+        showToast('请选中 Task ID 手动复制');
+      }
+    } else if (target.dataset.openDiff) {
       openInspector('diff');
     } else if (target.dataset.cancelTask) {
       await callAppTool('app_cancel_task', { task_id: target.dataset.cancelTask });
@@ -1714,6 +1811,7 @@ function wireEvents(): void {
     if (!target) return;
 
     if (target.dataset.openFile) {
+      e.preventDefault();
       await openWorkspaceFile(target.dataset.openFile);
       return;
     }
@@ -1901,6 +1999,7 @@ function wireEvents(): void {
       if ((curSettings.defaultModel || '').trim() === targetModel) {
         patch.defaultModel = '';
       }
+      if (curSettings.reviewDefaultModel === targetModel) patch.reviewDefaultModel = '';
       await callAppTool('app_save_settings', { settings: patch });
       showToast(`已移除模型「${targetModel}」`);
     } else if (target.dataset.resetModels) {
@@ -1937,20 +2036,22 @@ function wireEvents(): void {
       await callAppTool('app_save_settings', {
         settings: { hourlyCap: Number(el.value) },
       });
-    } else if (el.id === 'set-default-model') {
+    } else if (el.id === 'set-execute-model' || el.id === 'set-review-model') {
+      const key = el.id === 'set-review-model' ? 'reviewDefaultModel' : 'defaultModel';
       const m = el.value.trim();
       const res = await callAppTool('app_save_settings', {
-        settings: { defaultModel: m },
+        settings: { [key]: m },
       });
-      if (res && (res.snapshot?.settings.defaultModel || '') !== m) {
+      if (res && (res.snapshot?.settings[key] || '') !== m) {
         showToast('后台 MCP 服务仍为旧版本，请在 MCP Servers 设置中重启 codex_bridge');
       }
-    } else if (el.id === 'set-default-effort') {
+    } else if (el.id === 'set-execute-effort' || el.id === 'set-review-effort') {
+      const key = el.id === 'set-review-effort' ? 'reviewDefaultReasoningEffort' : 'defaultReasoningEffort';
       const eff = normalizeReasoningEffort(el.value);
       const res = await callAppTool('app_save_settings', {
-        settings: { defaultReasoningEffort: eff },
+        settings: { [key]: eff },
       });
-      if (res && normalizeReasoningEffort(res.snapshot?.settings.defaultReasoningEffort) !== eff) {
+      if (res && normalizeReasoningEffort(res.snapshot?.settings[key]) !== eff) {
         showToast('后台 MCP 服务仍为旧版本，请在 MCP Servers 设置中重启 codex_bridge');
       }
     }
@@ -1973,12 +2074,13 @@ async function init(): Promise<void> {
   wireEvents();
 
   const ro = new ResizeObserver(() => {
-    syncViewport(false);
-    renderConcurrencyPills();
+    const changed = syncViewport();
     renderTopButtons();
+    if (changed) renderInspector();
   });
   ro.observe(document.getElementById('app-shell')!);
   syncViewport(true);
+  renderAll();
 
   await app.connect();
   const ctx = app.getHostContext();

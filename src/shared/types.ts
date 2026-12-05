@@ -14,7 +14,7 @@ export type OverflowPolicy = 'block' | 'queue';
 
 export type DelegationLoopMode = 'strict' | 'advisory' | 'off';
 
-export type DesktopDelivery = 'pending' | 'unconfirmed' | 'sent' | 'failed';
+export type DesktopDelivery = 'pending' | 'unconfirmed' | 'sent' | 'read' | 'failed';
 
 export interface SessionRunMeta {
   cwd: string;
@@ -57,12 +57,24 @@ export interface VerifyResult {
   durationMs: number;
 }
 
+export interface SessionEntry {
+  kind: 'user' | 'assistant' | 'command' | 'output';
+  text: string;
+}
+
 export interface TaskEvent {
   id: string;
   kind: 'spec' | 'followup' | 'run' | 'codex' | 'error' | 'system';
   timestamp: string;
   text: string;
   sessionId?: string;
+  launch?: {
+    role: 'execute' | 'review';
+    model: string;
+    reasoningEffort: ReasoningEffort;
+    sandbox: SandboxMode;
+    resumed: boolean;
+  };
 }
 
 export interface BridgeTask {
@@ -72,6 +84,7 @@ export interface BridgeTask {
   project: string;
   cwd: string;
   branch: string;
+  cliRole?: 'execute' | 'review';
   templateId: string;
   templateName: string;
   title: string;
@@ -122,6 +135,7 @@ export interface TemplateSuite {
 }
 
 export interface BridgeSettings {
+  rolePresetsInitialized?: boolean;
   maxConcurrent: number;
   overflowPolicy: OverflowPolicy;
   workspaceWriteLock: boolean;
@@ -133,6 +147,8 @@ export interface BridgeSettings {
   delegationLoopMode: DelegationLoopMode;
   autoResumeRework: boolean;
   modelOptions: string[];
+  reviewDefaultModel: string;
+  reviewDefaultReasoningEffort: ReasoningEffort;
   defaultModel: string;
   defaultReasoningEffort: ReasoningEffort;
   codexPath: string;

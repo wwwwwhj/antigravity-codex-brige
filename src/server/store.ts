@@ -11,6 +11,8 @@ import type {
 import {
   DEFAULT_SETTINGS,
   DEFAULT_SUITES,
+  ROLE_SUITE,
+  DEFAULT_REVIEW_PROMPT,
   normalizeDelegationLoopMode,
   normalizeModelOptions,
   normalizeReasoningEffort,
@@ -147,12 +149,26 @@ export class BridgeStore {
           ? loadedSettings.autoResumeRework
           : DEFAULT_SETTINGS.autoResumeRework,
       modelOptions: normalizeModelOptions(loadedSettings.modelOptions),
+      reviewDefaultModel: typeof (loadedSettings.reviewDefaultModel ?? loadedSettings.defaultModel) === 'string'
+        ? (loadedSettings.reviewDefaultModel ?? loadedSettings.defaultModel ?? '').trim() : '',
+      reviewDefaultReasoningEffort: normalizeReasoningEffort(loadedSettings.reviewDefaultReasoningEffort ?? loadedSettings.defaultReasoningEffort),
       defaultModel:
         typeof loadedSettings.defaultModel === 'string' ? loadedSettings.defaultModel.trim() : '',
       defaultReasoningEffort: normalizeReasoningEffort(loadedSettings.defaultReasoningEffort),
     };
 
     this.suites = readJson(this.templatesPath, DEFAULT_SUITES);
+    // 仅为旧配置补一次，用户随后删除套装时应保留其选择。
+    if (!loadedSettings.rolePresetsInitialized && !this.suites.some(suite => suite.id === ROLE_SUITE.id)) {
+      this.suites = [structuredClone(ROLE_SUITE), ...this.suites];
+    }
+    const review = this.suites.find(suite => suite.id === ROLE_SUITE.id)
+      ?.templates.find(template => template.id === 'codex-review');
+    // 只更新旧版内置文案，保留用户编辑过的提示词和模型配置。
+    if (review?.prompt === '只读审核指定改动。对照需求检查正确性、回归风险和测试覆盖，按严重程度列出问题、位置和依据。未发现问题时说明检查范围。') {
+      review.prompt = DEFAULT_REVIEW_PROMPT;
+    }
+    this.settings.rolePresetsInitialized = true;
 
     this.hourlyCounter = readJson<HourlyCounterState>(this.hourlyPath, {
       windowStartIso: new Date().toISOString(),
@@ -350,6 +366,8 @@ export class BridgeStore {
         ? next.autoResumeRework
         : DEFAULT_SETTINGS.autoResumeRework;
     next.modelOptions = normalizeModelOptions(next.modelOptions, this.settings.modelOptions);
+    next.reviewDefaultModel = typeof next.reviewDefaultModel === 'string' ? next.reviewDefaultModel.trim() : '';
+    next.reviewDefaultReasoningEffort = normalizeReasoningEffort(next.reviewDefaultReasoningEffort);
     next.defaultModel = typeof next.defaultModel === 'string' ? next.defaultModel.trim() : '';
     next.defaultReasoningEffort = normalizeReasoningEffort(next.defaultReasoningEffort);
     next.codexPath = typeof next.codexPath === 'string' ? next.codexPath.trim() : '';

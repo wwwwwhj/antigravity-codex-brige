@@ -17,6 +17,8 @@ Use this skill whenever the user invokes Codex Bridge or asks Antigravity to del
 
 ## High-Efficiency Delegation Rules
 
+After every two completed tool calls, give the user a one- or two-sentence progress update naming the remaining acceptance criterion and the next check that could resolve it. Once all criteria are satisfied, deliver the result. Use the final answer if finished. If two consecutive pairs add no evidence, stop repeating the same investigation and report the blocker. Follow an outstanding wait or desktop handoff as directed; never poll just to produce an update.
+
 1. **Light reconnaissance only — do NOT over-read the codebase before dispatching**:
    - Read only what you need to design the plan and write unambiguous task contracts (directory layout, key types/interfaces, entrypoints).
    - Let Codex read full implementation files in its own session instead of filling Antigravity's context window first.
@@ -25,7 +27,7 @@ Use this skill whenever the user invokes Codex Bridge or asks Antigravity to del
    - Each initial `dispatch_codex_task` prompt must state:
      - Concrete goal and target files / directories
      - Invariants & constraints (what NOT to change)
-     - Expected acceptance check (`verify_command` when `allowAutoVerify` is true) and concise summary format
+     - Observable acceptance criteria tied to the requested outcome, their expected results, and a focused check (`verify_command` when `allowAutoVerify` is true) and concise summary format
 3. **Respect panel presets**:
    - Call `list_codex_presets` once at the start of a workflow to read `defaultModel`, `defaultReasoningEffort`, `defaultSandbox`, `delegationLoopMode`, `autoResumeRework`, `maxConcurrent`, `overflowPolicy`, `timeoutMinutes`, `allowAutoVerify`, and available `template_id` presets.
    - Omit `model`, `reasoning_effort`, `sandbox`, or `ephemeral` unless a subtask specifically needs an override.
@@ -49,7 +51,8 @@ Call `list_codex_presets` once to inspect active presets, templates, and slot ca
 ### Step 2: Dispatch directly (no manual confirmation gate)
 Call `dispatch_codex_task` with:
 - `title`, `cwd`, `prompt`, `conversation_id`, `conversation_title`
-- `template_id` (optional): inherit template rules, sandbox, model, and verify command
+- Set `cli_role` to `review` for requirements or code review and `execute` for implementation or fixes. This selects the corresponding panel model and reasoning defaults even with a custom template. Omit model and reasoning overrides unless requested.
+- Select `template_id` from the current presets according to the requested outcome. Prefer an explicitly requested or more specific matching template. For implementation, fixes, and rework choose `codex-execute`; for requirements review or code review choose `codex-review`. For requirements review, include the requirements text or document path. Return findings and open questions for a review-only request. If implementation is also requested, complete requirements review first and resolve blocking questions before dispatching execution. Review completed code in a separate task when requested. Leave model, reasoning effort and sandbox unset to inherit the selected template. If a preset was removed, use another matching template or the panel defaults.
 - `sandbox` (optional): omit to inherit panel default, or pass `"read-only"` / `"workspace-write"`
 - `verify_command` (optional): e.g. `"npm test"` or `"pytest -q"`
 - `wait_seconds` (optional): omit or set `0` (default) to enable desktop completion notifications (`nextAction: "end_turn"`) or asynchronous wait fallback. Only pass a positive value (`60`–`120`) if you explicitly want inline blocking instead of desktop notification handoff.
@@ -70,8 +73,8 @@ For `nextAction: "wait"`:
 ### Step 4: Review rigorously & loop rework back to Codex
 When a task finishes (`done` or `failed`):
 1. Call `get_codex_task(task_id="<id>", include_logs=false)` once to review the Codex summary, `verifyResult`, and diff previews. Fetch logs only to diagnose a failure. Diff previews are limited to eight files and `max_diff_chars` per file; inspect remaining changes read-only when needed for a complete review.
-2. **If ANY issue, regression, missing edge case, or failed verification is found**:
+2. **Request implementation rework only for an evidenced defect that blocks acceptance or introduces a concrete correctness, safety, or data-loss regression in the affected behavior**:
    - **DO NOT edit workspace files yourself.**
-   - Write a precise review-fix prompt listing each issue (file, line/symbol, problem, required fix) and call `dispatch_codex_task(task_id="<id>", prompt="...")`.
+   - Write a precise review-fix prompt naming the failed criterion, evidence (requirement, file/symbol, or test output), impact, and focused verification and call `dispatch_codex_task(task_id="<id>", prompt="...")`.
    - Follow the new dispatch's `nextAction`. Each rework run has its own completion notification or long-wait fallback.
-3. Repeat Steps 2–4 while progress is healthy and no stop condition or retry limit has been reached. When every subtask passes automated verification and code review, present a concise final summary.
+3. Recheck the reported defect and affected behavior. Once acceptance criteria pass, deliver. Mention relevant optional improvements briefly without opening another round. For review-only requests, deliver the findings and stop. If required evidence is unavailable, report what remains unverified.

@@ -590,6 +590,13 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     });
     assert.equal(inherited.model, 'gpt-5.4');
     assert.equal(inherited.reasoningEffort, 'medium');
+    scheduler.saveSettings({ reviewDefaultModel: 'review-model', reviewDefaultReasoningEffort: 'high' });
+    const review = await scheduler.updateDraft({ taskId: inherited.id, templateId: 'codex-review' });
+    assert.equal(review.model, 'review-model');
+    assert.equal(review.reasoningEffort, 'high');
+    const execution = await scheduler.updateDraft({ taskId: inherited.id, cliRole: 'execute' });
+    assert.equal(execution.model, 'gpt-5.4');
+    assert.equal(execution.reasoningEffort, 'medium');
 
     await scheduler.updateDraft({
       taskId: inherited.id,
@@ -606,6 +613,13 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     assert.equal(finished?.process?.exitCode, 0);
     assert.equal(finished?.process?.phase, 'exited');
     assert.ok(finished?.process?.pid);
+    finished.codexSessionId = 'saved-session';
+    const originalPrompt = finished.draftPrompt;
+    assert.equal(scheduler.dispatchTask(finished.id, { continueOnly: true }).status, 'started');
+    assert.equal(runner.runs[1].options.resumeSessionId, 'saved-session');
+    assert.equal(runner.runs[1].options.prompt, '继续');
+    assert.equal(finished.draftPrompt, originalPrompt);
+    runner.runs[1].finish({});
   });
 
   it('allows cancelling during host verification and recovers if verify throws', async () => {
