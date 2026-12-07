@@ -4,6 +4,7 @@ import {
   buildFallbackLimitInfo,
   classifyFailureKind,
   formatCountdown,
+  formatRateLimitSource,
   formatResetTimeShort,
   formatWindowLabel,
   isQuotaCoolingDown,
@@ -197,5 +198,68 @@ describe('rate-limit shared helpers', () => {
     const parsedReset = new Date(legacy.retryAfterIso);
     assert.equal(parsedReset.getHours(), 19);
     assert.equal(parsedReset.getMinutes(), 31);
+  });
+
+  it('formats rate-limit source attribution for Bridge tasks and local Codex clients', () => {
+    assert.deepEqual(
+      formatRateLimitSource({
+        capturedAt: '2026-12-07T10:00:00.000Z',
+        sourceKind: 'bridge',
+        sourceTaskTitle: 'Fix scheduler lock',
+      }),
+      {
+        shortLabel: 'Bridge 任务',
+        detail: 'Codex Bridge 任务「Fix scheduler lock」',
+        isExternal: false,
+      },
+    );
+    assert.deepEqual(
+      formatRateLimitSource({
+        capturedAt: '2026-12-07T10:00:00.000Z',
+        sourceKind: 'bridge',
+      }),
+      {
+        shortLabel: 'Bridge 任务',
+        detail: 'Codex Bridge 本地会话',
+        isExternal: false,
+      },
+    );
+    assert.deepEqual(
+      formatRateLimitSource({
+        capturedAt: '2026-12-07T10:00:00.000Z',
+        sourceKind: 'local_codex',
+        sourceOriginator: 'Codex Desktop',
+        sourceClient: 'vscode',
+      }),
+      {
+        shortLabel: 'Codex Desktop',
+        detail: '本机 ~/.codex/sessions · Codex Desktop / VS Code（非本插件派发）',
+        isExternal: true,
+      },
+    );
+    assert.equal(
+      formatRateLimitSource({
+        capturedAt: '2026-12-07T10:00:00.000Z',
+        sourceOriginator: 'codex_cli_rs',
+        sourceClient: 'cli',
+      }).shortLabel,
+      '本机 Codex CLI',
+    );
+    assert.equal(
+      formatRateLimitSource({
+        capturedAt: '2026-12-07T10:00:00.000Z',
+        sourceOriginator: 'codex_exec',
+        sourceClient: 'exec',
+      }).shortLabel,
+      '本机 codex exec',
+    );
+    assert.equal(
+      formatRateLimitSource({
+        capturedAt: '2026-12-07T10:00:00.000Z',
+        sourceOriginator: 'custom-ide',
+      }).shortLabel,
+      'custom-ide',
+    );
+    assert.equal(formatRateLimitSource(null).shortLabel, '本机 Codex 日志');
   });
 });

@@ -21,7 +21,7 @@ import {
 } from '../shared/rate-limit.ts';
 import { ACCOUNT_OR_RATE_LIMIT_ERROR_RE, getReworkStopReason, getWaitStopReason, hasResumableSession } from '../shared/task-guards.ts';
 import type { AgentRunner, RunningHandle } from './codex-runner.ts';
-import { canonicalizeCwd, type GitHelper } from './git-utils.ts';
+import { canonicalizeCwd, getProcessIdentityAsync, isPidAlive, type GitHelper } from './git-utils.ts';
 import { createIdleProcessState, type BridgeStore } from './store.ts';
 import { desktopDelivery, signalDesktopResult } from './desktop-wake.ts';
 import { LiveTerminal } from './live-terminal.ts';
@@ -132,7 +132,12 @@ export interface DispatchResponse {
 }
 
 function normalizeCwdKey(cwd: string): string {
-  let resolved = fs.existsSync(cwd) ? fs.realpathSync.native(cwd) : path.resolve(cwd);
+  let resolved: string;
+  try {
+    resolved = fs.realpathSync.native(cwd);
+  } catch {
+    resolved = path.resolve(cwd);
+  }
   // Linked worktrees use a .git file and keep independent locks.
   for (let dir = resolved; ; dir = path.dirname(dir)) {
     if (fs.existsSync(path.join(dir, '.git'))) {
@@ -144,10 +149,21 @@ function normalizeCwdKey(cwd: string): string {
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
+function isWorkspaceLockConflict(cwdA: string, cwdB: string): boolean {
+  const a = normalizeCwdKey(cwdA);
+  const b = normalizeCwdKey(cwdB);
+  const isAncestor = (parent: string, child: string) => {
+    const relative = path.relative(parent, child);
+    return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+  };
+  return isAncestor(a, b) || isAncestor(b, a);
+}
+
 export class BridgeScheduler {
   private readonly store: BridgeStore;
   private readonly runner: AgentRunner;
   private readonly git: GitHelper;
+  private readonly lookupProcessIdentity: typeof getProcessIdentityAsync;
   private readonly activeHandles = new Map<string, ActiveExecutionControl>();
   private readonly preparingDispatch = new Set<string>();
   private readonly queue = new Map<
@@ -165,16 +181,48 @@ export class BridgeScheduler {
   private lastRateLimitsScanMs = 0;
   private rateLimitsRefreshInFlight: Promise<CodexRateLimitsSnapshot | null> | null = null;
 
-  constructor(store: BridgeStore, runner: AgentRunner, git: GitHelper) {
+  constructor(
+    store: BridgeStore,
+    runner: AgentRunner,
+    git: GitHelper,
+    lookupProcessIdentity = getProcessIdentityAsync,
+  ) {
     this.store = store;
     this.runner = runner;
     this.git = git;
+    this.lookupProcessIdentity = lookupProcessIdentity;
     this.cachedBinary = this.runner.detectBinary(this.store.getSettings().codexPath);
     if (store.getTasks().some(t => t.desktopWake && (t.status === 'done' || t.status === 'failed'))) {
       this.pendingDesktopSignal = true;
       this.signalSavedResults();
     }
-    void this.refreshLatestRateLimits(true);
+    if (this.store.getSettings().observeLocalQuota) {
+      void this.refreshLatestRateLimits(true);
+    }
+  }
+
+  private enrichRateLimitsSource(snapshot: CodexRateLimitsSnapshot): CodexRateLimitsSnapshot {
+    if (snapshot.sourceKind === 'bridge') return snapshot;
+    const sessionId = snapshot.sourceSessionId;
+    if (sessionId) {
+      const matched = this.store.getTasks().find(
+        (t) =>
+          t.codexSessionId === sessionId ||
+          t.events.some((ev) => ev.sessionId === sessionId),
+      );
+      if (matched) {
+        return {
+          ...snapshot,
+          sourceKind: 'bridge',
+          sourceTaskId: matched.id,
+          sourceTaskTitle: matched.title,
+        };
+      }
+    }
+    return {
+      ...snapshot,
+      sourceKind: 'local_codex',
+    };
   }
 
   private mergeLatestRateLimits(candidate: CodexRateLimitsSnapshot | null | undefined): void {
@@ -184,7 +232,12 @@ export class BridgeScheduler {
     }
   }
 
-  async refreshLatestRateLimits(force = false): Promise<CodexRateLimitsSnapshot | null> {
+  async refreshLatestRateLimits(force = false, codexHome?: string): Promise<CodexRateLimitsSnapshot | null> {
+    if (!this.store.getSettings().observeLocalQuota) {
+      this.latestRateLimits = null;
+      this.lastRateLimitsScanMs = 0;
+      return null;
+    }
     if (!force && Date.now() - this.lastRateLimitsScanMs < 15_000) {
       return this.latestRateLimits;
     }
@@ -193,13 +246,20 @@ export class BridgeScheduler {
     }
     this.rateLimitsRefreshInFlight = (async () => {
       try {
-        const latest = await readLatestLocalRateLimits();
+        const latest = await readLatestLocalRateLimits(codexHome);
+        if (!this.store.getSettings().observeLocalQuota) {
+          this.latestRateLimits = null;
+          this.lastRateLimitsScanMs = 0;
+          return null;
+        }
         this.lastRateLimitsScanMs = Date.now();
-        this.mergeLatestRateLimits(latest);
+        if (latest) {
+          this.mergeLatestRateLimits(this.enrichRateLimitsSource(latest));
+        }
         return this.latestRateLimits;
       } catch {
         this.lastRateLimitsScanMs = Date.now();
-        return this.latestRateLimits;
+        return this.store.getSettings().observeLocalQuota ? this.latestRateLimits : null;
       } finally {
         this.rateLimitsRefreshInFlight = null;
       }
@@ -252,7 +312,7 @@ export class BridgeScheduler {
       settings: this.store.getSettings(),
       hourlyCounter: this.store.getHourlyCounter(),
       codexBinary: this.cachedBinary,
-      codexRateLimits: this.latestRateLimits,
+      codexRateLimits: this.store.getSettings().observeLocalQuota ? this.latestRateLimits : null,
       runningCount,
       queuedCount,
       serverTime: new Date().toISOString(),
@@ -671,12 +731,11 @@ export class BridgeScheduler {
     const workingTasks = this.store.getTasks().filter((t) => t.status === 'working');
 
     if (settings.workspaceWriteLock && (task.sandbox === 'workspace-write' || task.verifyCommand)) {
-      const targetKey = normalizeCwdKey(task.cwd);
       const conflict = workingTasks.find(
         (w) =>
           w.id !== task.id &&
           (w.sandbox === 'workspace-write' || Boolean(w.verifyCommand)) &&
-          normalizeCwdKey(w.cwd) === targetKey,
+          isWorkspaceLockConflict(w.cwd, task.cwd),
       );
       if (conflict) {
         return {
@@ -872,7 +931,14 @@ export class BridgeScheduler {
   }
 
   saveSettings(patch: Partial<BridgeSettings>): BridgeSettings {
+    const prevObserve = this.store.getSettings().observeLocalQuota;
     const updated = this.store.saveSettings(patch);
+    if (!updated.observeLocalQuota) {
+      this.latestRateLimits = null;
+      this.lastRateLimitsScanMs = 0;
+    } else if (!prevObserve) {
+      this.lastRateLimitsScanMs = 0;
+    }
     this.refreshCodexBinary();
     this.pumpQueue();
     return updated;
@@ -976,13 +1042,9 @@ export class BridgeScheduler {
     task.files = [];
     task.updatedAt = now;
     task.process = {
-      pid: null,
+      ...createIdleProcessState(),
       phase: 'spawning',
-      exitCode: null,
-      exitSignal: null,
-      cleanExit: null,
       lastEventAt: now,
-      exitedAt: null,
     };
     const run: TaskEvent = {
       id: task.desktopWake?.runId ?? randomUUID(),
@@ -1006,6 +1068,7 @@ export class BridgeScheduler {
     let cancelRequested = false;
     let verifyAbort: AbortController | null = null;
     let runnerHandle: RunningHandle | null = null;
+    let spawnSeq = 0;
 
     const control: ActiveExecutionControl = {
       runId: run.id,
@@ -1031,16 +1094,26 @@ export class BridgeScheduler {
         timeoutMs: settings.timeoutMinutes > 0 ? settings.timeoutMinutes * 60 * 1000 : 0,
         customCodexPath: settings.codexPath,
         onSpawn: (pid) => {
+          const currentSpawnSeq = ++spawnSeq;
           const current = this.store.getTask(task.id);
           if (!current) return;
           current.process = {
-            ...(current.process ?? createIdleProcessState()),
+            ...createIdleProcessState(),
             pid,
             phase: 'running',
             lastEventAt: new Date().toISOString(),
           };
           current.updatedAt = current.process.lastEventAt!;
           this.flushTaskUpsertSafe(current, 'onSpawn');
+          if (!pid || !isPidAlive(pid)) return;
+          void this.lookupProcessIdentity(pid).then((identity) => {
+            if (!identity || this.shuttingDown || this.activeHandles.get(task.id) !== control || spawnSeq !== currentSpawnSeq) return;
+            const latest = this.store.getTask(task.id);
+            if (latest?.status !== 'working' || latest.process?.pid !== pid ||
+              latest.process.phase === 'exited' || latest.process.phase === 'verifying') return;
+            latest.process.pidStartTime = identity.startTime;
+            this.flushTaskUpsertSafe(latest, 'pidStartTime');
+          });
         },
         onSessionId: (sid) => {
           const current = this.store.getTask(task.id);
@@ -1154,8 +1227,16 @@ export class BridgeScheduler {
         const telemetry = current.codexSessionId
           ? await readSessionTelemetry(current.codexSessionId).catch(() => null)
           : null;
-        if (telemetry?.rateLimits) {
-          this.mergeLatestRateLimits(telemetry.rateLimits);
+        const taskRateLimits: CodexRateLimitsSnapshot | null = telemetry?.rateLimits
+          ? {
+              ...telemetry.rateLimits,
+              sourceKind: 'bridge',
+              sourceTaskId: current.id,
+              sourceTaskTitle: current.title,
+            }
+          : null;
+        if (taskRateLimits && this.store.getSettings().observeLocalQuota) {
+          this.mergeLatestRateLimits(taskRateLimits);
           this.lastRateLimitsScanMs = Date.now();
         }
         current.process = {
@@ -1188,17 +1269,7 @@ export class BridgeScheduler {
             text: res.lastMessage || 'Codex 已完成执行（未返回附加文本摘要）。',
           });
 
-          // Collect real local git diff & optional verify command
-          try {
-            current.files = await this.git.collectDiffs(current.cwd);
-          } catch {
-            // keep previous files
-          }
-
-          if (cancelRequested) {
-            status = 'aborted';
-            current.errorMessage = '任务在收尾阶段被手动中止';
-          } else if (current.verifyCommand) {
+          if (!cancelRequested && current.verifyCommand) {
             current.process = {
               ...current.process,
               phase: 'verifying',
@@ -1250,12 +1321,25 @@ export class BridgeScheduler {
               });
             }
           }
+
+          if (!this.shuttingDown) {
+            // Verification can modify the working tree that the review will show.
+            try {
+              current.files = await this.git.collectDiffs(current.cwd);
+            } catch {
+              // keep previous files
+            }
+          }
+          if (cancelRequested && status !== 'aborted') {
+            status = 'aborted';
+            current.errorMessage = '任务在收尾阶段被手动中止';
+          }
         } else {
           status = 'failed';
           const failureKind = classifyFailureKind(res.errorMessage, telemetry?.codexErrorInfo);
           if (failureKind !== 'other') {
             const nowMs = Date.now();
-            const rolloutReset = pickResetIsoFromRateLimits(telemetry?.rateLimits, nowMs);
+            const rolloutReset = pickResetIsoFromRateLimits(taskRateLimits, nowMs);
             const msgReset = rolloutReset
               ? null
               : parseRetryAfterFromMessage(res.errorMessage || '', nowMs);
@@ -1264,7 +1348,7 @@ export class BridgeScheduler {
               retryAfterIso: rolloutReset ?? msgReset,
               retryAfterSource: rolloutReset ? 'rollout' : msgReset ? 'message' : null,
               ...(telemetry?.codexErrorInfo ? { codexErrorInfo: telemetry.codexErrorInfo } : {}),
-              ...(telemetry?.rateLimits ? { rateLimits: telemetry.rateLimits } : {}),
+              ...(taskRateLimits ? { rateLimits: taskRateLimits } : {}),
             };
           } else {
             current.limitInfo = null;

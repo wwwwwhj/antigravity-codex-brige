@@ -372,28 +372,97 @@ export function killProcessTree(pid: number | undefined): void {
   terminateProcessTree(pid);
 }
 
-export function cleanupOrphanCodexPid(pid: number): boolean {
-  if (!isPidAlive(pid)) return false;
-  try {
-    if (process.platform === 'win32') {
-      const out = execFileSync('tasklist', ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH'], {
-        timeout: 2000,
-        windowsHide: true,
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-      });
-      if (!/codex/i.test(out)) return false;
-    } else {
-      const out = execFileSync('ps', ['-p', String(pid), '-o', 'comm='], {
-        timeout: 2000,
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-      });
-      if (!/codex/i.test(out)) return false;
-    }
-  } catch {
-    return false;
+export interface ProcessIdentity {
+  name: string;
+  startTime: string;
+}
+
+const PROCESS_IDENTITY_EXEC_OPTIONS = { timeout: 3000, windowsHide: true, encoding: 'utf8' } as const;
+
+function processIdentityCommand(pid: number) {
+  if (process.platform === 'win32') {
+    const command = [
+      '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)',
+      `$p = Get-Process -Id ${pid} -ErrorAction Stop`,
+      '$p.ProcessName',
+      '$p.StartTime.ToFileTimeUtc().ToString([System.Globalization.CultureInfo]::InvariantCulture)',
+    ].join('; ');
+    return {
+      file: 'powershell.exe',
+      args: ['-NoProfile', '-NonInteractive', '-Command', command],
+      options: PROCESS_IDENTITY_EXEC_OPTIONS,
+    };
   }
-  terminateProcessTree(pid, { force: true });
+  return {
+    file: 'ps',
+    args: ['-p', String(pid), '-o', 'lstart=,comm='],
+    options: { ...PROCESS_IDENTITY_EXEC_OPTIONS, env: { ...process.env, TZ: 'UTC', LC_ALL: 'C' } },
+  };
+}
+
+function parseProcessIdentity(output: string): ProcessIdentity | null {
+  if (process.platform === 'linux') {
+    const start = output.indexOf('(');
+    const end = output.lastIndexOf(')');
+    if (start < 0 || end <= start) return null;
+    const name = output.slice(start + 1, end);
+    // After comm, field 3 (state) is index 0 and field 22 (starttime) is index 19.
+    const startTime = output.slice(end + 1).trim().split(/\s+/)[19];
+    return name && /^\d+$/.test(startTime ?? '') ? { name, startTime } : null;
+  }
+  if (process.platform === 'win32') {
+    const [name, startTime] = output.trim().split(/\r?\n/);
+    return name && /^\d+$/.test(startTime ?? '') ? { name, startTime } : null;
+  }
+  const match = /^(\S+\s+\S+\s+\d+\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.+)$/.exec(output.trim());
+  return match ? { name: match[2], startTime: match[1] } : null;
+}
+
+export function getProcessIdentity(pid: number): ProcessIdentity | null {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    if (process.platform === 'linux') {
+      return parseProcessIdentity(fs.readFileSync(`/proc/${pid}/stat`, 'utf8'));
+    }
+    const { file, args, options } = processIdentityCommand(pid);
+    const output = execFileSync(file, args, {
+      ...options,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    return parseProcessIdentity(output);
+  } catch {
+    return null;
+  }
+}
+
+export async function getProcessIdentityAsync(pid: number): Promise<ProcessIdentity | null> {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    if (process.platform === 'linux') {
+      return parseProcessIdentity(await fs.promises.readFile(`/proc/${pid}/stat`, 'utf8'));
+    }
+    const { file, args, options } = processIdentityCommand(pid);
+    const { stdout } = await execFileAsync(file, args, options);
+    return parseProcessIdentity(stdout);
+  } catch {
+    return null;
+  }
+}
+
+interface OrphanCleanupHooks {
+  isPidAlive?: typeof isPidAlive;
+  getProcessIdentity?: typeof getProcessIdentity;
+  terminateProcessTree?: typeof terminateProcessTree;
+}
+
+export function cleanupOrphanCodexPid(
+  pid: number,
+  expectedStartTime?: string | null,
+  hooks: OrphanCleanupHooks = {},
+): boolean {
+  if (!expectedStartTime || !(hooks.isPidAlive ?? isPidAlive)(pid)) return false;
+  const identity = (hooks.getProcessIdentity ?? getProcessIdentity)(pid);
+  if (!identity || !/codex/i.test(identity.name) || identity.startTime !== expectedStartTime) return false;
+  (hooks.terminateProcessTree ?? terminateProcessTree)(pid, { force: true });
   return true;
 }

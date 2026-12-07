@@ -28,6 +28,7 @@ import type {
 import { normalizeReasoningEffort } from '../shared/default-presets.ts';
 import {
   buildFallbackLimitInfo,
+  formatRateLimitSource,
   formatResetTimeShort,
   formatWindowLabel,
   isWindowExpired,
@@ -61,8 +62,10 @@ function formatRateLimitsInline(rl?: CodexRateLimitsSnapshot | null): string {
     const reset = rl.secondary.resetsAtIso ? ` (重置 ${formatResetTimeShort(rl.secondary.resetsAtIso, now)})` : '';
     parts.push(`${formatWindowLabel(rl.secondary.windowMinutes)} ${Math.round(rl.secondary.usedPercent)}%${expired ? ' [已过期]' : reset}`);
   }
-  const plan = rl.planType ? ` [${rl.planType}]` : '';
-  return `${parts.join(' | ')}${plan}`;
+  const source = formatRateLimitSource(rl);
+  const metaParts = [rl.planType || '', `来源: ${source.shortLabel}`].filter(Boolean);
+  const meta = metaParts.length ? ` [${metaParts.join(' · ')}]` : '';
+  return `${parts.join(' | ')}${meta}`;
 }
 
 function formatLimitSummaryLine(task: BridgeTask): string {
@@ -1077,6 +1080,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         `- 委派闭环模式: ${s.delegationLoopMode} | 返工自动续跑原会话: ${s.autoResumeRework}`,
         `- 并发槽位: ${snap.runningCount}/${s.maxConcurrent} 运行中, ${snap.queuedCount} 排队中 | 超限策略: ${s.overflowPolicy} | 同目录写锁: ${s.workspaceWriteLock}`,
         `- 单次超时上限: ${s.timeoutMinutes === 0 ? '不限' : `${s.timeoutMinutes} 分钟`} | 每小时软上限: ${snap.hourlyCounter.count}/${s.hourlyCap === 0 ? '不限' : s.hourlyCap}`,
+        `- 被动观测本机 Codex 额度: ${s.observeLocalQuota ? '开启' : '关闭'}`,
         ...(quotaSummary ? [`- 最近本地额度水位（只读观测）: ${quotaSummary}`] : []),
       ].join('\n');
 
@@ -1189,7 +1193,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
     case 'app_save_settings': {
       const patch = (args.settings ?? {}) as Partial<BridgeSettings>;
-      scheduler.saveSettings(patch);
+      const updated = scheduler.saveSettings(patch);
+      if (updated.observeLocalQuota && patch.observeLocalQuota === true) {
+        await scheduler.refreshLatestRateLimits(true);
+      }
       return snapshotResult('saved settings');
     }
 
@@ -1218,9 +1225,7 @@ async function main(): Promise<void> {
   try {
     cleanupStaleOutputFiles();
     store = new BridgeStore(dataDir, {
-      onRecoverActivePid: (pid) => {
-        cleanupOrphanCodexPid(pid);
-      },
+      onRecoverActivePid: (pid, _taskId, pidStartTime) => cleanupOrphanCodexPid(pid, pidStartTime),
     });
     scheduler = new BridgeScheduler(store, new CodexCliRunner(), new LocalGitHelper());
   } catch (err) {

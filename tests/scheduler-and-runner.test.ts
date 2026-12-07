@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,7 +16,7 @@ import type {
   RunnerExecutionResult,
   RunningHandle,
 } from '../src/server/codex-runner.ts';
-import { canonicalizeCwd, type GitHelper } from '../src/server/git-utils.ts';
+import { canonicalizeCwd, getProcessIdentityAsync, LocalGitHelper, type GitHelper, type ProcessIdentity } from '../src/server/git-utils.ts';
 import { BridgeScheduler, shouldFallbackAfterResumeFailure } from '../src/server/scheduler.ts';
 import { BridgeStore } from '../src/server/store.ts';
 import type { CodexBinaryInfo, VerifyResult } from '../src/shared/types.ts';
@@ -47,6 +48,8 @@ class FakeGitHelper implements GitHelper {
 }
 
 class ControllableRunner implements AgentRunner {
+  pidForRun = (index: number): number | null => 42000 + index;
+
   readonly runs: Array<{
     options: RunnerExecutionOptions;
     finish: (res: Partial<RunnerExecutionResult>) => void;
@@ -62,7 +65,7 @@ class ControllableRunner implements AgentRunner {
     const promise = new Promise<RunnerExecutionResult>((resolve) => {
       resolveFn = resolve;
     });
-    const fakePid = 42000 + this.runs.length;
+    const fakePid = this.pidForRun(this.runs.length);
     options.onSpawn?.(fakePid);
     const record = {
       options,
@@ -496,6 +499,50 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     assert.equal(guarded.dispatchTask(t2.id).status, 'started');
   });
 
+  for (const [scenario, target, gitMarker, expected] of [
+    ['non-Git parent and child', 'repo/src', null, 'queued'],
+    ['non-Git parent and nested Git repository', 'repo/nested', 'nested', 'queued'],
+    ['Git repository and submodule', 'repo/submodule', 'submodule', 'queued'],
+    ['independent linked worktree', 'repo-wt', 'worktree', 'started'],
+    ['siblings with a shared prefix', 'repo2', null, 'started'],
+  ] as const) {
+    it(`evaluates write locks for ${scenario}`, async (t) => {
+      const { dataDir } = makeTempDirs();
+      const base = path.dirname(dataDir);
+      t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+      const repo = path.join(base, 'repo');
+      const other = path.join(base, target);
+      fs.mkdirSync(repo);
+      fs.mkdirSync(other, { recursive: true });
+      if (gitMarker === 'submodule' || gitMarker === 'worktree') fs.mkdirSync(path.join(repo, '.git'));
+      if (gitMarker === 'nested') fs.mkdirSync(path.join(other, '.git'));
+      if (gitMarker === 'submodule' || gitMarker === 'worktree') {
+        fs.writeFileSync(path.join(other, '.git'), `gitdir: ${path.join(repo, '.git', gitMarker)}\n`, 'utf8');
+      }
+
+      const runner = new ControllableRunner();
+      const scheduler = new BridgeScheduler(new BridgeStore(dataDir), runner, new FakeGitHelper());
+      scheduler.saveSettings({ maxConcurrent: 2, workspaceWriteLock: true, overflowPolicy: 'queue' });
+      const draft = (cwd: string) => scheduler.pushDraft({
+        title: cwd, prompt: 'Edit', cwd, sandbox: 'workspace-write',
+        conversationId: cwd, conversationTitle: cwd,
+      });
+      const first = await draft(repo);
+      const second = await draft(other);
+      assert.equal(scheduler.dispatchTask(first.id).status, 'started');
+      const dispatch = scheduler.dispatchTask(second.id);
+      assert.equal(dispatch.status, expected);
+      assert.equal(runner.runs.length, expected === 'queued' ? 1 : 2);
+
+      runner.runs[0].finish({ sessionId: null });
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(scheduler.getTask(second.id)?.status, 'working');
+      assert.equal(runner.runs.length, 2);
+      runner.runs[1].finish({ sessionId: null });
+      await new Promise((resolve) => setImmediate(resolve));
+    });
+  }
+
   it('retains active tasks and newly completed task when history reaches capacity', async () => {
     const { dataDir, repoA } = makeTempDirs();
     const store = new BridgeStore(dataDir);
@@ -665,6 +712,7 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(verifySignalAborted, true);
     assert.equal(scheduler.getTask(t1.id)?.status, 'aborted');
+    assert.equal(scheduler.getTask(t1.id)?.files[0]?.diff, '+ test');
 
     // Throwing runVerifyCommand must not wedge status in working
     git.runVerifyCommand = async () => {
@@ -676,7 +724,43 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     assert.equal(scheduler.getTask(t1.id)?.status, 'done');
     assert.equal(scheduler.getTask(t1.id)?.verifyResult?.passed, false);
     assert.match(scheduler.getTask(t1.id)?.verifyResult?.output || '', /boom/);
+    assert.equal(scheduler.getTask(t1.id)?.files[0]?.diff, '+ test');
   });
+
+  for (const exitCode of [0, 1]) {
+    it(`collects the real working tree diff after verification exits with ${exitCode}`, async (t) => {
+      const { dataDir, repoA } = makeTempDirs();
+      t.after(() => fs.rmSync(path.dirname(dataDir), { recursive: true, force: true }));
+      const git = (...args: string[]) => execFileSync('git', args, { cwd: repoA, stdio: 'pipe' });
+      const file = path.join(repoA, 'review.txt');
+      git('init', '--quiet');
+      fs.writeFileSync(file, 'baseline\n', 'utf8');
+      git('add', '--', 'review.txt');
+      git('-c', 'user.name=Bridge Test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'base');
+
+      const runner = new ControllableRunner();
+      const scheduler = new BridgeScheduler(new BridgeStore(dataDir), runner, new LocalGitHelper());
+      const command = `"${process.execPath}" -e "require('node:fs').writeFileSync('review.txt','after verify'); process.exitCode = ${exitCode}"`;
+      const task = await scheduler.pushDraft({
+        title: 'Review verified changes', prompt: 'Edit', cwd: repoA, sandbox: 'workspace-write',
+        conversationId: 'verify', conversationTitle: 'Verify', verifyCommand: command,
+      });
+      assert.equal(scheduler.dispatchTask(task.id, { approvedCommand: command, approvedCwd: repoA }).status, 'started');
+      fs.writeFileSync(file, 'before verify\n', 'utf8');
+      runner.runs[0].finish({ sessionId: null });
+      await scheduler.waitForTasks([task.id], { timeoutMs: 10_000 });
+
+      const finished = scheduler.getTask(task.id);
+      assert.equal(finished?.status, 'done');
+      assert.equal(finished.process?.phase, 'exited');
+      assert.equal(finished.verifyResult?.exitCode, exitCode);
+      assert.equal(finished.verifyResult?.passed, exitCode === 0);
+      const diff = finished.files.find((entry) => entry.path === 'review.txt')?.diff;
+      assert.ok(diff);
+      assert.match(diff, /^\+after verify$/m);
+      assert.doesNotMatch(diff, /before verify/);
+    });
+  }
 
   it('does not partially mutate task when updateDraft races with dispatch', async () => {
     const { dataDir, repoA, repoB } = makeTempDirs();
@@ -717,11 +801,17 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     assert.equal(live.sandbox, 'read-only');
   });
 
-  it('invokes orphan PID recovery on restart and aborts active tasks on shutdown', async () => {
+  it('persists the spawned identity and reports whether orphan recovery verified termination', async (t) => {
     const { dataDir, repoA } = makeTempDirs();
+    t.after(() => fs.rmSync(path.dirname(dataDir), { recursive: true, force: true }));
     const store = new BridgeStore(dataDir);
     const runner = new ControllableRunner();
-    const scheduler = new BridgeScheduler(store, runner, new FakeGitHelper());
+    runner.pidForRun = () => process.pid;
+    let identityQuery: ReturnType<typeof getProcessIdentityAsync> | undefined;
+    const scheduler = new BridgeScheduler(store, runner, new FakeGitHelper(), (pid) => {
+      identityQuery = getProcessIdentityAsync(pid);
+      return identityQuery;
+    });
     const task = await scheduler.pushDraft({
       title: 'Crash test',
       prompt: 'Work',
@@ -730,22 +820,97 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
       conversationTitle: 'C1',
     });
     assert.equal(scheduler.dispatchTask(task.id).status, 'started');
-    const activePid = scheduler.getTask(task.id)?.process?.pid;
-    assert.ok(activePid);
+    assert.equal(scheduler.getTask(task.id)?.status, 'working');
+    assert.equal(scheduler.getTask(task.id)?.process?.phase, 'running');
+    const tasksPath = path.join(dataDir, 'tasks.json');
+    assert.equal(JSON.parse(fs.readFileSync(tasksPath, 'utf8'))[0].process.pidStartTime, null);
+
+    assert.ok(identityQuery);
+    const startTime = (await identityQuery)?.startTime;
+    assert.ok(startTime);
+    assert.equal(scheduler.getTask(task.id)?.process?.pidStartTime, startTime);
+    const activeTasks = fs.readFileSync(tasksPath, 'utf8');
+    assert.equal(JSON.parse(activeTasks)[0].process.pidStartTime, startTime);
 
     // Simulate abrupt crash recovery in a fresh BridgeStore
-    const recoveredPids: number[] = [];
-    const recoveredStore = new BridgeStore(dataDir, {
-      onRecoverActivePid: (pid) => recoveredPids.push(pid),
-    });
-    assert.deepEqual(recoveredPids, [activePid]);
-    assert.equal(recoveredStore.getTask(task.id)?.status, 'aborted');
-    assert.equal(recoveredStore.getTask(task.id)?.process?.cleanExit, false);
+    for (const verified of [true, false]) {
+      fs.writeFileSync(tasksPath, activeTasks, 'utf8');
+      const recoveredPids: Array<[number, string, string | null]> = [];
+      const recovered = new BridgeStore(dataDir, {
+        onRecoverActivePid: (...args) => {
+          recoveredPids.push(args);
+          return verified;
+        },
+      }).getTask(task.id);
+      assert.deepEqual(recoveredPids, [[process.pid, task.id, startTime]]);
+      assert.equal(recovered?.status, 'aborted');
+      assert.equal(recovered.process?.cleanExit, false);
+      assert.match(recovered.events.at(-1)!.text, verified ? /已核对身份并请求终止/ : /未验证.*仅将任务标记为中断/);
+    }
+
+    const legacyTasks = JSON.parse(activeTasks);
+    delete legacyTasks[0].process.pidStartTime;
+    fs.writeFileSync(tasksPath, JSON.stringify(legacyTasks), 'utf8');
+    let legacyCleanupCalled = false;
+    const legacy = new BridgeStore(dataDir, {
+      onRecoverActivePid: () => {
+        legacyCleanupCalled = true;
+        return true;
+      },
+    }).getTask(task.id);
+    assert.equal(legacyCleanupCalled, false);
+    assert.equal(legacy?.status, 'aborted');
+    assert.equal(legacy.process?.pidStartTime, null);
+    assert.match(legacy.events.at(-1)!.text, /缺少进程身份凭据.*仅将任务标记为中断/);
+    assert.doesNotMatch(legacy.events.at(-1)!.text, /已.*终止/);
 
     // Verify clean shutdown aborts running handles
     scheduler.shutdown(true);
+    await new Promise((resolve) => setImmediate(resolve));
     assert.equal(runner.runs[0].aborted, true);
     assert.equal(store.getTask(task.id)?.status, 'aborted');
+  });
+
+  it('ignores delayed identities after resume fallback reuses a PID and after exit', async (t) => {
+    const { dataDir, repoA } = makeTempDirs();
+    t.after(() => fs.rmSync(path.dirname(dataDir), { recursive: true, force: true }));
+    const runner = new ControllableRunner();
+    runner.pidForRun = (index) => index === 0 ? null : process.pid;
+    const pending: Array<(identity: ProcessIdentity) => void> = [];
+    const scheduler = new BridgeScheduler(new BridgeStore(dataDir), runner, new FakeGitHelper(), (pid) => {
+      assert.equal(pid, process.pid);
+      return new Promise<ProcessIdentity>((resolve) => pending.push(resolve));
+    });
+    const task = await scheduler.pushDraft({
+      title: 'Resume test', prompt: 'Work', cwd: repoA,
+      conversationId: 'c1', conversationTitle: 'C1',
+    });
+    assert.equal(scheduler.dispatchTask(task.id).status, 'started');
+    runner.runs[0].finish({ sessionId: 'session-for-identity-test' });
+    await scheduler.waitForTasks([task.id], { timeoutMs: 2000 });
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.equal(scheduler.dispatchTask(task.id, { resumeSession: true }).status, 'started');
+    assert.equal(runner.runs[1].options.resumeSessionId, 'session-for-identity-test');
+    runner.runs[1].finish({ success: false, errorMessage: 'session not found' });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(runner.runs[2].options.resumeSessionId, undefined);
+    assert.equal(pending.length, 2);
+
+    pending[0]({ name: 'codex', startTime: '12345' });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(scheduler.getTask(task.id)?.status, 'working');
+    assert.equal(scheduler.getTask(task.id)?.process?.pid, process.pid);
+    assert.equal(scheduler.getTask(task.id)?.process?.pidStartTime, null);
+
+    runner.runs[2].finish({ sessionId: null });
+    await scheduler.waitForTasks([task.id], { timeoutMs: 2000 });
+    pending[1]({ name: 'codex', startTime: '67890' });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(scheduler.getTask(task.id)?.status, 'done');
+    assert.equal(scheduler.getTask(task.id)?.process?.pidStartTime, null);
+    const saved = JSON.parse(fs.readFileSync(path.join(dataDir, 'tasks.json'), 'utf8'));
+    assert.equal(saved[0].process.pidStartTime, null);
   });
 
   it('dispatches autonomously using panel presets and template inheritance without manual approval', async (t) => {
@@ -821,6 +986,7 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     assert.equal(scheduler.getTask(res1.task.id)?.status, 'done');
 
     // 4. If resumed session fails because session is missing/incompatible, falls back with preserved context
+    runner.pidForRun = (index) => index === 3 ? null : 42000 + index;
     const retryFallback = await scheduler.dispatchAutonomousTask({
       taskId: res1.task.id,
       prompt: 'Apply review feedback round 2',
@@ -833,6 +999,9 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     await new Promise((r) => setTimeout(r, 25));
     assert.equal(runner.runs.length, 4);
     assert.equal(runner.runs[3].options.resumeSessionId, undefined);
+    const fallbackProcess = scheduler.getTask(res1.task.id)?.process;
+    assert.equal(fallbackProcess?.pidStartTime, null);
+    assert.equal(fallbackProcess.exitedAt, null);
     assert.match(runner.runs[3].options.prompt, /Auto unit tests/);
     assert.match(runner.runs[3].options.prompt, /leap year fixed/);
     assert.match(runner.runs[3].options.prompt, /Apply review feedback round 2/);
@@ -1155,5 +1324,114 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     const done = scheduler.getTask(taskId)!;
     assert.equal(done.status, 'done');
     assert.equal(done.limitInfo, null);
+  });
+
+  it('attributes rate limits source and respects observeLocalQuota toggle across reload', async (t) => {
+    const { dataDir, repoA } = makeTempDirs();
+    const tmpCodexHome = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-home-sched-'));
+    const prevCodexHome = process.env.CODEX_HOME;
+    process.env.CODEX_HOME = tmpCodexHome;
+    t.after(() => {
+      if (prevCodexHome === undefined) {
+        delete process.env.CODEX_HOME;
+      } else {
+        process.env.CODEX_HOME = prevCodexHome;
+      }
+      fs.rmSync(path.dirname(dataDir), { recursive: true, force: true });
+      fs.rmSync(tmpCodexHome, { recursive: true, force: true });
+    });
+
+    const extSid = '01a25003-ef83-7242-8408-3411c7ab1f10';
+    const dayDir = path.join(tmpCodexHome, 'sessions', '2026', '12', '07');
+    fs.mkdirSync(dayDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dayDir, `rollout-2026-12-07T18-10-00-${extSid}.jsonl`),
+      [
+        JSON.stringify({
+          timestamp: '2026-12-07T10:10:00.000Z',
+          type: 'session_meta',
+          payload: { id: extSid, originator: 'Codex Desktop', source: 'vscode' },
+        }),
+        JSON.stringify({
+          timestamp: '2026-12-07T10:11:00.000Z',
+          type: 'event_msg',
+          payload: {
+            type: 'token_count',
+            rate_limits: {
+              limit_id: 'codex',
+              plan_type: 'plus',
+              primary: { used_percent: 15, window_minutes: 300, resets_at: 1796656773 },
+              secondary: { used_percent: 42, window_minutes: 10080, resets_at: 1796889526 },
+            },
+          },
+        }),
+      ].join('\n'),
+      'utf8',
+    );
+
+    const store = new BridgeStore(dataDir);
+    const runner = new ControllableRunner();
+    const scheduler = new BridgeScheduler(store, runner, new FakeGitHelper());
+
+    // Default observeLocalQuota=true scans and marks external session as local_codex
+    assert.equal(scheduler.getSnapshot().settings.observeLocalQuota, true);
+    const first = await scheduler.refreshLatestRateLimits(true, tmpCodexHome);
+    assert.ok(first);
+    assert.equal(first.sourceKind, 'local_codex');
+    assert.equal(first.sourceOriginator, 'Codex Desktop');
+    assert.equal(first.sourceClient, 'vscode');
+
+    // Turning observeLocalQuota=false clears snapshot and stops disk scans
+    scheduler.saveSettings({ observeLocalQuota: false });
+    assert.equal(scheduler.getSnapshot().codexRateLimits, null);
+    assert.equal(await scheduler.refreshLatestRateLimits(true, tmpCodexHome), null);
+
+    // Setting persists across reload
+    const reloaded = new BridgeStore(dataDir);
+    assert.equal(reloaded.getSettings().observeLocalQuota, false);
+
+    // Turning observeLocalQuota=true back on re-enables observation and attributes Bridge-owned sessions
+    scheduler.saveSettings({ observeLocalQuota: true });
+    const bridgeSid = '01a25003-ef83-7242-8408-3411c7ab1f20';
+    const res = await scheduler.dispatchAutonomousTask({
+      title: 'Bridge owned session',
+      cwd: repoA,
+      prompt: 'Do work',
+      sandbox: 'read-only',
+    });
+    assert.equal(res.status, 'started');
+    runner.runs[0].finish({ sessionId: bridgeSid, lastMessage: 'ok' });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    fs.writeFileSync(
+      path.join(dayDir, `rollout-2026-12-07T18-20-00-${bridgeSid}.jsonl`),
+      [
+        JSON.stringify({
+          timestamp: '2026-12-07T10:20:00.000Z',
+          type: 'session_meta',
+          payload: { id: bridgeSid, originator: 'codex_exec', source: 'exec' },
+        }),
+        JSON.stringify({
+          timestamp: '2026-12-07T10:21:00.000Z',
+          type: 'event_msg',
+          payload: {
+            type: 'token_count',
+            rate_limits: {
+              limit_id: 'codex',
+              plan_type: 'plus',
+              primary: { used_percent: 18, window_minutes: 300, resets_at: 1796656773 },
+              secondary: { used_percent: 43, window_minutes: 10080, resets_at: 1796889526 },
+            },
+          },
+        }),
+      ].join('\n'),
+      'utf8',
+    );
+
+    const second = await scheduler.refreshLatestRateLimits(true, tmpCodexHome);
+    assert.ok(second);
+    assert.equal(second.sourceKind, 'bridge');
+    assert.equal(second.sourceTaskId, res.task!.id);
+    assert.equal(second.sourceTaskTitle, 'Bridge owned session');
   });
 });

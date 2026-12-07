@@ -4,8 +4,44 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { it } from 'node:test';
-import { LocalGitHelper } from '../src/server/git-utils.ts';
+import { cleanupOrphanCodexPid, getProcessIdentity, getProcessIdentityAsync, LocalGitHelper } from '../src/server/git-utils.ts';
 import { BridgeStore, writeJsonAtomic } from '../src/server/store.ts';
+
+for (const [scenario, expectedStartTime, name, alive, terminated] of [
+  ['matching Codex identity', '12345', 'codex.exe', true, true],
+  ['PID reused by another Codex session', '67890', 'codex.exe', true, false],
+  ['legacy record without a start time', null, 'codex.exe', true, false],
+  ['different executable name', '12345', 'node.exe', true, false],
+  ['exited process', '12345', 'codex.exe', false, false],
+] as const) {
+  it(`only terminates a verified orphan process tree: ${scenario}`, () => {
+    const pid = 1234;
+    const calls: unknown[] = [];
+    const result = cleanupOrphanCodexPid(pid, expectedStartTime, {
+      isPidAlive: (actualPid) => {
+        assert.ok(expectedStartTime);
+        assert.equal(actualPid, pid);
+        return alive;
+      },
+      getProcessIdentity: (actualPid) => {
+        assert.ok(expectedStartTime && alive);
+        assert.equal(actualPid, pid);
+        return { name, startTime: '12345' };
+      },
+      terminateProcessTree: (...args) => calls.push(args),
+    });
+    assert.equal(result, terminated);
+    assert.deepEqual(calls, terminated ? [[pid, { force: true }]] : []);
+  });
+}
+
+it('reads the same identity synchronously and asynchronously for the current process', async () => {
+  const identity = getProcessIdentity(process.pid);
+  assert.ok(identity);
+  assert.ok(identity.name.trim());
+  assert.ok(identity.startTime.trim());
+  assert.deepEqual(await getProcessIdentityAsync(process.pid), identity);
+});
 
 it('keeps both the setup and final error of verbose host verification within its budget', async () => {
   const command = `"${process.execPath}" -e "console.log('setup' + 'x'.repeat(18000)); console.error('最后的错误'); process.exitCode = 1"`;

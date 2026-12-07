@@ -72,6 +72,7 @@ export const DEFAULT_SETTINGS: BridgeSettings = {
   defaultModel: '',
   defaultReasoningEffort: '',
   codexPath: '',
+  observeLocalQuota: true,
 };
 
 export const DEFAULT_REVIEW_PROMPT = '根据本次任务只读审核需求或代码。审核需求时，对照原文检查目标、范围、歧义、冲突、边界场景和验收标准，指出待确认的问题及其影响。审核代码时，对照需求检查正确性、回归风险和测试覆盖。按严重程度列出发现，引用对应需求条目或代码位置；未发现问题时说明检查范围。';

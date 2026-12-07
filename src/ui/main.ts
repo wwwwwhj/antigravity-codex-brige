@@ -24,6 +24,7 @@ import type {
 import {
   buildFallbackLimitInfo,
   formatCountdown,
+  formatRateLimitSource,
   formatResetTimeShort,
   formatWindowLabel,
   isQuotaCoolingDown,
@@ -161,14 +162,17 @@ function renderQuotaWindowRow(win: RateLimitWindow, nowMs: number, detailed = fa
 }
 
 function renderRateLimitsOverviewCard(rl: CodexRateLimitsSnapshot | null | undefined, nowMs = Date.now()): string {
+  if (uiState.snapshot?.settings.observeLocalQuota === false) return '';
   if (!rl || (!rl.primary && !rl.secondary)) return '';
   const cooling = isQuotaCoolingDown(rl, nowMs);
   const windows = [rl.primary, rl.secondary].filter((w): w is RateLimitWindow => Boolean(w));
   const captured = formatResetTimeShort(rl.capturedAt, nowMs) || formatClock(rl.capturedAt);
+  const src = formatRateLimitSource(rl);
+  const sourceTooltip = rl.sourceSessionId ? `${src.detail} · 会话 ${rl.sourceSessionId}` : src.detail;
   const planBadge = rl.planType ? `<span class="micro-chip mono">${esc(rl.planType)}</span>` : '';
   const statusBadge = cooling
     ? '<span class="badge badge-warn">额度冷却中</span>'
-    : '<span class="micro-chip">被动观测</span>';
+    : `<span class="micro-chip" title="${esc(sourceTooltip)}">来源：${esc(src.shortLabel)}</span>`;
   return `<section class="quota-overview-card ${cooling ? 'is-cooldown' : ''}">
     <div class="quota-overview-head">
       <span class="quota-overview-title">
@@ -182,6 +186,10 @@ function renderRateLimitsOverviewCard(rl: CodexRateLimitsSnapshot | null | undef
       </div>
     </div>
     <div class="quota-grid">${windows.map((w) => renderQuotaWindowRow(w, nowMs, true)).join('')}</div>
+    <div class="quota-source-bar">
+      <span class="quota-source-text" title="${esc(sourceTooltip)}">数据来源：${esc(src.detail)}</span>
+      <button class="link-btn shrink-0" data-open-settings="1">观测设置</button>
+    </div>
   </section>`;
 }
 
@@ -251,7 +259,7 @@ function renderSidebarQuota(): void {
   const el = document.getElementById('left-quota-meter');
   if (!el) return;
   const rl = uiState.snapshot?.codexRateLimits;
-  if (!rl || (!rl.primary && !rl.secondary)) {
+  if (uiState.snapshot?.settings.observeLocalQuota === false || !rl || (!rl.primary && !rl.secondary)) {
     el.classList.add('hidden');
     el.innerHTML = '';
     return;
@@ -260,12 +268,15 @@ function renderSidebarQuota(): void {
   const cooling = isQuotaCoolingDown(rl, nowMs);
   const windows = [rl.primary, rl.secondary].filter((w): w is RateLimitWindow => Boolean(w));
   const captured = formatClock(rl.capturedAt);
+  const src = formatRateLimitSource(rl);
+  const sourceTooltip = rl.sourceSessionId ? `${src.detail} · 会话 ${rl.sourceSessionId}` : src.detail;
   el.classList.remove('hidden');
   el.innerHTML = `
     <div class="quota-sidebar-head">
       <span class="quota-sidebar-title"><span class="dot ${cooling ? 'dot-warn' : 'dot-ok'}"></span>Codex 额度</span>
       <span class="mono tabular quiet">${rl.planType ? `${esc(rl.planType)} · ` : ''}${esc(captured)}</span>
     </div>
+    <div class="quota-sidebar-source" title="${esc(sourceTooltip)}"><span class="truncate">来源：${esc(src.shortLabel)}${src.isExternal ? ' · 本地日志' : ''}</span></div>
     ${windows.map((w) => renderQuotaWindowRow(w, nowMs, false)).join('')}
   `;
 }
@@ -1608,6 +1619,13 @@ function renderInspector(): void {
                 <button class="btn shrink-0" data-save-codex-path="1">保存</button>
               </div>
             </div>
+            <div class="setting-row">
+              <div>
+                <div class="setting-label">被动观测本机 Codex 额度</div>
+                <div class="setting-hint">只读扫描本机 ~/.codex/sessions（含 Codex Desktop / CLI）并在侧边栏与总览展示；关闭后不扫描本机日志</div>
+              </div>
+              ${switchButton('toggle-observe-quota', '被动观测本机 Codex 额度', s.observeLocalQuota !== false)}
+            </div>
           </div>
         </section>
       </div>
@@ -2214,6 +2232,16 @@ function wireEvents(): void {
       await callAppTool('app_save_settings', {
         settings: { defaultEphemeral: !curSettings.defaultEphemeral },
       });
+    } else if (target.dataset.toggleObserveQuota) {
+      const nextObserve = curSettings.observeLocalQuota === false;
+      const res = await callAppTool('app_save_settings', {
+        settings: { observeLocalQuota: nextObserve },
+      });
+      if (res && res.snapshot?.settings.observeLocalQuota !== nextObserve) {
+        showToast('后台 MCP 服务仍为旧版本，请在 MCP Servers 设置中重启 codex_bridge');
+      } else {
+        showToast(nextObserve ? '已开启被动观测本机 Codex 额度' : '已关闭被动观测本机 Codex 额度');
+      }
     } else if (target.dataset.resetHourly) {
       await callAppTool('app_reset_hourly', {});
       showToast('已重置本小时本地计数');

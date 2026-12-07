@@ -22,9 +22,16 @@ export interface RateLimitWindow {
   resetsAtIso: string | null;
 }
 
+export type RateLimitSourceKind = 'bridge' | 'local_codex';
+
 export interface CodexRateLimitsSnapshot {
   capturedAt: string;
   sourceSessionId?: string;
+  sourceKind?: RateLimitSourceKind;
+  sourceOriginator?: string | null;
+  sourceClient?: string | null;
+  sourceTaskId?: string | null;
+  sourceTaskTitle?: string | null;
   planType?: string | null;
   limitId?: string | null;
   primary?: RateLimitWindow | null;
@@ -57,6 +64,7 @@ export type ProcessPhase =
 
 export interface ProcessState {
   pid: number | null;
+  pidStartTime: string | null;
   phase: ProcessPhase;
   exitCode: number | null;
   exitSignal: string | null;
@@ -178,6 +186,7 @@ export interface BridgeSettings {
   defaultModel: string;
   defaultReasoningEffort: ReasoningEffort;
   codexPath: string;
+  observeLocalQuota: boolean;
 }
 
 export interface HourlyCounterState {

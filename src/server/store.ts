@@ -36,6 +36,7 @@ function sleepSync(ms: number): void {
 export function createIdleProcessState(): ProcessState {
   return {
     pid: null,
+    pidStartTime: null,
     phase: 'idle',
     exitCode: null,
     exitSignal: null,
@@ -52,6 +53,7 @@ function normalizeProcessState(raw: unknown): ProcessState {
   const validPhases = new Set(['idle', 'spawning', 'running', 'exiting', 'verifying', 'exited']);
   return {
     pid: typeof obj.pid === 'number' && Number.isInteger(obj.pid) && obj.pid > 0 ? obj.pid : null,
+    pidStartTime: typeof obj.pidStartTime === 'string' && obj.pidStartTime.trim() ? obj.pidStartTime : null,
     phase: typeof obj.phase === 'string' && validPhases.has(obj.phase) ? obj.phase : 'idle',
     exitCode: typeof obj.exitCode === 'number' ? obj.exitCode : null,
     exitSignal: typeof obj.exitSignal === 'string' ? obj.exitSignal : null,
@@ -137,7 +139,7 @@ export function writeJsonAtomic(
 }
 
 export interface BridgeStoreOptions {
-  onRecoverActivePid?: (pid: number, taskId: string) => void;
+  onRecoverActivePid?: (pid: number, taskId: string, pidStartTime: string | null) => boolean | void;
 }
 
 export class BridgeStore {
@@ -177,6 +179,10 @@ export class BridgeStore {
       defaultModel:
         typeof loadedSettings.defaultModel === 'string' ? loadedSettings.defaultModel.trim() : '',
       defaultReasoningEffort: normalizeReasoningEffort(loadedSettings.defaultReasoningEffort),
+      observeLocalQuota:
+        typeof loadedSettings.observeLocalQuota === 'boolean'
+          ? loadedSettings.observeLocalQuota
+          : DEFAULT_SETTINGS.observeLocalQuota,
     };
 
     this.suites = readJson(this.templatesPath, DEFAULT_SUITES);
@@ -215,11 +221,20 @@ export class BridgeStore {
           : t.status === 'failed' || t.verifyResult?.passed === false ? 1 : 0,
       };
       if (normalized.status === 'working' || normalized.status === 'queued') {
+        let restartText = '服务重启，仅将任务标记为中断。';
         if (normalized.status === 'working' && proc.pid) {
-          try {
-            options.onRecoverActivePid?.(proc.pid, normalized.id);
-          } catch {
-            // ignore orphan cleanup failure
+          if (proc.pidStartTime) {
+            let terminated = false;
+            try {
+              terminated = options.onRecoverActivePid?.(proc.pid, normalized.id, proc.pidStartTime) === true;
+            } catch {
+              // ignore orphan cleanup failure
+            }
+            restartText = terminated
+              ? `服务重启，已核对身份并请求终止残留进程树（原 PID ${proc.pid}），任务已标记为中断。`
+              : `服务重启，未验证残留进程终止（原 PID ${proc.pid}），仅将任务标记为中断。`;
+          } else {
+            restartText = `服务重启，缺少进程身份凭据（原 PID ${proc.pid}），仅将任务标记为中断。`;
           }
         }
         return {
@@ -240,9 +255,7 @@ export class BridgeStore {
               id: `ev_${Date.now()}_restart`,
               kind: 'system' as const,
               timestamp: now,
-              text: proc.pid
-                ? `服务重启，已安全终止残留的运行/排队状态（原 PID ${proc.pid}）。`
-                : '服务重启，已安全终止残留的运行/排队状态。',
+              text: restartText,
             },
           ],
         };
@@ -395,6 +408,10 @@ export class BridgeStore {
     next.defaultModel = typeof next.defaultModel === 'string' ? next.defaultModel.trim() : '';
     next.defaultReasoningEffort = normalizeReasoningEffort(next.defaultReasoningEffort);
     next.codexPath = typeof next.codexPath === 'string' ? next.codexPath.trim() : '';
+    next.observeLocalQuota =
+      typeof next.observeLocalQuota === 'boolean'
+        ? next.observeLocalQuota
+        : DEFAULT_SETTINGS.observeLocalQuota;
     this.settings = next;
     writeJsonAtomic(this.settingsPath, this.settings);
     return this.settings;

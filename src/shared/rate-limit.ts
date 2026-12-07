@@ -296,6 +296,53 @@ export function formatCountdown(
   };
 }
 
+export function formatRateLimitSource(
+  rl?: CodexRateLimitsSnapshot | null,
+): { shortLabel: string; detail: string; isExternal: boolean } {
+  if (rl?.sourceKind === 'bridge') {
+    const title = (rl.sourceTaskTitle || '').trim();
+    return {
+      shortLabel: 'Bridge 任务',
+      detail: title ? `Codex Bridge 任务「${title}」` : 'Codex Bridge 本地会话',
+      isExternal: false,
+    };
+  }
+
+  const originator = (rl?.sourceOriginator || '').trim();
+  const client = (rl?.sourceClient || '').trim();
+  let shortLabel: string;
+  let clientDetail: string;
+
+  if (/codex\s*desktop/i.test(originator)) {
+    shortLabel = 'Codex Desktop';
+    clientDetail = client === 'vscode' ? 'Codex Desktop / VS Code' : 'Codex Desktop';
+  } else if (client === 'vscode') {
+    shortLabel = 'VS Code Codex';
+    clientDetail = 'VS Code Codex';
+  } else if (originator === 'codex_cli_rs' || client === 'cli') {
+    shortLabel = '本机 Codex CLI';
+    clientDetail = '本机 Codex CLI';
+  } else if (originator === 'codex_exec' || client === 'exec') {
+    shortLabel = '本机 codex exec';
+    clientDetail = '本机 codex exec';
+  } else if (originator) {
+    shortLabel = originator;
+    clientDetail = originator;
+  } else if (client) {
+    shortLabel = client;
+    clientDetail = client;
+  } else {
+    shortLabel = '本机 Codex 日志';
+    clientDetail = '本地会话';
+  }
+
+  return {
+    shortLabel,
+    detail: `本机 ~/.codex/sessions · ${clientDetail}（非本插件派发）`,
+    isExternal: true,
+  };
+}
+
 export function formatResetTimeShort(iso: string, nowMs = Date.now()): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return '';

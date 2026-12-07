@@ -83,6 +83,40 @@ function parseRateLimitWindow(raw: unknown): RateLimitWindow | null {
 }
 
 /**
+ * Extract originator and source client metadata from the leading lines of rollout JSONL text.
+ */
+export function parseSessionMetaFromHead(
+  text: string,
+): { originator: string | null; sourceClient: string | null } {
+  const lines = text.split('\n', 25);
+  for (const line of lines) {
+    const raw = line.trim();
+    if (!raw || !raw.startsWith('{')) continue;
+    let record: Record<string, unknown>;
+    try {
+      record = JSON.parse(raw) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    if (record.type !== 'session_meta' || !record.payload || typeof record.payload !== 'object') continue;
+    const p = record.payload as Record<string, unknown>;
+    const originator =
+      typeof p.originator === 'string' && p.originator.trim() ? p.originator.trim() : null;
+    let sourceClient: string | null = null;
+    if (typeof p.source === 'string' && p.source.trim()) {
+      sourceClient = p.source.trim();
+    } else if (p.source && typeof p.source === 'object' && !Array.isArray(p.source)) {
+      const keys = Object.keys(p.source as Record<string, unknown>);
+      if (keys.length > 0 && keys[0].trim()) {
+        sourceClient = keys[0].trim();
+      }
+    }
+    return { originator, sourceClient };
+  }
+  return { originator: null, sourceClient: null };
+}
+
+/**
  * Extract the latest non-empty rate-limit snapshot and latest turn error code from rollout JSONL text.
  */
 export function parseRolloutTelemetry(
@@ -140,10 +174,19 @@ export function parseRolloutTelemetry(
     if (rateLimits && seenTaskComplete) break;
   }
 
+  if (rateLimits) {
+    const headMeta = parseSessionMetaFromHead(text);
+    if (headMeta.originator) rateLimits.sourceOriginator = headMeta.originator;
+    if (headMeta.sourceClient) rateLimits.sourceClient = headMeta.sourceClient;
+  }
+
   return { rateLimits, codexErrorInfo };
 }
 
-async function readTailText(filePath: string, maxBytes = 256 * 1024): Promise<string | null> {
+async function readTailChunk(
+  filePath: string,
+  maxBytes = 256 * 1024,
+): Promise<{ text: string; fromStart: boolean } | null> {
   const handle = await open(filePath, 'r');
   try {
     const { size } = await handle.stat();
@@ -152,9 +195,47 @@ async function readTailText(filePath: string, maxBytes = 256 * 1024): Promise<st
     const offset = size - length;
     const { bytesRead } = await handle.read(buffer, 0, length, offset);
     const text = buffer.toString('utf8', 0, bytesRead);
-    return offset > 0 ? text.slice(text.indexOf('\n') + 1) : text;
+    return {
+      text: offset > 0 ? text.slice(text.indexOf('\n') + 1) : text,
+      fromStart: offset === 0,
+    };
   } finally {
     await handle.close();
+  }
+}
+
+async function readHeadMeta(
+  filePath: string,
+  maxBytes = 128 * 1024,
+): Promise<{ originator: string | null; sourceClient: string | null }> {
+  const handle = await open(filePath, 'r');
+  try {
+    const { size } = await handle.stat();
+    const length = Math.min(size, maxBytes);
+    if (length <= 0) return { originator: null, sourceClient: null };
+    const buffer = Buffer.alloc(length);
+    const { bytesRead } = await handle.read(buffer, 0, length, 0);
+    return parseSessionMetaFromHead(buffer.toString('utf8', 0, bytesRead));
+  } catch {
+    return { originator: null, sourceClient: null };
+  } finally {
+    await handle.close();
+  }
+}
+
+async function attachHeadMetaIfNeeded(
+  filePath: string,
+  rateLimits: CodexRateLimitsSnapshot | null,
+  fromStart: boolean,
+): Promise<void> {
+  if (!rateLimits || fromStart) return;
+  if (rateLimits.sourceOriginator && rateLimits.sourceClient) return;
+  const headMeta = await readHeadMeta(filePath);
+  if (!rateLimits.sourceOriginator && headMeta.originator) {
+    rateLimits.sourceOriginator = headMeta.originator;
+  }
+  if (!rateLimits.sourceClient && headMeta.sourceClient) {
+    rateLimits.sourceClient = headMeta.sourceClient;
   }
 }
 
@@ -169,9 +250,11 @@ export async function readSessionTelemetry(
     (await findRollout(path.join(root, 'archived_sessions'), id));
   if (!file) return null;
   try {
-    const text = await readTailText(file);
-    if (!text) return null;
-    return parseRolloutTelemetry(text, id);
+    const chunk = await readTailChunk(file);
+    if (!chunk?.text) return null;
+    const telemetry = parseRolloutTelemetry(chunk.text, id);
+    await attachHeadMetaIfNeeded(file, telemetry.rateLimits, chunk.fromStart);
+    return telemetry;
   } catch {
     return null;
   }
@@ -251,10 +334,16 @@ export async function readLatestLocalRateLimits(
 
   for (const item of candidates) {
     try {
-      const text = await readTailText(item.file);
-      if (!text) continue;
-      const telemetry = parseRolloutTelemetry(text, extractSessionIdFromFilename(item.name));
-      if (telemetry.rateLimits) return telemetry.rateLimits;
+      const chunk = await readTailChunk(item.file);
+      if (!chunk?.text) continue;
+      const telemetry = parseRolloutTelemetry(chunk.text, extractSessionIdFromFilename(item.name));
+      if (telemetry.rateLimits) {
+        await attachHeadMetaIfNeeded(item.file, telemetry.rateLimits, chunk.fromStart);
+        return {
+          ...telemetry.rateLimits,
+          sourceKind: 'local_codex',
+        };
+      }
     } catch {
       continue;
     }
