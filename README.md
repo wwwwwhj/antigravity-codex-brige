@@ -170,3 +170,10 @@ npm run install-plugin
 - **数据目录**：默认位于 `${PLUGIN_DATA}`（即 `~/.gemini/config/plugin-data/codex-bridge`），也可通过 `--data-dir=` 或 `CODEX_BRIDGE_DATA_DIR` 指定。同一数据目录受单服务端实例文件锁保护。
 - **JSON 损坏保护**：若启动时报错 `Failed to load bridge data`，请先备份报错提示的 JSON 文件，修复格式或恢复已知可用副本后再重启 Bridge。Bridge 不会静默用默认值覆盖损坏的持久化文件。
 - **更多设计文档**：工作台的产品定位与主题设计规范可参考 [PRODUCT.md](PRODUCT.md) 与 [DESIGN.md](DESIGN.md)。
+
+---
+
+## 致谢与社区
+
+- 感谢 [LINUX DO](https://linux.do/) 社区的交流与支持。
+- 相关讨论帖：[https://linux.do/t/topic/1776670](https://linux.do/t/topic/1776670)
