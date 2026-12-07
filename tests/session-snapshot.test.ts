@@ -130,6 +130,16 @@ it('passively reads latest rate limits and session telemetry from a custom codex
     'utf8',
   );
 
+  // Newer filenames and later filesystem writes can both contain older observations.
+  const newerDay = path.join(dayDir, '..', '07');
+  fs.mkdirSync(newerDay);
+  for (let i = 0; i < 9; i++) {
+    const file = path.join(newerDay, `rollout-new-${i}.jsonl`);
+    fs.writeFileSync(file, fs.readFileSync(rolloutFile, 'utf8').replace('08:34', '07:34'));
+    fs.utimesSync(file, 100 + i, 100 + i);
+  }
+  fs.utimesSync(rolloutFile, 107, 107);
+
   const latest = await readLatestLocalRateLimits(tmpHome);
   assert.ok(latest);
   assert.equal(latest.sourceSessionId, sid);

@@ -1,4 +1,4 @@
-import { open, readdir } from 'node:fs/promises';
+import { open, readdir, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type { CodexRateLimitsSnapshot, RateLimitWindow, SessionEntry } from '../shared/types.ts';
@@ -260,18 +260,6 @@ export async function readSessionTelemetry(
   }
 }
 
-async function listSortedDirsDesc(dir: string): Promise<string[]> {
-  try {
-    const entries = await readdir(dir, { withFileTypes: true });
-    return entries
-      .filter((e) => e.isDirectory() && /^\d{2,4}$/.test(e.name))
-      .map((e) => e.name)
-      .sort((a, b) => b.localeCompare(a));
-  } catch {
-    return [];
-  }
-}
-
 function extractSessionIdFromFilename(name: string): string | undefined {
   const match = name.match(/([a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12})\.jsonl$/i);
   return match?.[1];
@@ -285,69 +273,37 @@ export async function readLatestLocalRateLimits(
 ): Promise<CodexRateLimitsSnapshot | null> {
   const root = codexHome || process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
   const sessionsRoot = path.join(root, 'sessions');
-  const candidates: Array<{ file: string; name: string }> = [];
+  const candidates: Array<{ file: string; name: string; mtimeMs: number }> = [];
 
-  try {
-    const years = await listSortedDirsDesc(sessionsRoot);
-    for (const year of years) {
-      const yearDir = path.join(sessionsRoot, year);
-      const months = await listSortedDirsDesc(yearDir);
-      for (const month of months) {
-        const monthDir = path.join(yearDir, month);
-        const days = await listSortedDirsDesc(monthDir);
-        for (const day of days) {
-          const dayDir = path.join(monthDir, day);
-          let entries;
-          try {
-            entries = await readdir(dayDir, { withFileTypes: true });
-          } catch {
-            continue;
-          }
-          const files = entries
-            .filter((e) => e.isFile() && e.name.startsWith('rollout-') && e.name.endsWith('.jsonl'))
-            .map((e) => e.name)
-            .sort((a, b) => b.localeCompare(a));
-          for (const name of files) {
-            candidates.push({ file: path.join(dayDir, name), name });
-            if (candidates.length >= 8) break;
-          }
-          if (candidates.length >= 8) break;
-        }
-        if (candidates.length >= 8) break;
-      }
-      if (candidates.length >= 8) break;
-    }
-
-    // Fallback: direct rollout files under sessionsRoot if flat layout
-    if (candidates.length === 0) {
-      const entries = await readdir(sessionsRoot, { withFileTypes: true }).catch(() => []);
-      for (const entry of entries
-        .filter((e) => e.isFile() && e.name.startsWith('rollout-') && e.name.endsWith('.jsonl'))
-        .sort((a, b) => b.name.localeCompare(a.name))
-        .slice(0, 8)) {
-        candidates.push({ file: path.join(sessionsRoot, entry.name), name: entry.name });
+  async function visit(dir: string, depth: number): Promise<void> {
+    const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      const file = path.join(dir, entry.name);
+      if (depth < 3 && entry.isDirectory() && /^\d{2,4}$/.test(entry.name)) {
+        await visit(file, depth + 1);
+      } else if (entry.isFile() && entry.name.startsWith('rollout-') && entry.name.endsWith('.jsonl')) {
+        const info = await stat(file).catch(() => null);
+        if (info) candidates.push({ file, name: entry.name, mtimeMs: info.mtimeMs });
       }
     }
-  } catch {
-    return null;
   }
 
-  for (const item of candidates) {
+  await visit(sessionsRoot, 0);
+  // Resumed sessions keep their original filename even after receiving new quota events.
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  let latest: CodexRateLimitsSnapshot | null = null;
+  for (const item of candidates.slice(0, 8)) {
     try {
       const chunk = await readTailChunk(item.file);
       if (!chunk?.text) continue;
-      const telemetry = parseRolloutTelemetry(chunk.text, extractSessionIdFromFilename(item.name));
-      if (telemetry.rateLimits) {
-        await attachHeadMetaIfNeeded(item.file, telemetry.rateLimits, chunk.fromStart);
-        return {
-          ...telemetry.rateLimits,
-          sourceKind: 'local_codex',
-        };
+      const { rateLimits } = parseRolloutTelemetry(chunk.text, extractSessionIdFromFilename(item.name));
+      if (rateLimits && (!latest || Date.parse(rateLimits.capturedAt) > Date.parse(latest.capturedAt))) {
+        await attachHeadMetaIfNeeded(item.file, rateLimits, chunk.fromStart);
+        latest = { ...rateLimits, sourceKind: 'local_codex' };
       }
     } catch {
       continue;
     }
   }
-
-  return null;
+  return latest;
 }

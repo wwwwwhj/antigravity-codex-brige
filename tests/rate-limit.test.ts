@@ -233,7 +233,7 @@ describe('rate-limit shared helpers', () => {
       }),
       {
         shortLabel: 'Codex Desktop',
-        detail: '本机 ~/.codex/sessions · Codex Desktop / VS Code（非本插件派发）',
+        detail: '本机 Codex 会话目录 · Codex Desktop / VS Code',
         isExternal: true,
       },
     );

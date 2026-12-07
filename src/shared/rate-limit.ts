@@ -338,7 +338,7 @@ export function formatRateLimitSource(
 
   return {
     shortLabel,
-    detail: `本机 ~/.codex/sessions · ${clientDetail}（非本插件派发）`,
+    detail: `本机 Codex 会话目录 · ${clientDetail}`,
     isExternal: true,
   };
 }

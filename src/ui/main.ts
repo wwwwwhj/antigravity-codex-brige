@@ -1622,7 +1622,7 @@ function renderInspector(): void {
             <div class="setting-row">
               <div>
                 <div class="setting-label">被动观测本机 Codex 额度</div>
-                <div class="setting-hint">只读扫描本机 ~/.codex/sessions（含 Codex Desktop / CLI）并在侧边栏与总览展示；关闭后不扫描本机日志</div>
+                <div class="setting-hint">只读扫描本机 CODEX_HOME 下的 sessions 目录（默认 ~/.codex/sessions，含 Codex Desktop / CLI）并在侧边栏与总览展示；关闭后停止后台扫描本机额度水位并隐藏展示（不影响 Bridge 自身任务的会话日志与失败限流识别）</div>
               </div>
               ${switchButton('toggle-observe-quota', '被动观测本机 Codex 额度', s.observeLocalQuota !== false)}
             </div>
@@ -2237,7 +2237,8 @@ function wireEvents(): void {
       const res = await callAppTool('app_save_settings', {
         settings: { observeLocalQuota: nextObserve },
       });
-      if (res && res.snapshot?.settings.observeLocalQuota !== nextObserve) {
+      if (!res) return;
+      if (res.snapshot?.settings.observeLocalQuota !== nextObserve) {
         showToast('后台 MCP 服务仍为旧版本，请在 MCP Servers 设置中重启 codex_bridge');
       } else {
         showToast(nextObserve ? '已开启被动观测本机 Codex 额度' : '已关闭被动观测本机 Codex 额度');
