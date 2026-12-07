@@ -176,4 +176,3 @@ npm run install-plugin
 ## 致谢与社区
 
 - 感谢 [LINUX DO](https://linux.do/) 社区的交流与支持。
-- 相关讨论帖：[https://linux.do/t/topic/1776670](https://linux.do/t/topic/1776670)
