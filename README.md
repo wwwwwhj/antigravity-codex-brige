@@ -9,6 +9,96 @@ An **Antigravity MCP App Plugin**（v0.6.0）——用于将 **Antigravity** 与
 
 ---
 
+## 快速开始与使用指南
+
+### 前置条件
+
+- **Node.js 22+**（运行服务端及 `node --experimental-strip-types` 单元测试所需）
+- 已安装并完成登录认证的本地官方 **Codex CLI**（或已登录的 **Codex Desktop**，使用其内置 CLI）
+- **Antigravity** 客户端
+
+### 方式一：发给 Agent（Antigravity）一键自动安装 / 升级（推荐）
+
+将以下提示词完整复制到 Antigravity 对话中。
+
+```text
+请在我的本机安装或升级 Antigravity Codex Bridge，按以下步骤执行并报告结果。
+
+1. 运行 `node --version`，确认 Node.js 主版本至少为 22。运行 `codex --version`，如果 PATH 中没有 `codex`，就用本地官方 Codex Desktop 内置的 CLI 二进制（Windows 可在 `%LOCALAPPDATA%\OpenAI\Codex\bin\` 下查找）运行 `--version`。只检查可执行性和版本，不读取 `~/.codex/auth.json` 或其他凭证文件。前置条件不满足时，说明缺少什么并暂停安装。
+2. 询问我希望把源码放在哪个本地目录，并给出一个合适的默认位置。选定目录已有 `antigravity-codex-brige` 仓库时，进入仓库执行 `git pull`。否则在选定目录执行 `git clone https://github.com/wwwwwhj/antigravity-codex-brige.git`，再进入克隆出的仓库。
+3. 在仓库根目录依次运行 `npm install` 和 `npm run install-plugin`。后者会构建产物并将插件安装到 `~/.gemini/config/plugins/codex-bridge`。
+4. 询问我是否要同时启用桌面完成通知 Sidecar。仅在我确认后，将 `~/.gemini/config/config.json` 中的 `sidecars["codex-bridge/completion"].enabled` 设为 `true`，保留其他配置。
+5. 安装完成后，提醒我进入 Antigravity 的 MCP Servers 设置，刷新或重启 `codex-bridge_codex_bridge` 服务，再执行「打开 Codex Bridge 面板」确认服务就绪并检测到本地 Codex CLI。
+```
+
+### 方式二：手动安装与升级
+
+```bash
+git clone https://github.com/wwwwwhj/antigravity-codex-brige.git
+cd antigravity-codex-brige
+
+# 安装依赖
+npm install
+
+# 类型检查与单元测试
+npm run typecheck
+npm test
+
+# 构建全部产物并安装插件到 ~/.gemini/config/plugins/codex-bridge
+npm run install-plugin
+```
+
+`npm run install-plugin` 会构建 `dist/server.mjs`、`dist/hook.mjs`、`dist/completion.mjs`、`dist/viewer.mjs` 与 `dist/app.html`，并将其与 `plugin/` 目录同步复制至 `~/.gemini/config/plugins/codex-bridge`。
+
+安装完成后，请在 Antigravity 的 **MCP Servers** 设置中重启或刷新 `codex-bridge_codex_bridge` 服务（或触发 `RefreshMcpServers`），以加载最新构建的 MCP 服务二进制。
+
+#### 升级插件与版本变更
+
+1. 在仓库目录执行 `git pull`。
+2. 执行 `npm install` 更新依赖。
+3. 执行 `npm run install-plugin` 构建并安装插件。
+4. 在 Antigravity 的 **MCP Servers** 中重启或刷新 `codex-bridge_codex_bridge`。
+
+各版本的变更和升级说明见 [CHANGELOG.md](CHANGELOG.md)。后续每次迭代发版时，需同步更新 `CHANGELOG.md` 以及 `plugin/plugin.json`、`package.json`、`src/server/index.ts`、`README.md` 中的版本号。
+
+### 如何使用本项目
+
+**首次打开与配置**
+
+在 Antigravity 对话中发送「打开 Codex Bridge 面板」，确认面板检测到本地 Codex CLI。在「设置」中按需配置模型、推理强度、并发数和委派闭环模式（`strict` / `advisory` / `off`）。也可开启「同对话复用 Codex 会话」来提高连续任务的缓存命中率，或开启「独立工作树」（`worktreeMode`）来隔离新派发的写任务。
+
+**常见使用方式（可直接复制的对话示例）**
+
+1. 委派实现与自动验收、返工
+
+   ```text
+   请用 Codex Bridge 把当前仓库的安装和升级说明集中到 README 开篇。完成后运行 git diff --check 验收，并审查改动是否只涉及 README.md。发现问题就派回同一个任务修复，直到验收通过。
+   ```
+
+2. 只读代码或需求审核
+
+   ```text
+   请用 Codex Bridge 的 codex-review 模板，以只读模式审查当前需求是否可验收，并核对现有代码。只列出发现、对应的文件或需求条目及待确认问题，不修改文件。
+   ```
+
+3. 查看状态与面板
+
+   ```text
+   请打开 Codex Bridge 面板，并告诉我当前仓库有哪些任务正在运行、排队或等待审查。
+   ```
+
+4. 开启同对话复用后切换到无关任务
+
+   ```text
+   接下来是一个与前面无关的新任务。请用 Codex Bridge 盘点当前仓库中的文档入口，派发时设置 resume_session=false，单独开启一个新的 Codex 会话。
+   ```
+
+**长任务推荐用法**
+
+用 `/goal` 写明长任务的目标、完成条件和验收命令，再通过 Codex Bridge 派发。启用[桌面完成通知 Sidecar](#桌面完成通知配置sidecar)后，使用 `wait_seconds=0` 派发，收到 `nextAction: "end_turn"` 即可结束当前回合。Codex 和宿主验收命令运行完毕后，Sidecar 会自动唤醒原 Antigravity 对话进行审查，发现缺陷时可继续派发返工。
+
+---
+
 ## 工作流总览
 
 ```mermaid
@@ -102,45 +192,6 @@ flowchart LR
 
 > [!NOTE]
 > **使用前提与理性提示**：上述官方架构依据意味着 **Codex Bridge 本身不会引入因窃取凭证、反代转接、号池共享或绕过限制而导致的封号技术风险**；但账号安全最终仍取决于您的个人使用方式——请始终遵守 OpenAI 与 Google 当期有效的服务条款（Terms of Use / Terms of Service）及订阅配额限制（例如在低配额个人订阅下避免设置过高的并发与连续派发频率，且不要多人共享同一账号）。
-
----
-
-## 环境要求与快速开始
-
-### 前置条件
-- **Node.js 22+**（运行服务端及 `node --experimental-strip-types` 单元测试所需）
-- 已安装并完成登录认证的本地官方 **Codex CLI**（或已安装 **Codex Desktop**）
-- **Antigravity** 客户端
-
-### 安装与构建
-
-```bash
-git clone https://github.com/wwwwwhj/antigravity-codex-brige.git
-cd antigravity-codex-brige
-
-# 安装依赖
-npm install
-
-# 类型检查与单元测试
-npm run typecheck
-npm test
-
-# 构建全部产物并安装插件到 ~/.gemini/config/plugins/codex-bridge
-npm run install-plugin
-```
-
-`npm run install-plugin` 会构建 `dist/server.mjs`、`dist/hook.mjs`、`dist/completion.mjs`、`dist/viewer.mjs` 与 `dist/app.html`，并将其与 `plugin/` 目录同步复制至 `~/.gemini/config/plugins/codex-bridge`。
-
-安装完成后，请在 Antigravity 的 **MCP Servers** 设置中重启或刷新 `codex-bridge_codex_bridge` 服务（或触发 `RefreshMcpServers`），以加载最新构建的 MCP 服务二进制。
-
-#### 升级插件与版本变更
-
-1. 在仓库目录执行 `git pull`。
-2. 执行 `npm install` 更新依赖。
-3. 执行 `npm run install-plugin` 构建并安装插件。
-4. 在 Antigravity 的 **MCP Servers** 中重启或刷新 `codex-bridge_codex_bridge`。
-
-各版本的变更和升级说明见 [CHANGELOG.md](CHANGELOG.md)。后续每次迭代发版时，需同步更新 `CHANGELOG.md` 以及 `plugin/plugin.json`、`package.json`、`src/server/index.ts`、`README.md` 中的版本号。
 
 ---
 
