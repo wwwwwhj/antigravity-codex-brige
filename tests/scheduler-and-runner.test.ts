@@ -57,6 +57,7 @@ class FakeGitHelper implements GitHelper {
 }
 
 class ControllableRunner implements AgentRunner {
+  launcherName?: string;
   pidForRun = (index: number): number | null => 42000 + index;
 
   readonly runs: Array<{
@@ -75,7 +76,7 @@ class ControllableRunner implements AgentRunner {
       resolveFn = resolve;
     });
     const fakePid = this.pidForRun(this.runs.length);
-    options.onSpawn?.(fakePid);
+    options.onSpawn?.(fakePid, this.launcherName);
     const record = {
       options,
       aborted: false,
@@ -393,8 +394,14 @@ describe('Windows Codex launch', () => {
     assert.equal(args[args.indexOf('-C') + 1], canonicalizeCwd(dir));
     assert.equal(args[args.indexOf('-m') + 1], 'model & %PATH%!');
     assert.match(result.errorMessage, /STATUS_DLL_INIT_FAILED[\s\S]*user32\.dll/);
-    assert.equal(probeNoDaemonSupport(wrapper), true);
+    assert.equal(probeNoDaemonSupport(wrapper, 'codex-cli fixture'), true);
     assert.equal(fs.readFileSync(helpLog, 'utf8'), 'help\n');
+    fs.writeFileSync(wrapper, '@exit /b 1\r\n');
+    assert.equal(probeNoDaemonSupport(wrapper, 'codex-cli upgraded'), false);
+    fs.writeFileSync(wrapper, '@echo --no-daemon\r\n');
+    assert.equal(probeNoDaemonSupport(wrapper, 'codex-cli upgraded'), true);
+    fs.writeFileSync(wrapper, '@echo Options:\r\n');
+    assert.equal(probeNoDaemonSupport(wrapper, 'codex-cli downgraded'), false);
   });
 });
 
@@ -1279,6 +1286,7 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     const store = new BridgeStore(dataDir);
     const runner = new ControllableRunner();
     runner.pidForRun = () => process.pid;
+    runner.launcherName = process.platform === 'win32' ? 'node' : undefined;
     let identityQuery: ReturnType<typeof getProcessIdentityAsync> | undefined;
     const scheduler = new BridgeScheduler(store, runner, new FakeGitHelper(), (pid) => {
       identityQuery = getProcessIdentityAsync(pid);
@@ -1307,14 +1315,14 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     // Simulate abrupt crash recovery in a fresh BridgeStore
     for (const verified of [true, false]) {
       fs.writeFileSync(tasksPath, activeTasks, 'utf8');
-      const recoveredPids: Array<[number, string, string | null]> = [];
+      const recoveredPids: Array<[number, string, string | null, string?]> = [];
       const recovered = new BridgeStore(dataDir, {
         onRecoverActivePid: (...args) => {
           recoveredPids.push(args);
           return verified;
         },
       }).getTask(task.id);
-      assert.deepEqual(recoveredPids, [[process.pid, task.id, startTime]]);
+      assert.deepEqual(recoveredPids, [[process.pid, task.id, startTime, runner.launcherName]]);
       assert.equal(recovered?.status, 'aborted');
       assert.equal(recovered.process?.cleanExit, false);
       assert.match(recovered.events.at(-1)!.text, verified ? /已核对身份并请求终止/ : /未验证.*仅将任务标记为中断/);

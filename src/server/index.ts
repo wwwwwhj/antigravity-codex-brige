@@ -1269,7 +1269,7 @@ async function main(): Promise<void> {
   try {
     cleanupStaleOutputFiles();
     store = new BridgeStore(dataDir, {
-      onRecoverActivePid: (pid, _taskId, pidStartTime) => cleanupOrphanCodexPid(pid, pidStartTime),
+      onRecoverActivePid: (pid, _taskId, pidStartTime, launcherName) => cleanupOrphanCodexPid(pid, pidStartTime, launcherName),
     });
     scheduler = new BridgeScheduler(store, new CodexCliRunner(), new LocalGitHelper());
   } catch (err) {

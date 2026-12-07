@@ -24,7 +24,7 @@ export const PARENT_HOST_ENV_KEYS = [
   'AGENT_BRIDGE_CLIENT_SESSION_ID',
 ] as const;
 const parentHostEnvKeys = new Set<string>(PARENT_HOST_ENV_KEYS);
-const noDaemonSupportByPath = new Map<string, boolean>();
+const noDaemonSupportByPath = new Map<string, { version: string; supported: boolean }>();
 
 export function buildChildEnv(
   baseEnv: NodeJS.ProcessEnv = process.env,
@@ -85,7 +85,7 @@ export interface RunnerExecutionOptions {
   postTurnGraceMs?: number;
   exitCloseGraceMs?: number;
   customCodexPath?: string;
-  onSpawn?: (pid: number | null) => void;
+  onSpawn?: (pid: number | null, launcherName?: string) => void;
   onSessionId?: (sessionId: string) => void;
   onActivity?: (iso: string, phase: ProcessPhase) => void;
   onLogLine?: (line: string, terminalLine?: string) => void;
@@ -352,8 +352,8 @@ function prepareLaunch(binPath: string, args: string[]) {
   return { program, args: [...prefixArgs, ...args], options: { env } };
 }
 
-function probeCodex(binPath: string, flag: string): string {
-  const launch = prepareLaunch(binPath, [flag]);
+function probeCodex(binPath: string, ...args: string[]): string {
+  const launch = prepareLaunch(binPath, args);
   return execFileSync(launch.program, launch.args, {
     ...launch.options,
     timeout: 3_000,
@@ -375,18 +375,27 @@ export function codexHelpSupportsNoDaemon(helpText: string): boolean {
   return /(?:^|\s)--no-daemon(?:\s|,|$)/.test(helpText);
 }
 
-export function probeNoDaemonSupport(binPath: string): boolean {
+export function supportsCodexExec(binPath: string): boolean {
+  try {
+    const help = probeCodex(binPath, 'exec', '--help');
+    return /--output-last-message\b/.test(help) && /--skip-git-repo-check\b/.test(help) && /--json\b/.test(help);
+  } catch {
+    return false;
+  }
+}
+
+export function probeNoDaemonSupport(binPath: string, version: string | null): boolean {
   if (process.platform !== 'win32') return false;
   const cached = noDaemonSupportByPath.get(binPath);
-  if (cached !== undefined) return cached;
-  let supported = false;
+  if (version && cached?.version === version) return cached.supported;
+  noDaemonSupportByPath.delete(binPath);
   try {
-    supported = codexHelpSupportsNoDaemon(probeCodex(binPath, '--help'));
+    const supported = codexHelpSupportsNoDaemon(probeCodex(binPath, '--help'));
+    if (version) noDaemonSupportByPath.set(binPath, { version, supported });
+    return supported;
   } catch {
-    // Older or unavailable CLIs must still be launched without the flag.
+    return false;
   }
-  noDaemonSupportByPath.set(binPath, supported);
-  return supported;
 }
 
 export function formatWindowsSandboxInitHint(exitCode: number | null, stderrText: string): string | null {
@@ -539,7 +548,7 @@ export class CodexCliRunner implements AgentRunner {
       ephemeral: options.ephemeral,
       outputFile,
       resumeSessionId: options.resumeSessionId,
-      noDaemon: process.platform === 'win32' && probeNoDaemonSupport(binary.path),
+      noDaemon: process.platform === 'win32' && probeNoDaemonSupport(binary.path, binary.version),
     });
 
     const postTurnGraceMs = options.postTurnGraceMs ?? DEFAULT_POST_TURN_GRACE_MS;
@@ -583,7 +592,9 @@ export class CodexCliRunner implements AgentRunner {
       }
 
       childPid = child.pid;
-      options.onSpawn?.(childPid ?? null);
+      const batchLauncher = process.platform === 'win32' && /\.(cmd|bat)$/i.test(binary.path!)
+        ? path.basename(child.spawnfile).replace(/\.exe$/i, '').toLowerCase() : undefined;
+      options.onSpawn?.(childPid ?? null, batchLauncher);
       options.onActivity?.(new Date().toISOString(), 'running');
       options.onLogLine?.(`[process.spawn] pid=${childPid ?? 'unknown'}`);
 

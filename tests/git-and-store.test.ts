@@ -7,17 +7,21 @@ import { it } from 'node:test';
 import { cleanupOrphanCodexPid, getProcessIdentity, getProcessIdentityAsync, LocalGitHelper } from '../src/server/git-utils.ts';
 import { BridgeStore, writeJsonAtomic } from '../src/server/store.ts';
 
-for (const [scenario, expectedStartTime, name, alive, terminated] of [
+for (const [scenario, expectedStartTime, name, alive, terminated, launcher] of [
   ['matching Codex identity', '12345', 'codex.exe', true, true],
   ['PID reused by another Codex session', '67890', 'codex.exe', true, false],
   ['legacy record without a start time', null, 'codex.exe', true, false],
   ['different executable name', '12345', 'node.exe', true, false],
+  ['matching node wrapper', '12345', 'node', true, true, 'node'],
+  ['matching cmd wrapper', '12345', 'cmd', true, true, 'cmd'],
+  ['wrapper PID reused', '67890', 'node', true, false, 'node'],
+  ['wrong wrapper', '12345', 'cmd', true, false, 'node'],
   ['exited process', '12345', 'codex.exe', false, false],
 ] as const) {
   it(`only terminates a verified orphan process tree: ${scenario}`, () => {
     const pid = 1234;
     const calls: unknown[] = [];
-    const result = cleanupOrphanCodexPid(pid, expectedStartTime, {
+    const result = cleanupOrphanCodexPid(pid, expectedStartTime, launcher, {
       isPidAlive: (actualPid) => {
         assert.ok(expectedStartTime);
         assert.equal(actualPid, pid);

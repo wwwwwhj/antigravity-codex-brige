@@ -82,6 +82,7 @@ export type ProcessPhase =
 export interface ProcessState {
   pid: number | null;
   pidStartTime: string | null;
+  launcherName?: string;
   phase: ProcessPhase;
   exitCode: number | null;
   exitSignal: string | null;

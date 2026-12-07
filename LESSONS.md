@@ -11,7 +11,7 @@
 
 - **症状**：Codex 退出码为 `-1073741502`（无符号表示 `3221225794`），或 stderr 出现 `0xC0000142` / `STATUS_DLL_INIT_FAILED`。
 - **根因**：Antigravity 的 `WinSta0\exebox-*` 桌面可能让 Windows 沙箱 `mxc` 无法初始化 `user32.dll`。
-- **规则**：Windows 上先探测顶层 `codex --help`，检测到支持后才在 `exec` 或 `exec resume` 前加入 `--no-daemon`。探测失败或旧版 CLI 继续使用原有参数。识别退出码或 stderr 时保留专门的故障提示。见 [codex-runner.ts](src/server/codex-runner.ts)。
+- **规则**：Windows 上先探测顶层 `codex --help`，成功探测的结果按路径和 CLI 版本缓存，失败时下次重试。检测到支持后才在 `exec` 或 `exec resume` 前加入 `--no-daemon`。探测失败或旧版 CLI 继续使用原有参数。识别退出码或 stderr 时保留专门的故障提示。见 [codex-runner.ts](src/server/codex-runner.ts)。
 - **回归检查**：检查帮助文本中的完整旗标、两种执行形式的参数位置、两种退出码和 stderr 匹配。见 [scheduler-and-runner.test.ts](tests/scheduler-and-runner.test.ts)。
 
 ## 3. 隔离宿主会话环境
@@ -25,7 +25,7 @@
 
 - **症状**：服务重启后，任务记录里的 PID 可能已被另一进程复用。
 - **根因**：PID 只在进程存活期间代表该进程。旧任务记录还可能缺少启动时间。
-- **规则**：持久化 `pidStartTime`。恢复时只有当前进程的启动时间匹配、且进程名通过 Codex 检查，才终止进程树。旧记录缺少启动时间时跳过终止。见 [store.ts](src/server/store.ts) 和 [scheduler.ts](src/server/scheduler.ts)。
+- **规则**：持久化 `pidStartTime`。恢复时只有当前进程的启动时间匹配、且进程名通过 Codex 检查（Windows 批处理启动的任务核对派发时记录的 node 或 cmd 启动器名称），才终止进程树。旧记录缺少启动时间时跳过终止。见 [store.ts](src/server/store.ts) 和 [scheduler.ts](src/server/scheduler.ts)。
 - **回归检查**：覆盖正确身份、PID 复用、旧记录、可执行文件名不符和进程已退出。另检查迟到的进程身份不会写入已退出或已切换轮次的任务。见 [git-and-store.test.ts](tests/git-and-store.test.ts) 和 [scheduler-and-runner.test.ts](tests/scheduler-and-runner.test.ts)。
 
 ## 5. 原子 JSON 与 Windows 短时文件锁

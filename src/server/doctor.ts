@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { DoctorCheck, DoctorReport } from '../shared/types.ts';
-import { CodexCliRunner, probeNoDaemonSupport, resolveLaunchTarget, type AgentRunner } from './codex-runner.ts';
+import { CodexCliRunner, probeNoDaemonSupport, supportsCodexExec, resolveLaunchTarget, type AgentRunner } from './codex-runner.ts';
 import { probeDataDirLock, resolveDataDir } from './data-dir-lock.ts';
 
 export function readDoctorOption(name: string): string | undefined {
@@ -24,10 +24,13 @@ function checkCodex(runner: AgentRunner, customPath?: string): DoctorCheck {
 
   const detail = [`来源: ${binary.source}`, `路径: ${binary.path}`];
   if (!binary.version) return { id, label, status: 'fail', summary: 'Codex CLI 版本探测失败', detail: detail.join('\n') };
+  if (!/^codex(?:-cli)?\s/i.test(binary.version) && !supportsCodexExec(binary.path)) {
+    return { id, label, status: 'fail', summary: '未识别为兼容的 Codex CLI', detail: [...detail, binary.version].join('\n') };
+  }
   if (process.platform === 'win32') {
     const target = resolveLaunchTarget(binary.path);
     const shim = target.unwrappedShim ? '已展开' : /\.(cmd|bat)$/i.test(binary.path) ? '由 cmd.exe 启动' : '不适用';
-    detail.push(`Windows shim: ${shim}`, `--no-daemon: ${probeNoDaemonSupport(binary.path) ? '支持' : '未检测到支持'}`);
+    detail.push(`Windows shim: ${shim}`, `--no-daemon: ${probeNoDaemonSupport(binary.path, binary.version) ? '支持' : '未检测到支持'}`);
   }
   return { id, label, status: 'ok', summary: binary.version, detail: detail.join('\n') };
 }

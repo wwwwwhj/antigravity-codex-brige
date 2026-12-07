@@ -83,6 +83,8 @@ it('reports Codex, a real data-dir lock, Sidecar config, and installed artifacts
     lock.release();
   }
 
+  version = process.version;
+  assert.equal((await runDoctorReport(options)).checks.find(c => c.id === 'codex')?.status, 'fail');
   version = null;
   assert.equal((await runDoctorReport(options)).checks.find(c => c.id === 'codex')?.status, 'fail');
   found = false;

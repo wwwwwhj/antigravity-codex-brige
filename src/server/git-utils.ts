@@ -463,11 +463,15 @@ interface OrphanCleanupHooks {
 export function cleanupOrphanCodexPid(
   pid: number,
   expectedStartTime?: string | null,
+  expectedLauncher?: string,
   hooks: OrphanCleanupHooks = {},
 ): boolean {
   if (!expectedStartTime || !(hooks.isPidAlive ?? isPidAlive)(pid)) return false;
   const identity = (hooks.getProcessIdentity ?? getProcessIdentity)(pid);
-  if (!identity || !/codex/i.test(identity.name) || identity.startTime !== expectedStartTime) return false;
+  if (!identity || identity.startTime !== expectedStartTime) return false;
+  if (expectedLauncher) {
+    if (!/^(?:node|cmd)$/.test(expectedLauncher) || identity.name.toLowerCase() !== expectedLauncher) return false;
+  } else if (!/codex/i.test(identity.name)) return false;
   (hooks.terminateProcessTree ?? terminateProcessTree)(pid, { force: true });
   return true;
 }

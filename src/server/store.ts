@@ -60,6 +60,7 @@ function normalizeProcessState(raw: unknown): ProcessState {
   return {
     pid: typeof obj.pid === 'number' && Number.isInteger(obj.pid) && obj.pid > 0 ? obj.pid : null,
     pidStartTime: typeof obj.pidStartTime === 'string' && obj.pidStartTime.trim() ? obj.pidStartTime : null,
+    ...(typeof obj.launcherName === 'string' && /^(?:node|cmd)$/.test(obj.launcherName) ? { launcherName: obj.launcherName } : {}),
     phase: typeof obj.phase === 'string' && validPhases.has(obj.phase) ? obj.phase : 'idle',
     exitCode: typeof obj.exitCode === 'number' ? obj.exitCode : null,
     exitSignal: typeof obj.exitSignal === 'string' ? obj.exitSignal : null,
@@ -145,7 +146,7 @@ export function writeJsonAtomic(
 }
 
 export interface BridgeStoreOptions {
-  onRecoverActivePid?: (pid: number, taskId: string, pidStartTime: string | null) => boolean | void;
+  onRecoverActivePid?: (pid: number, taskId: string, pidStartTime: string | null, launcherName?: string) => boolean | void;
 }
 
 export class BridgeStore {
@@ -235,7 +236,7 @@ export class BridgeStore {
           if (proc.pidStartTime) {
             let terminated = false;
             try {
-              terminated = options.onRecoverActivePid?.(proc.pid, normalized.id, proc.pidStartTime) === true;
+              terminated = options.onRecoverActivePid?.(proc.pid, normalized.id, proc.pidStartTime, proc.launcherName) === true;
             } catch {
               // ignore orphan cleanup failure
             }

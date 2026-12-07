@@ -1220,7 +1220,7 @@ export class BridgeScheduler {
         resumeSessionId: targetResumeId,
         timeoutMs: settings.timeoutMinutes > 0 ? settings.timeoutMinutes * 60 * 1000 : 0,
         customCodexPath: settings.codexPath,
-        onSpawn: (pid) => {
+        onSpawn: (pid, launcherName) => {
           const currentSpawnSeq = ++spawnSeq;
           const current = this.store.getTask(task.id);
           if (!current) return;
@@ -1238,7 +1238,9 @@ export class BridgeScheduler {
             const latest = this.store.getTask(task.id);
             if (latest?.status !== 'working' || latest.process?.pid !== pid ||
               latest.process.phase === 'exited' || latest.process.phase === 'verifying') return;
+            if (launcherName && identity.name.toLowerCase() !== launcherName) return;
             latest.process.pidStartTime = identity.startTime;
+            if (launcherName) latest.process.launcherName = launcherName;
             this.flushTaskUpsertSafe(latest, 'pidStartTime');
           });
         },
