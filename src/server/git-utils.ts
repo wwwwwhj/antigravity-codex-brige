@@ -21,7 +21,7 @@ export interface RepoMeta {
 
 export interface GitHelper {
   inspectRepoMeta(cwd: string): Promise<RepoMeta>;
-  collectDiffs(cwd: string): Promise<DiffFileEntry[]>;
+  collectDiffs(cwd: string, baseCommit?: string): Promise<DiffFileEntry[]>;
   runVerifyCommand(
     cwd: string,
     command: string,
@@ -86,17 +86,20 @@ export class LocalGitHelper implements GitHelper {
     };
   }
 
-  async collectDiffs(cwd: string): Promise<DiffFileEntry[]> {
+  async collectDiffs(cwd: string, baseCommit?: string): Promise<DiffFileEntry[]> {
     const normalized = canonicalizeCwd(cwd);
     if (!fs.existsSync(normalized)) return [];
 
     const rootRes = await runGit(normalized, ['rev-parse', '--show-toplevel']);
     if (!rootRes.ok) return [];
     const root = rootRes.stdout.replace(/\r?\n$/, '');
-    const statusRes = await runGit(root, ['status', '--porcelain=v1', '-z', '-uall']);
+    // Integrated task commits have a clean index; compare them to the target before fast-forward.
+    const statusRes = await runGit(root, baseCommit
+      ? ['diff', '--name-status', '--no-renames', '-z', baseCommit, 'HEAD']
+      : ['status', '--porcelain=v1', '-z', '-uall']);
     if (!statusRes.ok || !statusRes.stdout) return [];
 
-    const numstatRes = await runGit(root, ['diff', '--numstat', '-z', 'HEAD']);
+    const numstatRes = await runGit(root, ['diff', '--numstat', '-z', ...(baseCommit ? ['--no-renames', baseCommit, 'HEAD'] : ['HEAD'])]);
     const statMap = new Map<string, { additions: number; deletions: number }>();
     if (numstatRes.ok) {
       const fields = numstatRes.stdout.split('\0').values();
@@ -119,8 +122,9 @@ export class LocalGitHelper implements GitHelper {
     const records = statusRes.stdout.split('\0').values();
     for (const record of records) {
       if (!record || results.length >= MAX_FILES) break;
-      const code = record.slice(0, 2).trim() || 'M';
-      const relPath = record.slice(3);
+      const code = baseCommit ? record : record.slice(0, 2).trim() || 'M';
+      const relPath = baseCommit ? records.next().value : record.slice(3);
+      if (!relPath) break;
       const oldPath = /[RC]/.test(code) ? records.next().value : undefined;
 
       const absPath = path.resolve(root, relPath);
@@ -165,7 +169,7 @@ export class LocalGitHelper implements GitHelper {
           }
         } else {
           const fileDiff = await runGit(root, [
-            '--literal-pathspecs', 'diff', 'HEAD', '--', relPath, ...(oldPath ? [oldPath] : []),
+            '--literal-pathspecs', 'diff', ...(baseCommit ? [baseCommit, 'HEAD'] : ['HEAD']), '--', relPath, ...(oldPath ? [oldPath] : []),
           ]);
           diff = fileDiff.ok
             ? truncateText(fileDiff.stdout.trim(), MAX_DIFF_CHARS_PER_FILE)

@@ -255,7 +255,7 @@ let scheduler!: BridgeScheduler;
 const server = new Server(
   {
     name: 'codex-bridge',
-    version: '0.1.0',
+    version: '0.5.0',
   },
   {
     capabilities: {
@@ -670,6 +670,13 @@ const TOOLS = [
     inputSchema: { type: 'object', properties: {} },
     _meta: { ui: { visibility: ['app'] } },
   },
+  {
+    name: 'app_refresh_quota',
+    title: 'Refresh Local Codex Quota',
+    description: 'Internal UI tool to read the latest local Codex quota snapshot once on demand.',
+    inputSchema: { type: 'object', properties: {} },
+    _meta: { ui: { visibility: ['app'] } },
+  },
 ];
 
 server.setRequestHandler(ListResourcesRequestSchema, async () => ({
@@ -1080,7 +1087,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         `- 委派闭环模式: ${s.delegationLoopMode} | 返工自动续跑原会话: ${s.autoResumeRework}`,
         `- 并发槽位: ${snap.runningCount}/${s.maxConcurrent} 运行中, ${snap.queuedCount} 排队中 | 超限策略: ${s.overflowPolicy} | 同目录写锁: ${s.workspaceWriteLock}`,
         `- 单次超时上限: ${s.timeoutMinutes === 0 ? '不限' : `${s.timeoutMinutes} 分钟`} | 每小时软上限: ${snap.hourlyCounter.count}/${s.hourlyCap === 0 ? '不限' : s.hourlyCap}`,
-        `- 被动观测本机 Codex 额度: ${s.observeLocalQuota ? '开启' : '关闭'}`,
+        `- 自动扫描本机 Codex 额度: ${s.observeLocalQuota ? '开启' : '关闭'}`,
         ...(quotaSummary ? [`- 最近本地额度水位（只读观测）: ${quotaSummary}`] : []),
       ].join('\n');
 
@@ -1208,6 +1215,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     case 'app_detect_codex': {
       scheduler.refreshCodexBinary();
       return snapshotResult('codex binary refreshed');
+    }
+
+    case 'app_refresh_quota': {
+      const rl = await scheduler.refreshLatestRateLimits(true, undefined, { manual: true });
+      return snapshotResult(rl ? 'quota refreshed' : 'no local quota found');
     }
 
     default:

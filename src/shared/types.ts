@@ -110,7 +110,17 @@ export interface TaskEvent {
   };
 }
 
+export interface TaskWorktree {
+  root: string;
+  target: string;
+  branch: string;
+  dir: string;
+  cwd: string;
+}
+
 export interface BridgeTask {
+  isolatedRun?: boolean;
+  worktree?: TaskWorktree;
   id: string;
   conversationId: string;
   conversationTitle: string;
@@ -173,6 +183,7 @@ export interface BridgeSettings {
   maxConcurrent: number;
   overflowPolicy: OverflowPolicy;
   workspaceWriteLock: boolean;
+  worktreeMode: boolean;
   timeoutMinutes: number;
   hourlyCap: number;
   defaultSandbox: SandboxMode;

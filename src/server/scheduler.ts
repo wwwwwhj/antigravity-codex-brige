@@ -21,6 +21,7 @@ import {
 } from '../shared/rate-limit.ts';
 import { ACCOUNT_OR_RATE_LIMIT_ERROR_RE, getReworkStopReason, getWaitStopReason, hasResumableSession } from '../shared/task-guards.ts';
 import type { AgentRunner, RunningHandle } from './codex-runner.ts';
+import { checkTaskWorktree, createTaskWorktree, integrateTaskWorktree, prepareDependencies, publishTaskWorktree, taskHead } from './task-worktree.ts';
 import { canonicalizeCwd, getProcessIdentityAsync, isPidAlive, type GitHelper } from './git-utils.ts';
 import { createIdleProcessState, type BridgeStore } from './store.ts';
 import { desktopDelivery, signalDesktopResult } from './desktop-wake.ts';
@@ -164,6 +165,7 @@ export class BridgeScheduler {
   private readonly runner: AgentRunner;
   private readonly git: GitHelper;
   private readonly lookupProcessIdentity: typeof getProcessIdentityAsync;
+  private readonly integrations = new Map<string, Promise<void>>();
   private readonly activeHandles = new Map<string, ActiveExecutionControl>();
   private readonly preparingDispatch = new Set<string>();
   private readonly queue = new Map<
@@ -232,39 +234,35 @@ export class BridgeScheduler {
     }
   }
 
-  async refreshLatestRateLimits(force = false, codexHome?: string): Promise<CodexRateLimitsSnapshot | null> {
-    if (!this.store.getSettings().observeLocalQuota) {
-      this.latestRateLimits = null;
-      this.lastRateLimitsScanMs = 0;
-      return null;
+  async refreshLatestRateLimits(
+    force = false,
+    codexHome?: string,
+    options: { manual?: boolean } = {},
+  ): Promise<CodexRateLimitsSnapshot | null> {
+    if (!options.manual) {
+      if (!this.store.getSettings().observeLocalQuota) return this.latestRateLimits;
+      if (!force && Date.now() - this.lastRateLimitsScanMs < 15_000) return this.latestRateLimits;
+      if (this.rateLimitsRefreshInFlight) return this.rateLimitsRefreshInFlight;
     }
-    if (!force && Date.now() - this.lastRateLimitsScanMs < 15_000) {
-      return this.latestRateLimits;
-    }
-    if (this.rateLimitsRefreshInFlight) {
-      return this.rateLimitsRefreshInFlight;
-    }
-    this.rateLimitsRefreshInFlight = (async () => {
-      try {
-        const latest = await readLatestLocalRateLimits(codexHome);
-        if (!this.store.getSettings().observeLocalQuota) {
-          this.latestRateLimits = null;
-          this.lastRateLimitsScanMs = 0;
-          return null;
+    const scan = readLatestLocalRateLimits(codexHome)
+      .catch(() => null)
+      .then((latest) => {
+        if (!options.manual && (this.rateLimitsRefreshInFlight !== scan || !this.store.getSettings().observeLocalQuota)) {
+          return this.latestRateLimits;
         }
-        this.lastRateLimitsScanMs = Date.now();
         if (latest) {
           this.mergeLatestRateLimits(this.enrichRateLimitsSource(latest));
         }
+        if (latest || !options.manual) {
+          this.lastRateLimitsScanMs = Date.now();
+        }
         return this.latestRateLimits;
-      } catch {
-        this.lastRateLimitsScanMs = Date.now();
-        return this.store.getSettings().observeLocalQuota ? this.latestRateLimits : null;
-      } finally {
-        this.rateLimitsRefreshInFlight = null;
-      }
-    })();
-    return this.rateLimitsRefreshInFlight;
+      })
+      .finally(() => {
+        if (this.rateLimitsRefreshInFlight === scan) this.rateLimitsRefreshInFlight = null;
+      });
+    if (!options.manual) this.rateLimitsRefreshInFlight = scan;
+    return scan;
   }
 
   private notifyStateChange(taskId: string): void {
@@ -312,7 +310,7 @@ export class BridgeScheduler {
       settings: this.store.getSettings(),
       hourlyCounter: this.store.getHourlyCounter(),
       codexBinary: this.cachedBinary,
-      codexRateLimits: this.store.getSettings().observeLocalQuota ? this.latestRateLimits : null,
+      codexRateLimits: this.latestRateLimits,
       runningCount,
       queuedCount,
       serverTime: new Date().toISOString(),
@@ -428,6 +426,7 @@ export class BridgeScheduler {
     let nextCwd: { cwd: string; project: string; branch: string } | null = null;
     if (typeof input.cwd === 'string' && input.cwd.trim()) {
       const resolvedCwd = canonicalizeCwd(input.cwd);
+      if (task.worktree && resolvedCwd !== task.cwd) throw new Error('请先处理已有工作树，再更换任务目录。');
       const repo = await this.git.inspectRepoMeta(resolvedCwd);
       if (this.store.getTask(task.id) !== task || ['working', 'queued'].includes(task.status) ||
           (!forDispatch && this.preparingDispatch.has(task.id))) {
@@ -563,7 +562,7 @@ export class BridgeScheduler {
           prevSessionId &&
           !task.ephemeral &&
           !prevMeta.ephemeral &&
-          task.cwd === prevMeta.cwd &&
+          (task.worktree?.cwd ?? task.cwd) === prevMeta.cwd &&
           task.sandbox === prevMeta.sandbox,
       );
     } else {
@@ -735,6 +734,7 @@ export class BridgeScheduler {
         (w) =>
           w.id !== task.id &&
           (w.sandbox === 'workspace-write' || Boolean(w.verifyCommand)) &&
+          !((task.status === 'queued' ? task.isolatedRun : task.worktree || (settings.worktreeMode && task.sandbox === 'workspace-write')) && w.isolatedRun) &&
           isWorkspaceLockConflict(w.cwd, task.cwd),
       );
       if (conflict) {
@@ -802,6 +802,8 @@ export class BridgeScheduler {
       return { ok: false, status: 'error', message: '指令内容不能为空', task };
     }
 
+    const isolate = Boolean(task.worktree || (this.store.getSettings().worktreeMode && task.sandbox === 'workspace-write'));
+    if (continueOnly && isolate && !task.worktree) return { ok: false, status: 'blocked', message: '新工作树需要重新派发任务。', task };
     const guard = this.evaluateGuard(task);
     const draftChanged = !continueOnly && draftPrompt !== undefined && draftPrompt !== task.draftPrompt;
     if (draftChanged) {
@@ -818,11 +820,12 @@ export class BridgeScheduler {
       };
     }
 
-    const canResume = Boolean((continueOnly || resumeSession) && hasResumableSession(task));
+    const canResume = Boolean((!isolate || task.worktree) && (continueOnly || resumeSession) && hasResumableSession(task));
     const resumedSessionId = canResume ? task.codexSessionId!.trim() : null;
 
     // Each accepted dispatch owns its callback, including queued rework on a previously reviewed task.
     const beforeDispatch = { ...task, desktopWake: task.desktopWake, lastSessionMeta: task.lastSessionMeta };
+    task.isolatedRun = isolate;
     task.desktopWake = desktopConversationId ? { conversationId: desktopConversationId, runId: randomUUID() } : undefined;
 
     try {
@@ -934,7 +937,9 @@ export class BridgeScheduler {
     const prevObserve = this.store.getSettings().observeLocalQuota;
     const updated = this.store.saveSettings(patch);
     if (!updated.observeLocalQuota) {
-      this.latestRateLimits = null;
+      if (this.latestRateLimits?.sourceKind !== 'bridge') this.latestRateLimits = null;
+      // Invalidate the pending automatic scan even if the setting is quickly re-enabled.
+      this.rateLimitsRefreshInFlight = null;
       this.lastRateLimitsScanMs = 0;
     } else if (!prevObserve) {
       this.lastRateLimitsScanMs = 0;
@@ -1024,6 +1029,10 @@ export class BridgeScheduler {
         ? task.codexSessionId.trim()
         : undefined;
 
+    const isolated = task.isolatedRun === true;
+    if (task.worktree && task.sandbox !== 'workspace-write') throw new Error('保留的工作树需要写任务才能继续集成。');
+    let executionCwd = task.cwd;
+    let dependencyFingerprint: string | undefined;
     const previousSummary = task.lastMessage?.trim() || '';
     const previousFiles = task.files.map((f) => f.path).slice(0, 12);
 
@@ -1065,6 +1074,8 @@ export class BridgeScheduler {
     this.store.incrementHourlyCounter();
     this.queue.delete(task.id);
 
+    const setupAbort = new AbortController();
+    let releaseIntegration: (() => void) | undefined;
     let cancelRequested = false;
     let verifyAbort: AbortController | null = null;
     let runnerHandle: RunningHandle | null = null;
@@ -1075,6 +1086,7 @@ export class BridgeScheduler {
       terminal: new LiveTerminal(),
       abort: (force = false) => {
         cancelRequested = true;
+        setupAbort.abort();
         runnerHandle?.abort(force);
         verifyAbort?.abort();
       },
@@ -1084,7 +1096,7 @@ export class BridgeScheduler {
 
     const spawnRunner = (targetResumeId?: string, runPrompt = prompt) =>
       this.runner.run({
-        cwd: task.cwd,
+        cwd: executionCwd,
         prompt: runPrompt,
         sandbox: task.sandbox,
         model: task.model || undefined,
@@ -1156,16 +1168,30 @@ export class BridgeScheduler {
       });
 
     this.activeHandles.set(task.id, control);
-    let handle: RunningHandle;
+    let handle: RunningHandle | undefined;
     try {
-      handle = spawnRunner(resumeSessionId);
+      if (!isolated) handle = spawnRunner(resumeSessionId);
     } catch (err) {
       this.activeHandles.delete(task.id);
       throw err;
     }
-    runnerHandle = handle;
+    runnerHandle = handle ?? null;
 
     const executeAndMaybeFallback = async () => {
+      if (!handle) {
+        const retained = Boolean(task.worktree);
+        const w = task.worktree ?? await createTaskWorktree(task.cwd);
+        task.worktree = w;
+        this.appendLog(task, run, `[worktree] ${w.branch} → ${w.target} · ${w.dir}`);
+        this.flushTaskUpsert(task);
+        await checkTaskWorktree(w);
+        setupAbort.signal.throwIfAborted();
+        executionCwd = w.cwd;
+        dependencyFingerprint = await prepareDependencies(w, setupAbort.signal);
+        setupAbort.signal.throwIfAborted();
+        handle = spawnRunner(retained ? resumeSessionId : undefined);
+        runnerHandle = handle;
+      }
       const firstRes = await handle.promise;
       if (
         !continueOnly && resumeSessionId &&
@@ -1217,7 +1243,7 @@ export class BridgeScheduler {
         }
         if (res.success && current.codexSessionId) {
           current.lastSessionMeta = {
-            cwd: current.cwd,
+            cwd: executionCwd,
             sandbox: current.sandbox,
             ephemeral: current.ephemeral,
           };
@@ -1235,9 +1261,11 @@ export class BridgeScheduler {
               sourceTaskTitle: current.title,
             }
           : null;
-        if (taskRateLimits && this.store.getSettings().observeLocalQuota) {
+        if (taskRateLimits) {
           this.mergeLatestRateLimits(taskRateLimits);
-          this.lastRateLimitsScanMs = Date.now();
+          if (this.store.getSettings().observeLocalQuota) {
+            this.lastRateLimitsScanMs = Date.now();
+          }
         }
         current.process = {
           ...(current.process ?? createIdleProcessState()),
@@ -1269,9 +1297,10 @@ export class BridgeScheduler {
             text: res.lastMessage || 'Codex 已完成执行（未返回附加文本摘要）。',
           });
 
-          if (!cancelRequested && current.verifyCommand) {
+          const verify = async () => {
+            if (cancelRequested || !current.verifyCommand) return;
             current.process = {
-              ...current.process,
+              ...(current.process ?? createIdleProcessState()),
               phase: 'verifying',
               lastEventAt: new Date().toISOString(),
             };
@@ -1280,7 +1309,7 @@ export class BridgeScheduler {
             verifyAbort = new AbortController();
             try {
               current.verifyResult = await this.git.runVerifyCommand(
-                current.cwd,
+                executionCwd,
                 current.verifyCommand,
                 settings.timeoutMinutes > 0
                   ? Math.min(15 * 60 * 1000, settings.timeoutMinutes * 60 * 1000)
@@ -1305,13 +1334,12 @@ export class BridgeScheduler {
             } finally {
               verifyAbort = null;
               current.process = {
-                ...current.process,
+                ...(current.process ?? createIdleProcessState()),
                 phase: 'exited',
                 lastEventAt: new Date().toISOString(),
               };
             }
             if (cancelRequested) {
-              status = 'aborted';
               current.errorMessage = '验收命令已被手动中止';
               current.events.push({
                 id: `ev_${Date.now()}_verify_abort`,
@@ -1320,9 +1348,62 @@ export class BridgeScheduler {
                 text: '已手动中止宿主机验收命令。',
               });
             }
-          }
+          };
 
-          if (!this.shuttingDown) {
+          const w = current.worktree;
+          if (isolated && w && !cancelRequested) {
+            const key = normalizeCwdKey(w.root);
+            const previous = this.integrations.get(key);
+            let unlock!: () => void;
+            const pending = new Promise<void>(resolve => { unlock = resolve; });
+            this.integrations.set(key, pending);
+            releaseIntegration = () => {
+              if (this.integrations.get(key) === pending) this.integrations.delete(key);
+              unlock();
+            };
+            await previous;
+            setupAbort.signal.throwIfAborted();
+            current.files = await this.git.collectDiffs(executionCwd);
+            setupAbort.signal.throwIfAborted();
+            for (let attempt = 0; attempt < 2; attempt++) {
+              let integration = await integrateTaskWorktree(w);
+              if (integration.conflicts) {
+                this.appendLog(current, run, '[worktree] 正在处理冲突：' + integration.conflicts);
+                setupAbort.signal.throwIfAborted();
+                const repair = spawnRunner(current.ephemeral ? undefined : current.codexSessionId ?? undefined,
+                  '在当前任务工作树解决下列 Git 合并冲突。保留双方意图，用 git add 标记已解决文件；遇到互斥要求请保留冲突并说明。不要切换分支。原任务：' +
+                  prompt + '\n冲突文件：' + integration.conflicts);
+                runnerHandle = repair;
+                const result = await repair.promise;
+                setupAbort.signal.throwIfAborted();
+                if (!result.success) throw new Error(result.errorMessage || '合并冲突修复失败');
+                integration = await integrateTaskWorktree(w);
+                if (integration.conflicts) throw new Error('仍有冲突：' + integration.conflicts);
+              }
+              const targetHead = integration.targetHead;
+              const verifiedHead = await taskHead(w.dir);
+              current.files = await this.git.collectDiffs(executionCwd, targetHead);
+              dependencyFingerprint = await prepareDependencies(w, setupAbort.signal, dependencyFingerprint);
+              setupAbort.signal.throwIfAborted();
+              await verify();
+              if (cancelRequested || this.shuttingDown) break;
+              if (current.verifyResult?.passed === false) {
+                status = 'failed';
+                current.errorMessage = '验收失败，已保留工作树：' + w.dir;
+              } else {
+                if (attempt === 0 && await taskHead(w.root) !== targetHead) {
+                  this.appendLog(current, run, '[worktree] 目标分支已前进，重新集成并验收');
+                  continue;
+                }
+                await publishTaskWorktree(w, targetHead, verifiedHead, setupAbort.signal);
+                for (const file of current.files) file.absPath = path.join(w.root, file.path);
+                delete current.worktree;
+                this.appendLog(current, run, '[worktree] 已合入 ' + w.target + ' 并清理工作树');
+              }
+              break;
+            }
+          } else if (!isolated && !this.shuttingDown) {
+            await verify();
             // Verification can modify the working tree that the review will show.
             try {
               current.files = await this.git.collectDiffs(current.cwd);
@@ -1330,9 +1411,9 @@ export class BridgeScheduler {
               // keep previous files
             }
           }
-          if (cancelRequested && status !== 'aborted') {
+          if (cancelRequested) {
             status = 'aborted';
-            current.errorMessage = '任务在收尾阶段被手动中止';
+            current.errorMessage ||= '任务在收尾阶段被手动中止';
           }
         } else {
           status = 'failed';
@@ -1360,7 +1441,7 @@ export class BridgeScheduler {
             text: res.errorMessage || 'Codex 执行失败',
           });
           try {
-            current.files = await this.git.collectDiffs(current.cwd);
+            current.files = await this.git.collectDiffs(executionCwd);
           } catch {
             // ignore
           }
@@ -1385,7 +1466,7 @@ export class BridgeScheduler {
         const msg = err instanceof Error ? err.message : String(err);
         current.status = cancelRequested ? 'aborted' : 'failed';
         if (!cancelRequested) current.consecutiveFailures = (current.consecutiveFailures ?? 0) + 1;
-        current.errorMessage = `内部执行异常: ${msg}`;
+        current.errorMessage = current.worktree ? `工作树任务失败：${msg}（${current.worktree.dir}）` : `内部执行异常: ${msg}`;
         current.finishedAt = errTime;
         current.updatedAt = errTime;
         current.elapsedMs = current.startedAt
@@ -1402,6 +1483,7 @@ export class BridgeScheduler {
         this.publishResult(current);
       })
       .finally(() => {
+        releaseIntegration?.();
         control.terminal.finish(task.errorMessage || task.status);
         this.activeHandles.delete(task.id);
         if (!this.shuttingDown) {

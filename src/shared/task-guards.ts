@@ -8,7 +8,7 @@ export const ACCOUNT_OR_RATE_LIMIT_ERROR_RE =
 export function hasResumableSession(task: BridgeTask): boolean {
   const meta = task.lastSessionMeta;
   return Boolean(task.codexSessionId?.trim() && !task.ephemeral &&
-    (!meta || (!meta.ephemeral && meta.cwd === task.cwd && meta.sandbox === task.sandbox)));
+    (!meta || (!meta.ephemeral && meta.cwd === (task.worktree?.cwd ?? task.cwd) && meta.sandbox === task.sandbox)));
 }
 
 export function getWaitStopReason(

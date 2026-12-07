@@ -162,7 +162,6 @@ function renderQuotaWindowRow(win: RateLimitWindow, nowMs: number, detailed = fa
 }
 
 function renderRateLimitsOverviewCard(rl: CodexRateLimitsSnapshot | null | undefined, nowMs = Date.now()): string {
-  if (uiState.snapshot?.settings.observeLocalQuota === false) return '';
   if (!rl || (!rl.primary && !rl.secondary)) return '';
   const cooling = isQuotaCoolingDown(rl, nowMs);
   const windows = [rl.primary, rl.secondary].filter((w): w is RateLimitWindow => Boolean(w));
@@ -188,7 +187,10 @@ function renderRateLimitsOverviewCard(rl: CodexRateLimitsSnapshot | null | undef
     <div class="quota-grid">${windows.map((w) => renderQuotaWindowRow(w, nowMs, true)).join('')}</div>
     <div class="quota-source-bar">
       <span class="quota-source-text" title="${esc(sourceTooltip)}">数据来源：${esc(src.detail)}</span>
-      <button class="link-btn shrink-0" data-open-settings="1">观测设置</button>
+      <div class="row">
+        <button class="link-btn shrink-0" data-refresh-quota="1">刷新</button>
+        <button class="link-btn shrink-0" data-open-settings="1">观测设置</button>
+      </div>
     </div>
   </section>`;
 }
@@ -259,7 +261,7 @@ function renderSidebarQuota(): void {
   const el = document.getElementById('left-quota-meter');
   if (!el) return;
   const rl = uiState.snapshot?.codexRateLimits;
-  if (uiState.snapshot?.settings.observeLocalQuota === false || !rl || (!rl.primary && !rl.secondary)) {
+  if (!rl || (!rl.primary && !rl.secondary)) {
     el.classList.add('hidden');
     el.innerHTML = '';
     return;
@@ -274,7 +276,10 @@ function renderSidebarQuota(): void {
   el.innerHTML = `
     <div class="quota-sidebar-head">
       <span class="quota-sidebar-title"><span class="dot ${cooling ? 'dot-warn' : 'dot-ok'}"></span>Codex 额度</span>
-      <span class="mono tabular quiet">${rl.planType ? `${esc(rl.planType)} · ` : ''}${esc(captured)}</span>
+      <div class="row">
+        <span class="mono tabular quiet">${rl.planType ? `${esc(rl.planType)} · ` : ''}${esc(captured)}</span>
+        <button class="link-btn shrink-0" data-refresh-quota="1">刷新</button>
+      </div>
     </div>
     <div class="quota-sidebar-source" title="${esc(sourceTooltip)}"><span class="truncate">来源：${esc(src.shortLabel)}${src.isExternal ? ' · 本地日志' : ''}</span></div>
     ${windows.map((w) => renderQuotaWindowRow(w, nowMs, false)).join('')}
@@ -654,6 +659,7 @@ function computeGuard(task: BridgeTask): { blocked: boolean; canQueue: boolean; 
       (w) =>
         w.id !== task.id &&
         (w.sandbox === 'workspace-write' || Boolean(w.verifyCommand)) &&
+        !((task.worktree || (settings.worktreeMode && task.sandbox === 'workspace-write')) && w.isolatedRun) &&
         w.cwd.toLowerCase() === task.cwd.toLowerCase(),
     );
     if (conflict) {
@@ -1062,6 +1068,7 @@ function renderStage(): void {
     ${disclosure(task.id, 'spec:meta', '任务标识与目录', `
       <dl class="run-facts">
         <div><dt>cwd</dt><dd class="mono">${esc(task.cwd)}</dd></div>
+        ${task.worktree ? `<div><dt>任务工作树</dt><dd class="mono">${esc(task.worktree.cwd)} → ${esc(task.worktree.target)}</dd></div>` : ''}
         <div><dt>Task ID</dt><dd class="mono">${taskId} <button class="link-btn" data-copy-task-id="${taskId}" aria-label="复制 Task ID">复制</button></dd></div>
         <div><dt>来源会话 ID</dt><dd class="mono">${esc(task.conversationId)}</dd></div>
         ${task.codexSessionId ? `<div><dt>Codex 会话 ID</dt><dd class="mono">${esc(task.codexSessionId)}</dd></div>` : ''}
@@ -1520,6 +1527,10 @@ function renderInspector(): void {
               ${switchButton('toggle-wslock', '同目录写保护锁', s.workspaceWriteLock)}
             </div>
             <div class="setting-row">
+              <div><div class="setting-label">独立工作树</div><div class="setting-hint">写任务在独立 Git 分支执行，验收后合入本地目标分支。失败保留工作树；npm 仅离线安装并跳过安装脚本。</div></div>
+              ${switchButton('toggle-worktree', '独立工作树', s.worktreeMode)}
+            </div>
+            <div class="setting-row">
               <label class="setting-label" for="set-timeout-min">单次超时上限</label>
               <select id="set-timeout-min" class="select setting-select">
                 ${[...new Set([0, 10, 30, 60, 120, 240, s.timeoutMinutes])].sort((a, b) => a - b).map(min =>
@@ -1621,10 +1632,13 @@ function renderInspector(): void {
             </div>
             <div class="setting-row">
               <div>
-                <div class="setting-label">被动观测本机 Codex 额度</div>
-                <div class="setting-hint">只读扫描本机 CODEX_HOME 下的 sessions 目录（默认 ~/.codex/sessions，含 Codex Desktop / CLI）并在侧边栏与总览展示；关闭后停止后台扫描本机额度水位并隐藏展示（不影响 Bridge 自身任务的会话日志与失败限流识别）</div>
+                <div class="setting-label">自动扫描本机 Codex 额度</div>
+                <div class="setting-hint">默认关闭。关闭时仅跟随 Bridge 派发任务读取该次会话额度，或由你手动点击刷新；开启后会在启动与面板刷新时自动只读扫描本机 CODEX_HOME 下的 sessions 目录（默认 ~/.codex/sessions，含 Codex Desktop / CLI，15 秒节流）</div>
               </div>
-              ${switchButton('toggle-observe-quota', '被动观测本机 Codex 额度', s.observeLocalQuota !== false)}
+              <div class="row shrink-0">
+                <button class="link-btn shrink-0" data-refresh-quota="1">手动刷新</button>
+                ${switchButton('toggle-observe-quota', '自动扫描本机 Codex 额度', Boolean(s.observeLocalQuota))}
+              </div>
             </div>
           </div>
         </section>
@@ -2232,8 +2246,10 @@ function wireEvents(): void {
       await callAppTool('app_save_settings', {
         settings: { defaultEphemeral: !curSettings.defaultEphemeral },
       });
+    } else if (target.dataset.toggleWorktree) {
+      await callAppTool('app_save_settings', { settings: { worktreeMode: !curSettings.worktreeMode } });
     } else if (target.dataset.toggleObserveQuota) {
-      const nextObserve = curSettings.observeLocalQuota === false;
+      const nextObserve = !Boolean(curSettings.observeLocalQuota);
       const res = await callAppTool('app_save_settings', {
         settings: { observeLocalQuota: nextObserve },
       });
@@ -2241,8 +2257,12 @@ function wireEvents(): void {
       if (res.snapshot?.settings.observeLocalQuota !== nextObserve) {
         showToast('后台 MCP 服务仍为旧版本，请在 MCP Servers 设置中重启 codex_bridge');
       } else {
-        showToast(nextObserve ? '已开启被动观测本机 Codex 额度' : '已关闭被动观测本机 Codex 额度');
+        showToast(nextObserve ? '已开启自动扫描本机 Codex 额度' : '已关闭自动扫描本机 Codex 额度');
       }
+    } else if (target.dataset.refreshQuota) {
+      const res = await callAppTool('app_refresh_quota', {});
+      if (!res) return;
+      showToast(res.snapshot?.codexRateLimits ? '已更新本机 Codex 额度' : '未在本地会话日志中发现额度记录');
     } else if (target.dataset.resetHourly) {
       await callAppTool('app_reset_hourly', {});
       showToast('已重置本小时本地计数');

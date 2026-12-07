@@ -762,6 +762,68 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     });
   }
 
+  it('integrates concurrent worktrees locally, repairs a conflict and preserves a failed verification', async (t) => {
+    const { dataDir, repoA } = makeTempDirs();
+    t.after(() => fs.rmSync(path.dirname(dataDir), { recursive: true, force: true }));
+    const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: 'pipe' }).trim();
+    git(repoA, 'init', '-q');
+    git(repoA, 'config', 'user.name', 'Bridge Test');
+    git(repoA, 'config', 'user.email', 'test@example.com');
+    git(repoA, 'config', 'commit.gpgsign', 'false');
+    fs.writeFileSync(path.join(repoA, 'result'), 'base');
+    git(repoA, 'add', 'result');
+    git(repoA, 'commit', '-qm', 'base');
+    const runner = new ControllableRunner();
+    const scheduler = new BridgeScheduler(new BridgeStore(dataDir), runner, new LocalGitHelper());
+    const waitForRun = async (index: number) => {
+      const end = Date.now() + 30_000;
+      while (!runner.runs[index] && Date.now() < end) await new Promise(resolve => setTimeout(resolve, 15));
+      assert.ok(runner.runs[index], 'expected runner invocation ' + index);
+      return runner.runs[index];
+    };
+    scheduler.saveSettings({ worktreeMode: true, maxConcurrent: 2 });
+    const draft = { title: 'Edit', prompt: 'Edit result', cwd: repoA, sandbox: 'workspace-write' as const,
+      conversationId: 'worktrees', conversationTitle: 'Integration' };
+    const a = await scheduler.pushDraft(draft);
+    const b = await scheduler.pushDraft(draft);
+    assert.equal(scheduler.dispatchTask(a.id).status, 'started');
+    assert.equal(scheduler.dispatchTask(b.id).status, 'started');
+    await waitForRun(1);
+    const runFor = (id: string) => runner.runs.find(r => r.options.cwd === scheduler.getTask(id)?.worktree?.cwd)!;
+    const first = runFor(a.id);
+    const second = runFor(b.id);
+    assert.notEqual(first.options.cwd, second.options.cwd);
+    fs.writeFileSync(path.join(first.options.cwd, 'result'), 'first');
+    fs.writeFileSync(path.join(second.options.cwd, 'result'), 'second');
+    first.finish({ sessionId: null });
+    await scheduler.waitForTasks([a.id], { timeoutMs: 30_000 });
+    assert.equal(a.status, 'done', a.errorMessage ?? '');
+    assert.equal(fs.existsSync(first.options.cwd), false);
+    second.finish({ sessionId: null });
+    const repair = await waitForRun(2);
+    assert.equal(repair.options.cwd, second.options.cwd);
+    assert.match(repair.options.prompt, /冲突/);
+    fs.writeFileSync(path.join(repair.options.cwd, 'result'), 'both');
+    git(repair.options.cwd, 'add', 'result');
+    repair.finish({ sessionId: null });
+    await scheduler.waitForTasks([b.id], { timeoutMs: 30_000 });
+    assert.equal(b.status, 'done', b.errorMessage ?? '');
+    assert.match(b.files[0].diff, /\+both/);
+    assert.equal(fs.readFileSync(path.join(repoA, 'result'), 'utf8'), 'both');
+    assert.equal(fs.existsSync(second.options.cwd), false);
+    const command = '"'+process.execPath+'" -e "process.exit(1)"';
+    const c = await scheduler.pushDraft({ ...draft, verifyCommand: command });
+    scheduler.dispatchTask(c.id, { approvedCommand: command, approvedCwd: repoA });
+    const failed = await waitForRun(3);
+    fs.writeFileSync(path.join(failed.options.cwd, 'result'), 'not verified');
+    failed.finish({ sessionId: null });
+    await scheduler.waitForTasks([c.id], { timeoutMs: 30_000 });
+    assert.equal(c.status, 'failed');
+    assert.equal(c.verifyResult?.passed, false);
+    assert.ok(fs.existsSync(failed.options.cwd));
+    assert.equal(fs.readFileSync(path.join(repoA, 'result'), 'utf8'), 'both');
+  });
+
   it('does not partially mutate task when updateDraft races with dispatch', async () => {
     const { dataDir, repoA, repoB } = makeTempDirs();
     const store = new BridgeStore(dataDir);
@@ -1342,57 +1404,45 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     });
 
     const extSid = '01a25003-ef83-7242-8408-3411c7ab1f10';
+    const bridgeSid = '01a25003-ef83-7242-8408-3411c7ab1f20';
     const dayDir = path.join(tmpCodexHome, 'sessions', '2026', '12', '07');
     fs.mkdirSync(dayDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(dayDir, `rollout-2026-12-07T18-10-00-${extSid}.jsonl`),
-      [
-        JSON.stringify({
-          timestamp: '2026-12-07T10:10:00.000Z',
-          type: 'session_meta',
-          payload: { id: extSid, originator: 'Codex Desktop', source: 'vscode' },
-        }),
-        JSON.stringify({
-          timestamp: '2026-12-07T10:11:00.000Z',
-          type: 'event_msg',
-          payload: {
-            type: 'token_count',
-            rate_limits: {
-              limit_id: 'codex',
-              plan_type: 'plus',
-              primary: { used_percent: 15, window_minutes: 300, resets_at: 1796656773 },
-              secondary: { used_percent: 42, window_minutes: 10080, resets_at: 1796889526 },
+    function writeQuota(sessionId: string, capturedAt: string, originator: string, source: string) {
+      fs.writeFileSync(
+        path.join(dayDir, `rollout-2026-12-07T18-10-00-${sessionId}.jsonl`),
+        [
+          JSON.stringify({
+            timestamp: capturedAt,
+            type: 'session_meta',
+            payload: { id: sessionId, originator, source },
+          }),
+          JSON.stringify({
+            timestamp: capturedAt,
+            type: 'event_msg',
+            payload: {
+              type: 'token_count',
+              rate_limits: {
+                limit_id: 'codex',
+                plan_type: 'plus',
+                primary: { used_percent: 15, window_minutes: 300, resets_at: 1796656773 },
+                secondary: { used_percent: 42, window_minutes: 10080, resets_at: 1796889526 },
+              },
             },
-          },
-        }),
-      ].join('\n'),
-      'utf8',
-    );
+          }),
+        ].join('\n'),
+        'utf8',
+      );
+    }
+    writeQuota(extSid, '2026-12-07T10:11:00.000Z', 'Codex Desktop', 'vscode');
 
+    fs.writeFileSync(path.join(dataDir, 'settings.json'), '{}', 'utf8');
     const store = new BridgeStore(dataDir);
     const runner = new ControllableRunner();
     const scheduler = new BridgeScheduler(store, runner, new FakeGitHelper());
 
-    // Default observeLocalQuota=true scans and marks external session as local_codex
-    assert.equal(scheduler.getSnapshot().settings.observeLocalQuota, true);
-    const first = await scheduler.refreshLatestRateLimits(true, tmpCodexHome);
-    assert.ok(first);
-    assert.equal(first.sourceKind, 'local_codex');
-    assert.equal(first.sourceOriginator, 'Codex Desktop');
-    assert.equal(first.sourceClient, 'vscode');
+    assert.equal(scheduler.getSnapshot().settings.observeLocalQuota, false);
+    assert.equal(await scheduler.refreshLatestRateLimits(false, tmpCodexHome), null);
 
-    // Turning observeLocalQuota=false clears snapshot and stops disk scans
-    scheduler.saveSettings({ observeLocalQuota: false });
-    assert.equal(scheduler.getSnapshot().codexRateLimits, null);
-    assert.equal(await scheduler.refreshLatestRateLimits(true, tmpCodexHome), null);
-
-    // Setting persists across reload
-    const reloaded = new BridgeStore(dataDir);
-    assert.equal(reloaded.getSettings().observeLocalQuota, false);
-
-    // Turning observeLocalQuota=true back on re-enables observation and attributes Bridge-owned sessions
-    scheduler.saveSettings({ observeLocalQuota: true });
-    const bridgeSid = '01a25003-ef83-7242-8408-3411c7ab1f20';
     const res = await scheduler.dispatchAutonomousTask({
       title: 'Bridge owned session',
       cwd: repoA,
@@ -1400,38 +1450,47 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
       sandbox: 'read-only',
     });
     assert.equal(res.status, 'started');
+    assert.ok(res.task);
+    writeQuota(bridgeSid, '2026-12-07T10:21:00.000Z', 'codex_exec', 'exec');
     runner.runs[0].finish({ sessionId: bridgeSid, lastMessage: 'ok' });
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    await scheduler.waitForTasks([res.task.id], { timeoutMs: 2000 });
 
-    fs.writeFileSync(
-      path.join(dayDir, `rollout-2026-12-07T18-20-00-${bridgeSid}.jsonl`),
-      [
-        JSON.stringify({
-          timestamp: '2026-12-07T10:20:00.000Z',
-          type: 'session_meta',
-          payload: { id: bridgeSid, originator: 'codex_exec', source: 'exec' },
-        }),
-        JSON.stringify({
-          timestamp: '2026-12-07T10:21:00.000Z',
-          type: 'event_msg',
-          payload: {
-            type: 'token_count',
-            rate_limits: {
-              limit_id: 'codex',
-              plan_type: 'plus',
-              primary: { used_percent: 18, window_minutes: 300, resets_at: 1796656773 },
-              secondary: { used_percent: 43, window_minutes: 10080, resets_at: 1796889526 },
-            },
-          },
-        }),
-      ].join('\n'),
-      'utf8',
-    );
+    const bridgeQuota = scheduler.getSnapshot().codexRateLimits;
+    assert.equal(bridgeQuota?.sourceKind, 'bridge');
+    assert.equal(bridgeQuota.sourceTaskId, res.task.id);
+    assert.equal(bridgeQuota.sourceTaskTitle, 'Bridge owned session');
+    assert.deepEqual(scheduler.getPanelState({}).delta?.codexRateLimits, bridgeQuota);
+    scheduler.saveSettings({ observeLocalQuota: true });
+    scheduler.saveSettings({ observeLocalQuota: false });
+    assert.deepEqual(scheduler.getSnapshot().codexRateLimits, bridgeQuota);
 
-    const second = await scheduler.refreshLatestRateLimits(true, tmpCodexHome);
-    assert.ok(second);
-    assert.equal(second.sourceKind, 'bridge');
-    assert.equal(second.sourceTaskId, res.task!.id);
-    assert.equal(second.sourceTaskTitle, 'Bridge owned session');
+    writeQuota(extSid, '2026-12-07T10:31:00.000Z', 'Codex Desktop', 'vscode');
+    assert.deepEqual(await scheduler.refreshLatestRateLimits(true, tmpCodexHome), bridgeQuota);
+    const manualQuota = await scheduler.refreshLatestRateLimits(true, tmpCodexHome, { manual: true });
+    assert.equal(manualQuota?.sourceKind, 'local_codex');
+    assert.equal(manualQuota.sourceOriginator, 'Codex Desktop');
+    assert.equal(manualQuota.sourceClient, 'vscode');
+    assert.deepEqual(scheduler.getSnapshot().codexRateLimits, manualQuota);
+    assert.deepEqual(await scheduler.refreshLatestRateLimits(false, tmpCodexHome), manualQuota);
+
+    scheduler.saveSettings({ observeLocalQuota: true });
+    assert.equal(new BridgeStore(dataDir).getSettings().observeLocalQuota, true);
+    writeQuota(extSid, '2026-12-07T10:41:00.000Z', 'Codex Desktop', 'vscode');
+    const pendingScan = scheduler.refreshLatestRateLimits(false, tmpCodexHome);
+    scheduler.saveSettings({ observeLocalQuota: false });
+    assert.equal(scheduler.getSnapshot().codexRateLimits, null);
+    scheduler.saveSettings({ observeLocalQuota: true });
+    assert.equal(await pendingScan, null);
+
+    const automaticQuota = await scheduler.refreshLatestRateLimits(false, tmpCodexHome);
+    assert.equal(automaticQuota?.capturedAt, '2026-12-07T10:41:00.000Z');
+    writeQuota(extSid, '2026-12-07T10:51:00.000Z', 'Codex Desktop', 'vscode');
+    const refreshedQuota = await scheduler.refreshLatestRateLimits(false, tmpCodexHome, { manual: true });
+    assert.equal(refreshedQuota?.capturedAt, '2026-12-07T10:51:00.000Z');
+
+    scheduler.saveSettings({ observeLocalQuota: false });
+    assert.equal(new BridgeStore(dataDir).getSettings().observeLocalQuota, false);
+    assert.equal(scheduler.getSnapshot().codexRateLimits, null);
+    assert.equal(await scheduler.refreshLatestRateLimits(true, tmpCodexHome), null);
   });
 });

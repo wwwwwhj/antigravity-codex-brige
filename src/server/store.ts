@@ -179,6 +179,7 @@ export class BridgeStore {
       defaultModel:
         typeof loadedSettings.defaultModel === 'string' ? loadedSettings.defaultModel.trim() : '',
       defaultReasoningEffort: normalizeReasoningEffort(loadedSettings.defaultReasoningEffort),
+      worktreeMode: loadedSettings.worktreeMode === true,
       observeLocalQuota:
         typeof loadedSettings.observeLocalQuota === 'boolean'
           ? loadedSettings.observeLocalQuota
@@ -393,6 +394,7 @@ export class BridgeStore {
       ? Math.max(0, Math.min(500, Math.round(rawCap)))
       : 0;
     next.overflowPolicy = next.overflowPolicy === 'block' ? 'block' : 'queue';
+    next.worktreeMode = next.worktreeMode === true;
     next.workspaceWriteLock = Boolean(next.workspaceWriteLock);
     next.defaultSandbox = next.defaultSandbox === 'read-only' ? 'read-only' : 'workspace-write';
     next.allowAutoVerify = Boolean(next.allowAutoVerify);

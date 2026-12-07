@@ -1,6 +1,6 @@
 # Antigravity Codex Bridge
 
-An **Antigravity MCP App Plugin**（v0.4.0）——用于将 **Antigravity** 与本地官方 **Codex CLI**（含 **Codex Desktop** 内置 CLI）安全桥接，实现**无人值守的长任务自主编排、审查与自动返工闭环**。
+An **Antigravity MCP App Plugin**（v0.5.0）——用于将 **Antigravity** 与本地官方 **Codex CLI**（含 **Codex Desktop** 内置 CLI）安全桥接，实现**无人值守的长任务自主编排、审查与自动返工闭环**。
 
 在启用 Codex Bridge 的会话中，职责被清晰隔离：
 - **Antigravity = 架构师、任务拆解者、代码审查者与验收门禁**
@@ -47,6 +47,12 @@ flowchart LR
 - **连续失败熔断与风控保护**：同一任务连续执行或验收失败达到 4 次（首次执行 + 最多 3 次自动返工）后自动停止派发；遇到 429 限流、配额耗尽、认证或计费异常时立即熔断并如实上报，不自动重试。熔断计数跨重启持久化，用户处理问题后可在面板手动重新派发以恢复。
 - **静默等待保护**：`wait_codex_task` 在超过 15 分钟无任何可观测活动时自动结束等待并回报，后台 Codex 进程不会被强行中止。
 
+**独立工作树（默认关闭）**：在面板设置中开启后，新派发的写任务从本地目标分支创建同级 Git worktree。只读任务仍在原目录运行。要同时执行两个写任务，将并发上限设为至少 2；同一目标工作树的集成和验收会串行执行。源工作区需要已提交且干净，Git 需要能创建本地提交。
+
+- 任务从原仓库的子目录派发时，Codex 和验收命令在新工作树的对应子目录运行。成功时插件将结果快进合入目标分支并清理任务工作树和分支。未配置验收命令时，Codex 成功退出即可进入合并。
+- npm 项目使用 v2/v3 `package-lock.json` 和本地 npm 缓存，执行 `npm ci --offline --ignore-scripts --no-audit --no-fund`。各工作树拥有独立依赖目录。缺包会报告失败，依赖安装不会回退到联网下载。依赖生命周期脚本不会运行；需要这些脚本的项目应自行准备离线构建流程。此限制适用于插件的依赖准备，任务自身及用户配置的验收命令仍使用各自的执行环境。
+- 冲突先在任务工作树中交给 Codex 修复。验收期间目标分支前进时，插件会重新集成并验收一次。无法解决冲突、验收失败、取消或发现目标工作区有改动时，已创建的工作树会保留；路径和目标分支可在任务详情中查看。修正问题后重新派发同一任务，即可复用该工作树。关闭开关仅影响新派发的任务，已排队或持有工作树的任务继续按原模式处理。
+
 ### 5. 桌面完成通知（Sidecar）与事件驱动等待
 - **桌面 Sidecar 通知（`codex-bridge/completion`）**：桌面端默认 `wait_seconds=0` 派发后，Bridge 会确认 Sidecar 就绪并返回 `nextAction: "end_turn"`，让 Antigravity 结束当前回合。待 Codex 执行与宿主验收命令全部完成后，Sidecar 通过 `agentapi send-message` 精确唤醒原桌面会话进行代码审查。具备投递状态持久化与 Sidecar 重启补发机制，避免崩溃后重复或漏发通知。
 - **无通知客户端兜底**：不支持桌面唤醒的客户端可按 `nextAction: "wait"` 调用事件驱动的 `wait_codex_task`（`mode: "all" | "any"`，默认超时 300s），仅等待未完成的 `pendingIds`，无需轮询。
@@ -58,6 +64,11 @@ flowchart LR
 - 基于 `@modelcontextprotocol/ext-apps` 构建，单文件自包含打包为 `dist/app.html`，兼容严格 CSP。
 - 参考 OpenAI Codex 风格设计，自动跟随 Antigravity 宿主深色/浅色主题，并适配窄侧边栏（`aux_pane`）与全局宽屏（`global`）两种视图。
 - 提供 `Project -> Branch -> Codex Session` 可折叠任务树与跨项目会话归因、Markdown 渲染与时间线日志、真实本地 `git diff` 预览（支持跳转到工作区文件）、只读 **Session Snapshot（会话快照）** 查看器（读取 `~/.codex/sessions`），以及 Windows 平台一键打开只读 **实时终端（`实时查看`）**（优先拉起 Windows Terminal，回退至 `conhost.exe`，支持重放最近 256,000 字符并实时跟踪输出，关闭终端窗口不影响后台任务运行）。
+
+### 8. 本地额度水位与手动刷新
+
+- 展示 Codex 的 5 小时和 7 天额度窗口及重置倒计时。后台自动扫描默认关闭，额度随 Bridge 派发的任务会话更新。
+- 侧边栏、总览卡片和设置页均提供「手动刷新」。需要自动刷新时，可在设置中开启「自动扫描本机 Codex 额度」，只读扫描 `CODEX_HOME` 下的 `sessions` 目录（默认 `~/.codex/sessions`），扫描间隔至少为 15 秒。
 
 ---
 
@@ -120,6 +131,15 @@ npm run install-plugin
 
 安装完成后，请在 Antigravity 的 **MCP Servers** 设置中重启或刷新 `codex-bridge_codex_bridge` 服务（或触发 `RefreshMcpServers`），以加载最新构建的 MCP 服务二进制。
 
+#### 升级插件与版本变更
+
+1. 在仓库目录执行 `git pull`。
+2. 执行 `npm install` 更新依赖。
+3. 执行 `npm run install-plugin` 构建并安装插件。
+4. 在 Antigravity 的 **MCP Servers** 中重启或刷新 `codex-bridge_codex_bridge`。
+
+各版本的变更和升级说明见 [CHANGELOG.md](CHANGELOG.md)。后续每次迭代发版时，需同步更新 `CHANGELOG.md` 以及 `plugin/plugin.json`、`package.json`、`src/server/index.ts`、`README.md` 中的版本号。
+
 ---
 
 ## 桌面完成通知配置（Sidecar）
@@ -162,6 +182,7 @@ npm run install-plugin
 ## 项目架构
 
 ```text
+├── CHANGELOG.md                    # 版本变更与升级说明
 ├── plugin/                         # Antigravity 插件清单与分发配置
 │   ├── plugin.json                 # 插件元数据与推荐提示词
 │   ├── mcp_config.json             # MCP Server 启动配置（server.mjs + --data-dir）
@@ -173,6 +194,7 @@ npm run install-plugin
 │   ├── server/
 │   │   ├── index.ts                # MCP Server 入口、工具注册与 App Resource 服务
 │   │   ├── scheduler.ts            # 并发调度、FIFO 队列、工作区写锁、验收与返工上限控制
+│   │   ├── task-worktree.ts        # 独立工作树、离线依赖准备、集成与清理
 │   │   ├── codex-runner.ts         # CodexCliRunner（Binary 自动探测、JSONL 解析、进程树管理）
 │   │   ├── git-utils.ts            # 本地 git status / git diff 采集与宿主验收命令执行
 │   │   ├── store.ts                # ${PLUGIN_DATA} 原子 JSON 持久化与防损坏校验
