@@ -1111,4 +1111,49 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     const reloaded = new BridgeStore(dataDir);
     assert.equal(reloaded.getTask(draft.id)?.cwd, expectedB);
   });
+
+  it('populates limitInfo on quota failure, persists across reload, and clears when re-dispatched', async (t) => {
+    const { dataDir, repoA } = makeTempDirs();
+    t.after(() => fs.rmSync(path.dirname(dataDir), { recursive: true, force: true }));
+    const store = new BridgeStore(dataDir);
+    const runner = new ControllableRunner();
+    const scheduler = new BridgeScheduler(store, runner, new FakeGitHelper());
+
+    const res = await scheduler.dispatchAutonomousTask({
+      title: 'Quota test task',
+      cwd: repoA,
+      prompt: 'Run work',
+      sandbox: 'read-only',
+    });
+    assert.equal(res.status, 'started');
+    const taskId = res.task!.id;
+
+    runner.runs[0].finish({
+      success: false,
+      exitCode: 1,
+      errorMessage: 'You’ve hit your usage limit. Upgrade to Pro or try again in 35 minutes.',
+    });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    const failed = scheduler.getTask(taskId)!;
+    assert.equal(failed.status, 'failed');
+    assert.ok(failed.limitInfo);
+    assert.equal(failed.limitInfo.kind, 'usage_limit');
+    assert.equal(failed.limitInfo.retryAfterSource, 'message');
+    assert.ok(failed.limitInfo.retryAfterIso);
+
+    const reloaded = new BridgeStore(dataDir);
+    assert.deepEqual(reloaded.getTask(taskId)?.limitInfo, failed.limitInfo);
+
+    // Explicit manual continue from panel clears prior limitInfo on completion
+    const resumed = scheduler.dispatchTask(taskId, { continueOnly: true });
+    assert.equal(resumed.ok, true);
+    assert.equal(scheduler.getTask(taskId)?.limitInfo, null);
+    runner.runs[1].finish({ lastMessage: 'completed after reset' });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    const done = scheduler.getTask(taskId)!;
+    assert.equal(done.status, 'done');
+    assert.equal(done.limitInfo, null);
+  });
 });

@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { it } from 'node:test';
-import { parseTranscript } from '../src/server/session-snapshot.ts';
+import {
+  parseRolloutTelemetry,
+  parseTranscript,
+  readLatestLocalRateLimits,
+  readSessionTelemetry,
+} from '../src/server/session-snapshot.ts';
 
 it('renders visible turns and their shell output in order, ignoring incomplete and internal events', () => {
   const records = [
@@ -15,4 +23,120 @@ it('renders visible turns and their shell output in order, ignoring incomplete a
     { kind: 'user', text: 'check status' }, { kind: 'command', text: 'git status' },
     { kind: 'output', text: 'clean' }, { kind: 'assistant', text: '**Done**' },
   ]);
+});
+
+it('extracts codex rate_limits while skipping null-window premium events and clears old turn errors after resume', () => {
+  const failedTurn = [
+    {
+      timestamp: '2026-12-06T08:34:38.822Z',
+      type: 'event_msg',
+      payload: {
+        type: 'token_count',
+        rate_limits: {
+          limit_id: 'codex',
+          plan_type: 'plus',
+          primary: { used_percent: 100.0, window_minutes: 300, resets_at: 1796556677 },
+          secondary: { used_percent: 38.0, window_minutes: 10080, resets_at: 1796889526 },
+        },
+      },
+    },
+    {
+      timestamp: '2026-12-06T08:34:39.038Z',
+      type: 'event_msg',
+      payload: {
+        type: 'token_count',
+        rate_limits: {
+          limit_id: 'premium',
+          plan_type: 'plus',
+          primary: null,
+          secondary: null,
+        },
+      },
+    },
+    {
+      timestamp: '2026-12-06T08:34:39.050Z',
+      type: 'event_msg',
+      payload: {
+        type: 'task_complete',
+        error: {
+          message: 'You’ve hit your usage limit.',
+          codex_error_info: 'usage_limit_exceeded',
+        },
+      },
+    },
+  ].map((r) => JSON.stringify(r)).join('\n');
+
+  const first = parseRolloutTelemetry(failedTurn, '01a24a58-f259-71b2-aec3-922de2d9aa00');
+  assert.equal(first.codexErrorInfo, 'usage_limit_exceeded');
+  assert.equal(first.rateLimits?.limitId, 'codex');
+  assert.equal(first.rateLimits?.planType, 'plus');
+  assert.equal(first.rateLimits?.primary?.usedPercent, 100);
+  assert.equal(first.rateLimits?.secondary?.usedPercent, 38);
+  assert.equal(first.rateLimits?.primary?.resetsAtIso, new Date(1796556677 * 1000).toISOString());
+
+  // Subsequent resumed turn succeeds: codexErrorInfo must NOT leak from turn 1.
+  const resumedTurn = failedTurn + '\n' + [
+    {
+      timestamp: '2026-12-06T11:59:07.000Z',
+      type: 'event_msg',
+      payload: {
+        type: 'token_count',
+        rate_limits: {
+          limit_id: 'codex',
+          plan_type: 'plus',
+          primary: { used_percent: 4.0, window_minutes: 300, resets_at: 1796574000 },
+          secondary: { used_percent: 39.0, window_minutes: 10080, resets_at: 1796889526 },
+        },
+      },
+    },
+    {
+      timestamp: '2026-12-06T11:59:08.000Z',
+      type: 'event_msg',
+      payload: { type: 'task_complete', last_agent_message: 'ok' },
+    },
+  ].map((r) => JSON.stringify(r)).join('\n');
+
+  const second = parseRolloutTelemetry(resumedTurn, '01a24a58-f259-71b2-aec3-922de2d9aa00');
+  assert.equal(second.codexErrorInfo, null);
+  assert.equal(second.rateLimits?.primary?.usedPercent, 4);
+  assert.equal(second.rateLimits?.secondary?.usedPercent, 39);
+});
+
+it('passively reads latest rate limits and session telemetry from a custom codexHome', async (t) => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-home-test-'));
+  t.after(() => fs.rmSync(tmpHome, { recursive: true, force: true }));
+
+  const sid = '01a24a58-f259-71b2-aec3-922de2d9aa00';
+  const dayDir = path.join(tmpHome, 'sessions', '2026', '12', '06');
+  fs.mkdirSync(dayDir, { recursive: true });
+  const rolloutFile = path.join(dayDir, `rollout-2026-12-06T15-54-33-${sid}.jsonl`);
+  fs.writeFileSync(
+    rolloutFile,
+    [
+      JSON.stringify({
+        timestamp: '2026-12-06T08:34:38.822Z',
+        type: 'event_msg',
+        payload: {
+          type: 'token_count',
+          rate_limits: {
+            limit_id: 'codex',
+            plan_type: 'plus',
+            primary: { used_percent: 92, window_minutes: 300, resets_at: 1796556677 },
+            secondary: { used_percent: 41, window_minutes: 10080, resets_at: 1796889526 },
+          },
+        },
+      }),
+    ].join('\n'),
+    'utf8',
+  );
+
+  const latest = await readLatestLocalRateLimits(tmpHome);
+  assert.ok(latest);
+  assert.equal(latest.sourceSessionId, sid);
+  assert.equal(latest.primary?.usedPercent, 92);
+  assert.equal(latest.secondary?.usedPercent, 41);
+
+  const bySession = await readSessionTelemetry(sid, tmpHome);
+  assert.ok(bySession?.rateLimits);
+  assert.equal(bySession.rateLimits.primary?.usedPercent, 92);
 });

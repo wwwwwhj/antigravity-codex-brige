@@ -6,6 +6,7 @@ import type {
   BridgeSnapshot,
   BridgeTask,
   CodexBinaryInfo,
+  CodexRateLimitsSnapshot,
   ReasoningEffort,
   SandboxMode,
   TaskEvent,
@@ -13,12 +14,18 @@ import type {
   TemplateSuite,
 } from '../shared/types.ts';
 import { normalizeReasoningEffort } from '../shared/default-presets.ts';
+import {
+  classifyFailureKind,
+  parseRetryAfterFromMessage,
+  pickResetIsoFromRateLimits,
+} from '../shared/rate-limit.ts';
 import { ACCOUNT_OR_RATE_LIMIT_ERROR_RE, getReworkStopReason, getWaitStopReason, hasResumableSession } from '../shared/task-guards.ts';
 import type { AgentRunner, RunningHandle } from './codex-runner.ts';
 import { canonicalizeCwd, type GitHelper } from './git-utils.ts';
 import { createIdleProcessState, type BridgeStore } from './store.ts';
 import { desktopDelivery, signalDesktopResult } from './desktop-wake.ts';
 import { LiveTerminal } from './live-terminal.ts';
+import { readLatestLocalRateLimits, readSessionTelemetry } from './session-snapshot.ts';
 
 const MAX_LOG_CHARS = 24_000;
 const LOG_FLUSH_INTERVAL_MS = 400;
@@ -154,6 +161,9 @@ export class BridgeScheduler {
   private pendingDesktopSignal = false;
   private pendingDesktopSignalRetries = 0;
   private shuttingDown = false;
+  private latestRateLimits: CodexRateLimitsSnapshot | null = null;
+  private lastRateLimitsScanMs = 0;
+  private rateLimitsRefreshInFlight: Promise<CodexRateLimitsSnapshot | null> | null = null;
 
   constructor(store: BridgeStore, runner: AgentRunner, git: GitHelper) {
     this.store = store;
@@ -164,6 +174,37 @@ export class BridgeScheduler {
       this.pendingDesktopSignal = true;
       this.signalSavedResults();
     }
+    void this.refreshLatestRateLimits(true);
+  }
+
+  private mergeLatestRateLimits(candidate: CodexRateLimitsSnapshot | null | undefined): void {
+    if (!candidate) return;
+    if (!this.latestRateLimits || candidate.capturedAt >= this.latestRateLimits.capturedAt) {
+      this.latestRateLimits = candidate;
+    }
+  }
+
+  async refreshLatestRateLimits(force = false): Promise<CodexRateLimitsSnapshot | null> {
+    if (!force && Date.now() - this.lastRateLimitsScanMs < 15_000) {
+      return this.latestRateLimits;
+    }
+    if (this.rateLimitsRefreshInFlight) {
+      return this.rateLimitsRefreshInFlight;
+    }
+    this.rateLimitsRefreshInFlight = (async () => {
+      try {
+        const latest = await readLatestLocalRateLimits();
+        this.lastRateLimitsScanMs = Date.now();
+        this.mergeLatestRateLimits(latest);
+        return this.latestRateLimits;
+      } catch {
+        this.lastRateLimitsScanMs = Date.now();
+        return this.latestRateLimits;
+      } finally {
+        this.rateLimitsRefreshInFlight = null;
+      }
+    })();
+    return this.rateLimitsRefreshInFlight;
   }
 
   private notifyStateChange(taskId: string): void {
@@ -211,6 +252,7 @@ export class BridgeScheduler {
       settings: this.store.getSettings(),
       hourlyCounter: this.store.getHourlyCounter(),
       codexBinary: this.cachedBinary,
+      codexRateLimits: this.latestRateLimits,
       runningCount,
       queuedCount,
       serverTime: new Date().toISOString(),
@@ -929,6 +971,7 @@ export class BridgeScheduler {
     }
     task.lastMessage = '';
     task.errorMessage = null;
+    task.limitInfo = null;
     task.verifyResult = null;
     task.files = [];
     task.updatedAt = now;
@@ -1108,6 +1151,13 @@ export class BridgeScheduler {
         }
         current.lastMessage = res.lastMessage || current.lastMessage;
         current.errorMessage = res.errorMessage;
+        const telemetry = current.codexSessionId
+          ? await readSessionTelemetry(current.codexSessionId).catch(() => null)
+          : null;
+        if (telemetry?.rateLimits) {
+          this.mergeLatestRateLimits(telemetry.rateLimits);
+          this.lastRateLimitsScanMs = Date.now();
+        }
         current.process = {
           ...(current.process ?? createIdleProcessState()),
           pid: res.pid ?? current.process?.pid ?? null,
@@ -1202,6 +1252,23 @@ export class BridgeScheduler {
           }
         } else {
           status = 'failed';
+          const failureKind = classifyFailureKind(res.errorMessage, telemetry?.codexErrorInfo);
+          if (failureKind !== 'other') {
+            const nowMs = Date.now();
+            const rolloutReset = pickResetIsoFromRateLimits(telemetry?.rateLimits, nowMs);
+            const msgReset = rolloutReset
+              ? null
+              : parseRetryAfterFromMessage(res.errorMessage || '', nowMs);
+            current.limitInfo = {
+              kind: failureKind,
+              retryAfterIso: rolloutReset ?? msgReset,
+              retryAfterSource: rolloutReset ? 'rollout' : msgReset ? 'message' : null,
+              ...(telemetry?.codexErrorInfo ? { codexErrorInfo: telemetry.codexErrorInfo } : {}),
+              ...(telemetry?.rateLimits ? { rateLimits: telemetry.rateLimits } : {}),
+            };
+          } else {
+            current.limitInfo = null;
+          }
           current.events.push({
             id: `ev_${Date.now()}_err`,
             kind: 'error',

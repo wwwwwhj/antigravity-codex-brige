@@ -11,13 +11,24 @@ import type {
   BridgeSettings,
   BridgeSnapshot,
   BridgeTask,
+  CodexRateLimitsSnapshot,
+  RateLimitWindow,
   ReasoningEffort,
   SandboxMode,
   TaskEvent,
+  TaskLimitInfo,
   TaskProgress,
   TaskStatus,
   TemplateSuite,
 } from '../shared/types.ts';
+import {
+  buildFallbackLimitInfo,
+  formatCountdown,
+  formatResetTimeShort,
+  formatWindowLabel,
+  isQuotaCoolingDown,
+  isWindowExpired,
+} from '../shared/rate-limit.ts';
 import {
   MODEL_PRESETS,
   REASONING_EFFORT_OPTIONS,
@@ -67,6 +78,7 @@ const uiState = {
   draftEdits: new Map<string, { prompt: string; timer: ReturnType<typeof setTimeout> }>(),
   pollTimer: null as ReturnType<typeof setTimeout> | null,
   pollInFlight: false,
+  countdownTimer: null as ReturnType<typeof setInterval> | null,
   manualDraftModalCwd: null as string | null,
   canSendMessage: false,
 };
@@ -79,6 +91,230 @@ const STATUS_META: Record<TaskStatus, { cn: string; dot: string; badge: string }
   failed: { cn: '失败', dot: 'dot-danger', badge: 'badge-danger' },
   aborted: { cn: '已中止', dot: 'dot-muted', badge: '' },
 };
+
+function getTaskStatusDisplay(
+  task: BridgeTask,
+  nowMs = Date.now(),
+): { cn: string; treeLabel: string; dot: string; badge: string } {
+  if (task.status === 'failed') {
+    const info = buildFallbackLimitInfo(task);
+    if (info && (info.kind === 'usage_limit' || info.kind === 'rate_limit')) {
+      if (info.retryAfterIso) {
+        const cd = formatCountdown(info.retryAfterIso, nowMs);
+        const shortReset = formatResetTimeShort(info.retryAfterIso, nowMs);
+        return {
+          cn: cd.recovered ? '限额待续' : '限额暂停',
+          treeLabel: cd.recovered ? '限额待续' : (shortReset ? `${shortReset} 恢复` : '限额暂停'),
+          dot: 'dot-warn',
+          badge: 'badge-warn',
+        };
+      }
+      return { cn: '限额暂停', treeLabel: '限额暂停', dot: 'dot-warn', badge: 'badge-warn' };
+    }
+    if (info && info.kind === 'auth') {
+      return { cn: '认证异常', treeLabel: '认证异常', dot: 'dot-danger', badge: 'badge-danger' };
+    }
+  }
+  const base = STATUS_META[task.status];
+  return { ...base, treeLabel: base.cn };
+}
+
+function renderQuotaWindowRow(win: RateLimitWindow, nowMs: number, detailed = false): string {
+  const pct = Math.max(0, Math.min(100, Math.round(win.usedPercent)));
+  const expired = isWindowExpired(win, nowMs);
+  const toneCls = expired ? 'is-muted' : pct >= 100 ? 'is-danger' : pct >= 85 ? 'is-warn' : '';
+  const label = formatWindowLabel(win.windowMinutes);
+  const resetShort = win.resetsAtIso ? formatResetTimeShort(win.resetsAtIso, nowMs) : '';
+
+  if (!detailed) {
+    const rightText = expired
+      ? `${pct}% · 已过重置`
+      : resetShort
+        ? `${pct}% · ${resetShort}`
+        : `${pct}%`;
+    return `<div class="quota-meter-row">
+      <div class="quota-meter-meta ${expired ? 'is-expired' : ''}">
+        <span>${esc(label)}</span>
+        <span class="mono tabular">${esc(rightText)}</span>
+      </div>
+      <div class="quota-bar-track"><div class="quota-bar-fill ${toneCls}" style="width:${pct}%"></div></div>
+    </div>`;
+  }
+
+  let footer = '';
+  if (win.resetsAtIso) {
+    if (expired) {
+      footer = `<span class="quiet">该窗口已于 ${esc(resetShort)} 重置（等待新会话刷新水位）</span>`;
+    } else {
+      const cd = formatCountdown(win.resetsAtIso, nowMs);
+      footer = `<span>重置 ${esc(resetShort)}</span><span class="mono tabular" data-quota-countdown="${esc(win.resetsAtIso)}" data-quota-active="1">${esc(cd.label)}</span>`;
+    }
+  }
+  return `<div class="quota-window-box">
+    <div class="row-between">
+      <span class="muted" style="font-size:11.5px">${esc(label)}</span>
+      <span class="quota-window-pct mono tabular ${expired ? 'quiet' : toneCls}">${pct}%</span>
+    </div>
+    <div class="quota-bar-track"><div class="quota-bar-fill ${toneCls}" style="width:${pct}%"></div></div>
+    ${footer ? `<div class="row-between" style="font-size:11px;color:var(--text-secondary)">${footer}</div>` : ''}
+  </div>`;
+}
+
+function renderRateLimitsOverviewCard(rl: CodexRateLimitsSnapshot | null | undefined, nowMs = Date.now()): string {
+  if (!rl || (!rl.primary && !rl.secondary)) return '';
+  const cooling = isQuotaCoolingDown(rl, nowMs);
+  const windows = [rl.primary, rl.secondary].filter((w): w is RateLimitWindow => Boolean(w));
+  const captured = formatResetTimeShort(rl.capturedAt, nowMs) || formatClock(rl.capturedAt);
+  const planBadge = rl.planType ? `<span class="micro-chip mono">${esc(rl.planType)}</span>` : '';
+  const statusBadge = cooling
+    ? '<span class="badge badge-warn">额度冷却中</span>'
+    : '<span class="micro-chip">被动观测</span>';
+  return `<section class="quota-overview-card ${cooling ? 'is-cooldown' : ''}">
+    <div class="quota-overview-head">
+      <span class="quota-overview-title">
+        <span class="dot ${cooling ? 'dot-warn' : 'dot-ok'}"></span>
+        <span>Codex 本地额度水位</span>
+        ${planBadge}
+      </span>
+      <div class="row">
+        ${statusBadge}
+        <span class="quiet mono tabular" style="font-size:11px" title="${esc(rl.capturedAt)}">观测于 ${esc(captured)}</span>
+      </div>
+    </div>
+    <div class="quota-grid">${windows.map((w) => renderQuotaWindowRow(w, nowMs, true)).join('')}</div>
+  </section>`;
+}
+
+function renderTaskLimitAlert(task: BridgeTask, info: TaskLimitInfo, nowMs = Date.now()): string {
+  const isAuth = info.kind === 'auth';
+  const cd = info.retryAfterIso ? formatCountdown(info.retryAfterIso, nowMs) : null;
+  const recovered = Boolean(cd?.recovered);
+  const alertCls = isAuth ? 'is-danger' : recovered ? 'is-recovered' : '';
+  const dotCls = isAuth ? 'dot-danger' : recovered ? 'dot-ok' : 'dot-warn';
+  const titleText = isAuth
+    ? 'Codex 认证或计费异常'
+    : recovered
+      ? '限额预计已恢复，可继续原会话'
+      : info.kind === 'rate_limit'
+        ? 'Codex 触发请求限流 (429)'
+        : 'Codex 使用额度已满';
+
+  const resetStr = info.retryAfterIso
+    ? `${new Date(info.retryAfterIso).toLocaleString()} (${formatResetTimeShort(info.retryAfterIso, nowMs)})`
+    : '';
+  const sourceLabel =
+    info.retryAfterSource === 'rollout'
+      ? '来自本地 rollout 精确 resets_at'
+      : info.retryAfterSource === 'message'
+        ? '解析自 CLI 报错提示'
+        : '';
+
+  const windows = [info.rateLimits?.primary, info.rateLimits?.secondary].filter(
+    (w): w is RateLimitWindow => Boolean(w),
+  );
+  const windowsHtml = windows.length
+    ? `<div class="quota-grid">${windows.map((w) => renderQuotaWindowRow(w, nowMs, true)).join('')}</div>`
+    : '';
+
+  const canContinue = hasResumableSession(task);
+  const hintText = isAuth
+    ? '请检查本机 Codex 登录态（codex login）或账号计费状态，处理后可使用下方按钮继续或重新派发。'
+    : recovered
+      ? canContinue
+        ? '重置窗口已过，可直接点击下方「继续执行」从原 Codex 会话续跑，或编辑后开启新会话。'
+        : '重置窗口已过，可点击下方按钮重新派发执行。'
+      : canContinue
+        ? '遵守风控边界：已自动暂停且不后台重试。等待重置后点击下方「继续执行」即可从原 Codex 会话接续。'
+        : '遵守风控边界：已自动暂停且不后台重试。等待重置后可点击下方按钮重新派发。';
+
+  const pillHtml = info.retryAfterIso && cd
+    ? `<span class="badge mono tabular ${isAuth ? 'badge-danger' : recovered ? 'badge-ok' : 'badge-warn'}" data-quota-countdown="${esc(info.retryAfterIso)}" ${cd.recovered ? '' : 'data-quota-active="1"'}>${esc(cd.label)}</span>`
+    : info.codexErrorInfo
+      ? `<span class="badge mono ${isAuth ? 'badge-danger' : 'badge-warn'}">${esc(info.codexErrorInfo)}</span>`
+      : '';
+
+  return `<section class="quota-alert ${alertCls}" role="status">
+    <div class="quota-alert-head">
+      <span class="quota-alert-title"><span class="dot ${dotCls}"></span><span>${esc(titleText)}</span></span>
+      ${pillHtml}
+    </div>
+    <div class="quota-alert-body">
+      ${resetStr ? `<div class="quota-alert-meta"><span>预计恢复时间：<strong class="mono tabular">${esc(resetStr)}</strong></span>${sourceLabel ? `<span class="quiet">· ${esc(sourceLabel)}</span>` : ''}</div>` : ''}
+      ${windowsHtml}
+      ${task.errorMessage ? `<details class="sub-disclosure"><summary>${ico('chevron', 'ico-chev ico-xs')}查看原始报错</summary><pre class="code-box" tabindex="0">${esc(task.errorMessage)}</pre></details>` : ''}
+    </div>
+    <div class="quota-alert-hint">${esc(hintText)}</div>
+  </section>`;
+}
+
+function renderSidebarQuota(): void {
+  const el = document.getElementById('left-quota-meter');
+  if (!el) return;
+  const rl = uiState.snapshot?.codexRateLimits;
+  if (!rl || (!rl.primary && !rl.secondary)) {
+    el.classList.add('hidden');
+    el.innerHTML = '';
+    return;
+  }
+  const nowMs = Date.now();
+  const cooling = isQuotaCoolingDown(rl, nowMs);
+  const windows = [rl.primary, rl.secondary].filter((w): w is RateLimitWindow => Boolean(w));
+  const captured = formatClock(rl.capturedAt);
+  el.classList.remove('hidden');
+  el.innerHTML = `
+    <div class="quota-sidebar-head">
+      <span class="quota-sidebar-title"><span class="dot ${cooling ? 'dot-warn' : 'dot-ok'}"></span>Codex 额度</span>
+      <span class="mono tabular quiet">${rl.planType ? `${esc(rl.planType)} · ` : ''}${esc(captured)}</span>
+    </div>
+    ${windows.map((w) => renderQuotaWindowRow(w, nowMs, false)).join('')}
+  `;
+}
+
+function syncCountdownTimer(): void {
+  const nodes = Array.from(document.querySelectorAll<HTMLElement>('[data-quota-countdown]'));
+  const nowMs = Date.now();
+  const hasFuture = nodes.some((node) => {
+    const iso = node.dataset.quotaCountdown || '';
+    const t = Date.parse(iso);
+    return Number.isFinite(t) && t > nowMs;
+  });
+
+  if (!hasFuture) {
+    if (uiState.countdownTimer) {
+      clearInterval(uiState.countdownTimer);
+      uiState.countdownTimer = null;
+    }
+    return;
+  }
+
+  if (uiState.countdownTimer) return;
+  uiState.countdownTimer = setInterval(() => {
+    const curNodes = Array.from(document.querySelectorAll<HTMLElement>('[data-quota-countdown]'));
+    const curNow = Date.now();
+    let anyCrossed = false;
+    let stillFuture = false;
+    for (const node of curNodes) {
+      const iso = node.dataset.quotaCountdown || '';
+      if (!iso) continue;
+      const cd = formatCountdown(iso, curNow);
+      if (node.textContent !== cd.label) {
+        node.textContent = cd.label;
+      }
+      if (cd.recovered && node.dataset.quotaActive === '1') {
+        anyCrossed = true;
+      } else if (!cd.recovered) {
+        stillFuture = true;
+      }
+    }
+    if (anyCrossed || !stillFuture) {
+      if (uiState.countdownTimer) {
+        clearInterval(uiState.countdownTimer);
+        uiState.countdownTimer = null;
+      }
+      if (anyCrossed) renderAll();
+    }
+  }, 1000);
+}
 
 const ICON_PATHS = {
   branch: '<circle cx="6" cy="6" r="2"/><circle cx="6" cy="18" r="2"/><circle cx="18" cy="6" r="2"/><path d="M6 8v8m12-8c0 5-4 7-12 7"/>',
@@ -433,9 +669,11 @@ function renderAll(): void {
   applyPaneClasses();
   renderTopButtons();
   renderOrcaTree();
+  renderSidebarQuota();
   renderStage();
   renderComposer();
   renderInspector();
+  syncCountdownTimer();
 }
 
 function renderConcurrencyPills(): void {
@@ -529,7 +767,7 @@ function projectTree(tasks: BridgeTask[]): string {
         const itemsHtml = sessions
           .map((t) => {
             const sel = t.id === uiState.selectedTaskId;
-            const sm = STATUS_META[t.status];
+            const sm = getTaskStatusDisplay(t);
             const isCur =
               uiState.currentConversationId && t.conversationId === uiState.currentConversationId;
             const working = t.status === 'working';
@@ -539,7 +777,7 @@ function projectTree(tasks: BridgeTask[]): string {
                   <span class="dot ${sm.dot}"></span>
                   <span class="task-item-title truncate">${esc(t.title)}</span>
                   <span class="task-item-right mono tabular" ${working ? `data-elapsed-task="${esc(t.id)}"` : ''}>
-                    ${working ? formatDuration(t.elapsedMs) : t.status === 'done' && t.files.length ? diffStats(t.files) : sm.cn}
+                    ${working ? formatDuration(t.elapsedMs) : t.status === 'done' && t.files.length ? diffStats(t.files) : sm.treeLabel}
                   </span>
                 </span>
                 <span class="task-item-meta">
@@ -669,6 +907,12 @@ function renderRunDetails(task: BridgeTask, run?: TaskEvent): string {
       if (proc.exitCode != null || proc.exitSignal) rows.push(['退出', `${[proc.exitCode != null ? 'code ' + proc.exitCode : '', proc.exitSignal].filter(Boolean).join(' · ')}`]);
     }
     if (task.finishedAt) rows.push(['结束', `${new Date(task.finishedAt).toLocaleString()}`]);
+    const limitInfo = buildFallbackLimitInfo(task);
+    if (limitInfo) {
+      const kindMap = { usage_limit: '使用额度已满', rate_limit: '触发限流', auth: '认证或计费异常' } as const;
+      rows.push(['异常分类', `${kindMap[limitInfo.kind]}${limitInfo.codexErrorInfo ? ` (${limitInfo.codexErrorInfo})` : ''}`]);
+      if (limitInfo.retryAfterIso) rows.push(['预计恢复', `${new Date(limitInfo.retryAfterIso).toLocaleString()}`]);
+    }
     if (task.errorMessage) rows.push(['任务错误', `${task.errorMessage}`]);
     if (task.verifyResult) {
       const v = task.verifyResult;
@@ -712,7 +956,7 @@ function renderOverview(): string {
     .sort((a, b) => (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt)).slice(0, 8);
   const max = uiState.snapshot?.settings.maxConcurrent ?? 1;
   const list = (items: BridgeTask[]) => `<div class="overview-list">${items.map(task => {
-    const sm = STATUS_META[task.status];
+    const sm = getTaskStatusDisplay(task);
     const working = task.status === 'working';
     return `<button class="overview-row" data-select-task="${esc(task.id)}">
       <span class="dot ${sm.dot}"></span>
@@ -720,14 +964,16 @@ function renderOverview(): string {
         <span class="overview-row-title truncate">${esc(task.title)}</span>
         <span class="overview-row-meta">${esc(task.project)} ${ico('branch', 'ico-xs')} ${esc(task.branch)} · ${esc(task.conversationTitle)}</span>
       </span>
-      <span class="task-item-right mono tabular" ${working ? `data-elapsed-task="${esc(task.id)}"` : ''}>${working ? formatDuration(task.elapsedMs) : sm.cn}</span>
+      <span class="task-item-right mono tabular" ${working ? `data-elapsed-task="${esc(task.id)}"` : ''}>${working ? formatDuration(task.elapsedMs) : sm.treeLabel}</span>
     </button>`;
   }).join('')}</div>`;
+  const quotaCard = renderRateLimitsOverviewCard(uiState.snapshot?.codexRateLimits);
   return `<div class="thread-inner">
     <header class="overview-head">
       <h1 class="overview-title">正在运行</h1>
       <span class="overview-sub tabular">运行 ${running.length} · 排队 ${queued.length} · 槽位 ${running.length}/${max}</span>
     </header>
+    ${quotaCard}
     ${running.length || queued.length ? list([...running, ...queued]) : ''}
     ${recent.length ? `<h2 class="overview-section-label">最近任务</h2>${list(recent)}` : ''}
     ${tasks.length ? '' : `<div class="empty-box stack-sm">
@@ -752,7 +998,8 @@ function renderStage(): void {
     uiState.expandedLogs[log.dataset.executionLog!] = log.open;
   }
 
-  document.getElementById('stage-dot')!.className = `dot ${task ? STATUS_META[task.status].dot : 'dot-muted'}`;
+  const stageStatus = task ? getTaskStatusDisplay(task) : null;
+  document.getElementById('stage-dot')!.className = `dot ${stageStatus ? stageStatus.dot : 'dot-muted'}`;
   document.getElementById('stage-title')!.textContent = task?.title ?? '运行总览';
   const projectCrumb = document.getElementById('stage-project-crumb')!;
   projectCrumb.textContent = task?.project ?? '';
@@ -761,13 +1008,15 @@ function renderStage(): void {
   document.getElementById('composer-wrap')!.classList.toggle('hidden', !task);
   if (!task) {
     stream.innerHTML = renderOverview();
+    syncCountdownTimer();
     return;
   }
 
-  const sm = STATUS_META[task.status];
+  const sm = stageStatus!;
   const isCross = uiState.currentConversationId && task.conversationId !== 'manual' && task.conversationId !== uiState.currentConversationId;
   const taskId = esc(task.id);
   const { events, unassignedLogs } = timelineWithLogs(task);
+  const limitInfo = buildFallbackLimitInfo(task);
   let html = `<header class="thread-header">
     <div class="thread-title-row">
       <h1 class="thread-title">${esc(task.title)}</h1>
@@ -789,6 +1038,7 @@ function renderStage(): void {
       </div>
     </div>
   </header>
+  ${limitInfo ? renderTaskLimitAlert(task, limitInfo) : ''}
   <section class="prompt-block">
     <div class="prompt-chips">
       <span class="micro-chip">${esc(task.templateName || '自由指令')}</span>
@@ -902,6 +1152,7 @@ function renderStage(): void {
     focusedSummary?.card ? `[data-card="${CSS.escape(focusedSummary.card)}"] > summary` :
     focusedSummary?.executionLog ? `[data-execution-log="${CSS.escape(focusedSummary.executionLog)}"] > summary` : '';
   if (focus) stream.querySelector<HTMLElement>(focus)?.focus({ preventScroll: true });
+  syncCountdownTimer();
 }
 function renderComposer(): void {
   const task = getSelectedTask();

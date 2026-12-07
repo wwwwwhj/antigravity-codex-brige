@@ -1144,6 +1144,170 @@
       color: var(--tone-danger);
     }
 
+    /* Quota Telemetry & Limit Alerts */
+    .quota-sidebar-card {
+      margin-bottom: 6px;
+      padding: 8px 9px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border-secondary);
+      background: var(--surface-subtle);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .quota-sidebar-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 11px;
+      color: var(--text-secondary);
+    }
+    .quota-sidebar-title {
+      font-weight: 600;
+      color: var(--text-primary);
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .quota-meter-row {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .quota-meter-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 11px;
+      color: var(--text-secondary);
+    }
+    .quota-meter-meta.is-expired { opacity: 0.65; }
+    .quota-bar-track {
+      width: 100%;
+      height: 4px;
+      border-radius: 999px;
+      background: color-mix(in srgb, var(--text-primary) 10%, transparent);
+      overflow: hidden;
+    }
+    .quota-bar-fill {
+      height: 100%;
+      border-radius: 999px;
+      background: var(--text-primary);
+      transition: width 0.2s var(--ease-out);
+    }
+    .quota-bar-fill.is-warn { background: var(--tone-warn); }
+    .quota-bar-fill.is-danger { background: var(--tone-danger); }
+    .quota-bar-fill.is-muted { background: var(--text-tertiary); }
+
+    .quota-overview-card {
+      padding: 12px 14px;
+      border-radius: var(--radius-lg);
+      border: 1px solid var(--border-secondary);
+      background: var(--surface-subtle);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .quota-overview-card.is-cooldown {
+      border-color: var(--tone-warn-border);
+      background: var(--tone-warn-bg);
+    }
+    .quota-overview-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .quota-overview-title {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text-primary);
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .quota-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+    }
+    .quota-window-box {
+      padding: 9px 11px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border-secondary);
+      background: var(--bg-primary);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .quota-window-pct {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+    .quota-window-pct.is-warn { color: var(--tone-warn); }
+    .quota-window-pct.is-danger { color: var(--tone-danger); }
+
+    .quota-alert {
+      padding: 13px 16px;
+      border-radius: var(--radius-lg);
+      border: 1px solid var(--tone-warn-border);
+      background: var(--tone-warn-bg);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .quota-alert.is-danger {
+      border-color: var(--tone-danger-border);
+      background: var(--tone-danger-bg);
+    }
+    .quota-alert.is-recovered {
+      border-color: var(--tone-ok-border);
+      background: var(--tone-ok-bg);
+    }
+    .quota-alert-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .quota-alert-title {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--tone-warn);
+    }
+    .quota-alert.is-danger .quota-alert-title { color: var(--tone-danger); }
+    .quota-alert.is-recovered .quota-alert-title { color: var(--tone-ok); }
+    .quota-alert-body {
+      font-size: 12.5px;
+      line-height: 1.55;
+      color: var(--text-primary);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .quota-alert-meta {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+    .quota-alert-hint {
+      font-size: 12px;
+      color: var(--text-secondary);
+      padding-top: 4px;
+      border-top: 1px solid var(--border-secondary);
+    }
+
     /* ==================== FLOATING CODEX COMPOSER & ACTION BAR ==================== */
     .composer-wrap {
       padding: 8px clamp(14px, 3vw, 32px) 14px;
@@ -1750,6 +1914,7 @@
       .thread-title { font-size: 16px; }
       .prompt-block { padding: 11px 12px; }
       .timeline-card > .step-body { padding-left: 12px; }
+      .quota-grid { grid-template-columns: 1fr; }
       .hide-xs { display: none !important; }
     }
     @media (prefers-reduced-motion: reduce) {
@@ -1800,6 +1965,7 @@
       <div id="orca-tree" class="tree-scroll"></div>
 
       <div class="sidebar-footer">
+        <div id="left-quota-meter" class="quota-sidebar-card hidden"></div>
         <button id="btn-left-settings" class="nav-row">
           <span class="row min-w-0">
             <svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>

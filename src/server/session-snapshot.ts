@@ -1,7 +1,7 @@
 import { open, readdir } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import type { SessionEntry } from '../shared/types.ts';
+import type { CodexRateLimitsSnapshot, RateLimitWindow, SessionEntry } from '../shared/types.ts';
 
 async function findRollout(dir: string, id: string, depth = 0): Promise<string | undefined> {
   let entries;
@@ -62,4 +62,203 @@ export async function readSessionSnapshot(id?: string) {
   } finally {
     await handle.close();
   }
+}
+
+function parseRateLimitWindow(raw: unknown): RateLimitWindow | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.used_percent !== 'number' || !Number.isFinite(obj.used_percent)) return null;
+  const usedPercent = Math.max(0, Math.min(100, obj.used_percent));
+  const windowMinutes =
+    typeof obj.window_minutes === 'number' && Number.isFinite(obj.window_minutes) && obj.window_minutes > 0
+      ? obj.window_minutes
+      : 0;
+  let resetsAtIso: string | null = null;
+  if (typeof obj.resets_at === 'number' && Number.isFinite(obj.resets_at) && obj.resets_at > 0) {
+    const ms = obj.resets_at < 1e12 ? obj.resets_at * 1000 : obj.resets_at;
+    const d = new Date(ms);
+    if (!Number.isNaN(d.getTime())) resetsAtIso = d.toISOString();
+  }
+  return { usedPercent, windowMinutes, resetsAtIso };
+}
+
+/**
+ * Extract the latest non-empty rate-limit snapshot and latest turn error code from rollout JSONL text.
+ */
+export function parseRolloutTelemetry(
+  text: string,
+  sourceSessionId?: string,
+): { rateLimits: CodexRateLimitsSnapshot | null; codexErrorInfo: string | null } {
+  const lines = text.split('\n');
+  let rateLimits: CodexRateLimitsSnapshot | null = null;
+  let codexErrorInfo: string | null = null;
+  let seenTaskComplete = false;
+
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const raw = lines[i].trim();
+    if (!raw || !raw.startsWith('{')) continue;
+    let record: Record<string, unknown>;
+    try {
+      record = JSON.parse(raw) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    if (record.type !== 'event_msg' || !record.payload || typeof record.payload !== 'object') continue;
+    const p = record.payload as Record<string, unknown>;
+
+    if (!seenTaskComplete) {
+      if (p.type === 'task_complete') {
+        seenTaskComplete = true;
+        const err = p.error as Record<string, unknown> | null | undefined;
+        if (err && typeof err.codex_error_info === 'string' && err.codex_error_info.trim()) {
+          codexErrorInfo = err.codex_error_info.trim();
+        }
+      } else if (!codexErrorInfo && p.type === 'error' && typeof p.codex_error_info === 'string' && p.codex_error_info.trim()) {
+        codexErrorInfo = p.codex_error_info.trim();
+      }
+    }
+
+    if (!rateLimits && p.type === 'token_count' && p.rate_limits && typeof p.rate_limits === 'object') {
+      const rl = p.rate_limits as Record<string, unknown>;
+      const primary = parseRateLimitWindow(rl.primary);
+      const secondary = parseRateLimitWindow(rl.secondary);
+      if (primary || secondary) {
+        const ts = typeof record.timestamp === 'string' && record.timestamp.trim()
+          ? record.timestamp
+          : new Date().toISOString();
+        rateLimits = {
+          capturedAt: ts,
+          ...(sourceSessionId ? { sourceSessionId } : {}),
+          planType: typeof rl.plan_type === 'string' ? rl.plan_type : null,
+          limitId: typeof rl.limit_id === 'string' ? rl.limit_id : null,
+          primary,
+          secondary,
+        };
+      }
+    }
+
+    if (rateLimits && seenTaskComplete) break;
+  }
+
+  return { rateLimits, codexErrorInfo };
+}
+
+async function readTailText(filePath: string, maxBytes = 256 * 1024): Promise<string | null> {
+  const handle = await open(filePath, 'r');
+  try {
+    const { size } = await handle.stat();
+    const length = Math.min(size, maxBytes);
+    const buffer = Buffer.alloc(length);
+    const offset = size - length;
+    const { bytesRead } = await handle.read(buffer, 0, length, offset);
+    const text = buffer.toString('utf8', 0, bytesRead);
+    return offset > 0 ? text.slice(text.indexOf('\n') + 1) : text;
+  } finally {
+    await handle.close();
+  }
+}
+
+export async function readSessionTelemetry(
+  id?: string,
+  codexHome?: string,
+): Promise<{ rateLimits: CodexRateLimitsSnapshot | null; codexErrorInfo: string | null } | null> {
+  if (!id || !/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(id)) return null;
+  const root = codexHome || process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
+  const file =
+    (await findRollout(path.join(root, 'sessions'), id)) ??
+    (await findRollout(path.join(root, 'archived_sessions'), id));
+  if (!file) return null;
+  try {
+    const text = await readTailText(file);
+    if (!text) return null;
+    return parseRolloutTelemetry(text, id);
+  } catch {
+    return null;
+  }
+}
+
+async function listSortedDirsDesc(dir: string): Promise<string[]> {
+  try {
+    const entries = await readdir(dir, { withFileTypes: true });
+    return entries
+      .filter((e) => e.isDirectory() && /^\d{2,4}$/.test(e.name))
+      .map((e) => e.name)
+      .sort((a, b) => b.localeCompare(a));
+  } catch {
+    return [];
+  }
+}
+
+function extractSessionIdFromFilename(name: string): string | undefined {
+  const match = name.match(/([a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12})\.jsonl$/i);
+  return match?.[1];
+}
+
+/**
+ * Passively scan the newest local Codex rollout files for the latest rate-limits snapshot.
+ */
+export async function readLatestLocalRateLimits(
+  codexHome?: string,
+): Promise<CodexRateLimitsSnapshot | null> {
+  const root = codexHome || process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
+  const sessionsRoot = path.join(root, 'sessions');
+  const candidates: Array<{ file: string; name: string }> = [];
+
+  try {
+    const years = await listSortedDirsDesc(sessionsRoot);
+    for (const year of years) {
+      const yearDir = path.join(sessionsRoot, year);
+      const months = await listSortedDirsDesc(yearDir);
+      for (const month of months) {
+        const monthDir = path.join(yearDir, month);
+        const days = await listSortedDirsDesc(monthDir);
+        for (const day of days) {
+          const dayDir = path.join(monthDir, day);
+          let entries;
+          try {
+            entries = await readdir(dayDir, { withFileTypes: true });
+          } catch {
+            continue;
+          }
+          const files = entries
+            .filter((e) => e.isFile() && e.name.startsWith('rollout-') && e.name.endsWith('.jsonl'))
+            .map((e) => e.name)
+            .sort((a, b) => b.localeCompare(a));
+          for (const name of files) {
+            candidates.push({ file: path.join(dayDir, name), name });
+            if (candidates.length >= 8) break;
+          }
+          if (candidates.length >= 8) break;
+        }
+        if (candidates.length >= 8) break;
+      }
+      if (candidates.length >= 8) break;
+    }
+
+    // Fallback: direct rollout files under sessionsRoot if flat layout
+    if (candidates.length === 0) {
+      const entries = await readdir(sessionsRoot, { withFileTypes: true }).catch(() => []);
+      for (const entry of entries
+        .filter((e) => e.isFile() && e.name.startsWith('rollout-') && e.name.endsWith('.jsonl'))
+        .sort((a, b) => b.name.localeCompare(a.name))
+        .slice(0, 8)) {
+        candidates.push({ file: path.join(sessionsRoot, entry.name), name: entry.name });
+      }
+    }
+  } catch {
+    return null;
+  }
+
+  for (const item of candidates) {
+    try {
+      const text = await readTailText(item.file);
+      if (!text) continue;
+      const telemetry = parseRolloutTelemetry(text, extractSessionIdFromFilename(item.name));
+      if (telemetry.rateLimits) return telemetry.rateLimits;
+    } catch {
+      continue;
+    }
+  }
+
+  return null;
 }

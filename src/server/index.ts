@@ -20,11 +20,18 @@ import { acknowledgeDesktopRead, desktopConversationId, probeDesktopSidecar } fr
 import type {
   BridgeSettings,
   BridgeTask,
+  CodexRateLimitsSnapshot,
   ReasoningEffort,
   SandboxMode,
   TemplateSuite,
 } from '../shared/types.ts';
 import { normalizeReasoningEffort } from '../shared/default-presets.ts';
+import {
+  buildFallbackLimitInfo,
+  formatResetTimeShort,
+  formatWindowLabel,
+  isWindowExpired,
+} from '../shared/rate-limit.ts';
 import { getReworkStopReason } from '../shared/task-guards.ts';
 
 function getLatestLogTail(task: BridgeTask, maxChars = 3000): string {
@@ -38,6 +45,42 @@ function getLatestLogTail(task: BridgeTask, maxChars = 3000): string {
   const legacy = (task.logs || '').trim();
   if (!legacy) return '';
   return legacy.length > maxChars ? `... [truncated]\n${legacy.slice(-maxChars)}` : legacy;
+}
+
+function formatRateLimitsInline(rl?: CodexRateLimitsSnapshot | null): string {
+  if (!rl || (!rl.primary && !rl.secondary)) return '';
+  const now = Date.now();
+  const parts: string[] = [];
+  if (rl.primary) {
+    const expired = isWindowExpired(rl.primary, now);
+    const reset = rl.primary.resetsAtIso ? ` (重置 ${formatResetTimeShort(rl.primary.resetsAtIso, now)})` : '';
+    parts.push(`${formatWindowLabel(rl.primary.windowMinutes)} ${Math.round(rl.primary.usedPercent)}%${expired ? ' [已过期]' : reset}`);
+  }
+  if (rl.secondary) {
+    const expired = isWindowExpired(rl.secondary, now);
+    const reset = rl.secondary.resetsAtIso ? ` (重置 ${formatResetTimeShort(rl.secondary.resetsAtIso, now)})` : '';
+    parts.push(`${formatWindowLabel(rl.secondary.windowMinutes)} ${Math.round(rl.secondary.usedPercent)}%${expired ? ' [已过期]' : reset}`);
+  }
+  const plan = rl.planType ? ` [${rl.planType}]` : '';
+  return `${parts.join(' | ')}${plan}`;
+}
+
+function formatLimitSummaryLine(task: BridgeTask): string {
+  const info = buildFallbackLimitInfo(task);
+  if (!info) return '';
+  const labelMap = {
+    usage_limit: '使用额度已满',
+    rate_limit: '触发限流',
+    auth: '认证或计费异常',
+  } as const;
+  const parts = [`限额/异常分类: ${labelMap[info.kind]}`];
+  if (info.codexErrorInfo) parts.push(`错误码: ${info.codexErrorInfo}`);
+  if (info.retryAfterIso) {
+    parts.push(`预计恢复: ${formatResetTimeShort(info.retryAfterIso)}`);
+  }
+  const rlInline = formatRateLimitsInline(info.rateLimits);
+  if (rlInline) parts.push(`窗口水位: ${rlInline}`);
+  return parts.join(' | ');
 }
 
 function formatTaskDetail(
@@ -70,12 +113,14 @@ function formatTaskDetail(
     task.reasoningEffort || '默认思考',
   ].join(' / ');
   const elapsedSec = (Math.max(0, task.elapsedMs) / 1000).toFixed(1);
+  const limitSummary = formatLimitSummaryLine(task);
   const logTail = includeLogs ? getLatestLogTail(task, 3000) : '';
 
   return [
     `任务: ${task.title} (${task.id})`,
     `状态: ${task.status} | 耗时: ${elapsedSec}s | 规格: ${modelMeta} | 来源会话: ${task.conversationTitle} (#${task.conversationId})${procSummary}`,
     `目录: ${task.cwd} (分支: ${task.branch}) | Codex Session: ${task.codexSessionId || '无'}`,
+    limitSummary,
     `\nCodex 摘要:\n${task.lastMessage || task.errorMessage || '(暂无)'}`,
     `\n改动文件:\n${filesSummary}`,
     verifySummary,
@@ -161,6 +206,7 @@ function summarizeTaskMeta(task: BridgeTask) {
     phase: task.process?.phase ?? 'idle',
     lastEventAt: task.process?.lastEventAt ?? null,
     errorMessage: task.errorMessage,
+    ...(task.limitInfo ? { limitInfo: task.limitInfo } : {}),
     updatedAt: task.updatedAt,
   };
 }
@@ -868,6 +914,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     }
 
     case 'list_codex_tasks': {
+      await scheduler.refreshLatestRateLimits();
       const snap = scheduler.getSnapshot();
       const statusFilter = typeof args.status === 'string' ? args.status : '';
       const cwdFilter =
@@ -886,7 +933,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         .filter((t) => (!convFilter || t.conversationId === convFilter))
         .slice(0, limit);
 
-      const header = `槽位: ${snap.runningCount}/${snap.settings.maxConcurrent} 运行中, ${snap.queuedCount} 排队中 | 策略: ${snap.settings.overflowPolicy} | 本小时派发: ${snap.hourlyCounter.count}/${snap.settings.hourlyCap === 0 ? '不限' : snap.settings.hourlyCap} | Codex CLI: ${snap.codexBinary.found ? `${snap.codexBinary.version || 'ready'} (${snap.codexBinary.source})` : 'missing'}`;
+      const quotaSummary = formatRateLimitsInline(snap.codexRateLimits);
+      const header = `槽位: ${snap.runningCount}/${snap.settings.maxConcurrent} 运行中, ${snap.queuedCount} 排队中 | 策略: ${snap.settings.overflowPolicy} | 本小时派发: ${snap.hourlyCounter.count}/${snap.settings.hourlyCap === 0 ? '不限' : snap.settings.hourlyCap} | Codex CLI: ${snap.codexBinary.found ? `${snap.codexBinary.version || 'ready'} (${snap.codexBinary.source})` : 'missing'}${quotaSummary ? `\n最近本地额度水位（只读观测）: ${quotaSummary}` : ''}`;
       const rows = filtered.length
         ? filtered
             .map(
@@ -906,6 +954,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           hourlyCounter: snap.hourlyCounter,
           hourlyCap: snap.settings.hourlyCap,
           codexBinary: snap.codexBinary,
+          codexRateLimits: snap.codexRateLimits ?? null,
           tasks: filtered.map(summarizeTaskMeta),
         },
       };
@@ -1014,8 +1063,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     }
 
     case 'list_codex_presets': {
+      await scheduler.refreshLatestRateLimits();
       const snap = scheduler.getSnapshot();
       const s = snap.settings;
+      const quotaSummary = formatRateLimitsInline(snap.codexRateLimits);
       const presetHeader = [
         '## 面板当前预设与护栏配置',
         `- Codex CLI: ${snap.codexBinary.found ? `${snap.codexBinary.version || 'ready'} (${snap.codexBinary.source})` : '未检测到'}`,
@@ -1026,6 +1077,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         `- 委派闭环模式: ${s.delegationLoopMode} | 返工自动续跑原会话: ${s.autoResumeRework}`,
         `- 并发槽位: ${snap.runningCount}/${s.maxConcurrent} 运行中, ${snap.queuedCount} 排队中 | 超限策略: ${s.overflowPolicy} | 同目录写锁: ${s.workspaceWriteLock}`,
         `- 单次超时上限: ${s.timeoutMinutes === 0 ? '不限' : `${s.timeoutMinutes} 分钟`} | 每小时软上限: ${snap.hourlyCounter.count}/${s.hourlyCap === 0 ? '不限' : s.hourlyCap}`,
+        ...(quotaSummary ? [`- 最近本地额度水位（只读观测）: ${quotaSummary}`] : []),
       ].join('\n');
 
       const suites = snap.suites;
@@ -1045,6 +1097,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         structuredContent: {
           settings: s,
           codexBinary: snap.codexBinary,
+          codexRateLimits: snap.codexRateLimits ?? null,
           runningCount: snap.runningCount,
           queuedCount: snap.queuedCount,
           hourlyCounter: snap.hourlyCounter,
@@ -1066,6 +1119,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       await scheduler.openLiveTerminal(String(args.task_id), String(args.run_id));
       return { content: [{ type: 'text', text: '实时终端已打开' }] };
     case 'app_get_state':
+      await scheduler.refreshLatestRateLimits();
       if (args.known_versions && typeof args.known_versions === 'object' && !Array.isArray(args.known_versions)) {
         return {
           content: [{ type: 'text', text: 'ok' }],

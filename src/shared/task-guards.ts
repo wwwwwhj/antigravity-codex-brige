@@ -3,7 +3,7 @@ import type { BridgeTask } from './types.ts';
 export const MAX_IDLE_MS = 15 * 60 * 1000;
 export const MAX_CONSECUTIVE_FAILURES = 4; // 首次失败 + 最多三次自动返工。
 export const ACCOUNT_OR_RATE_LIMIT_ERROR_RE =
-  /(?:\b(?:429|401|403)\b|rate[\s_-]?limit|too many requests|quota|usage[\s_-]?limit|billing|unauthorized|forbidden|\baccount\b|\bbanned\b|suspend|invalid[\s_-]?api[\s_-]?key|authentication|login required)/i;
+  /(?:\b(?:429|401|403)\b|rate[\s_-]?limit|too many requests|quota|usage[\s_-]?limit|billing|unauthorized|forbidden|\baccount\b|\bbanned\b|suspend|invalid[\s_-]?api[\s_-]?key|authentication|login required|spending (?:limit|window)|budget[ _]exhausted|key_(?:(?:daily|weekly)_budget_exceeded|budget_window_inactive)|concurrency_queue_(?:full|timeout)|concurrency[ _]limit|request queue is full|timed out in the gateway queue)/i;
 
 export function hasResumableSession(task: BridgeTask): boolean {
   const meta = task.lastSessionMeta;

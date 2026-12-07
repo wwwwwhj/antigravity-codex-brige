@@ -6,6 +6,7 @@ import type {
   BridgeTask,
   HourlyCounterState,
   ProcessState,
+  TaskLimitInfo,
   TemplateSuite,
 } from '../shared/types.ts';
 import {
@@ -57,6 +58,27 @@ function normalizeProcessState(raw: unknown): ProcessState {
     cleanExit: typeof obj.cleanExit === 'boolean' ? obj.cleanExit : null,
     lastEventAt: typeof obj.lastEventAt === 'string' ? obj.lastEventAt : null,
     exitedAt: typeof obj.exitedAt === 'string' ? obj.exitedAt : null,
+  };
+}
+
+function normalizeLimitInfo(raw: unknown): TaskLimitInfo | null | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as Partial<TaskLimitInfo>;
+  if (obj.kind !== 'usage_limit' && obj.kind !== 'rate_limit' && obj.kind !== 'auth') {
+    return undefined;
+  }
+  const retryAfterSource =
+    obj.retryAfterSource === 'rollout' || obj.retryAfterSource === 'message'
+      ? obj.retryAfterSource
+      : null;
+  return {
+    kind: obj.kind,
+    retryAfterIso: typeof obj.retryAfterIso === 'string' ? obj.retryAfterIso : null,
+    retryAfterSource,
+    ...(typeof obj.codexErrorInfo === 'string' && obj.codexErrorInfo
+      ? { codexErrorInfo: obj.codexErrorInfo }
+      : {}),
+    ...(obj.rateLimits && typeof obj.rateLimits === 'object' ? { rateLimits: obj.rateLimits } : {}),
   };
 }
 
@@ -180,12 +202,14 @@ export class BridgeStore {
     // Clean up any stale in-flight tasks from a previous server crash/restart
     this.tasks = loadedTasks.map((t) => {
       const proc = normalizeProcessState(t.process);
+      const normalizedLimitInfo = normalizeLimitInfo(t.limitInfo);
       const normalized: BridgeTask = {
         ...t,
         cwd: typeof t.cwd === 'string' && t.cwd.trim() ? canonicalizeCwd(t.cwd) : '',
         model: typeof t.model === 'string' ? t.model.trim() : '',
         reasoningEffort: normalizeReasoningEffort(t.reasoningEffort),
         process: proc,
+        ...(normalizedLimitInfo ? { limitInfo: normalizedLimitInfo } : {}),
         consecutiveFailures: Number.isSafeInteger(t.consecutiveFailures) && t.consecutiveFailures! >= 0
           ? t.consecutiveFailures
           : t.status === 'failed' || t.verifyResult?.passed === false ? 1 : 0,

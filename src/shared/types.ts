@@ -16,6 +16,31 @@ export type DelegationLoopMode = 'strict' | 'advisory' | 'off';
 
 export type DesktopDelivery = 'pending' | 'unconfirmed' | 'sent' | 'read' | 'failed';
 
+export interface RateLimitWindow {
+  usedPercent: number;
+  windowMinutes: number;
+  resetsAtIso: string | null;
+}
+
+export interface CodexRateLimitsSnapshot {
+  capturedAt: string;
+  sourceSessionId?: string;
+  planType?: string | null;
+  limitId?: string | null;
+  primary?: RateLimitWindow | null;
+  secondary?: RateLimitWindow | null;
+}
+
+export type TaskFailureKind = 'usage_limit' | 'rate_limit' | 'auth' | 'other';
+
+export interface TaskLimitInfo {
+  kind: Exclude<TaskFailureKind, 'other'>;
+  retryAfterIso: string | null;
+  retryAfterSource: 'rollout' | 'message' | null;
+  codexErrorInfo?: string | null;
+  rateLimits?: CodexRateLimitsSnapshot | null;
+}
+
 export interface SessionRunMeta {
   cwd: string;
   sandbox: SandboxMode;
@@ -112,6 +137,7 @@ export interface BridgeTask {
   logs: string;
   lastMessage: string;
   errorMessage: string | null;
+  limitInfo?: TaskLimitInfo | null;
   verifyResult: VerifyResult | null;
   files: DiffFileEntry[];
   process?: ProcessState;
@@ -172,6 +198,7 @@ export interface BridgeSnapshot {
   settings: BridgeSettings;
   hourlyCounter: HourlyCounterState;
   codexBinary: CodexBinaryInfo;
+  codexRateLimits?: CodexRateLimitsSnapshot | null;
   runningCount: number;
   queuedCount: number;
   serverTime: string;
