@@ -53,7 +53,7 @@ export function shouldFallbackAfterResumeFailure(errorMessage: string | null | u
 interface ActiveExecutionControl {
   runId: string;
   terminal: LiveTerminal;
-  abort: (force?: boolean) => void;
+  abort: (force?: boolean) => boolean;
   isAborted: () => boolean;
 }
 
@@ -928,7 +928,7 @@ export class BridgeScheduler {
 
     const handle = this.activeHandles.get(taskId);
     if (handle) {
-      handle.abort(false);
+      if (!handle.abort(false)) return { ok: false, status: 'error', message: '任务正在合入，已无法取消。', task };
       return { ok: true, status: 'started', message: '正在中止任务与子进程树...', task };
     }
 
@@ -943,7 +943,7 @@ export class BridgeScheduler {
     for (const [taskId, control] of this.activeHandles.entries()) {
       control.terminal.finish('Bridge 服务已关闭');
       try {
-        control.abort(force);
+        if (!control.abort(force)) continue;
       } catch {
         // ignore abort failure during shutdown
       }
@@ -1156,6 +1156,7 @@ export class BridgeScheduler {
     const setupAbort = new AbortController();
     let releaseIntegration: (() => void) | undefined;
     let cancelRequested = false;
+    let publishing = false;
     let verifyAbort: AbortController | null = null;
     let runnerHandle: RunningHandle | null = null;
     let spawnSeq = 0;
@@ -1164,10 +1165,12 @@ export class BridgeScheduler {
       runId: run.id,
       terminal: new LiveTerminal(),
       abort: (force = false) => {
+        if (publishing) return false;
         cancelRequested = true;
         setupAbort.abort();
         runnerHandle?.abort(force);
         verifyAbort?.abort();
+        return true;
       },
       isAborted: () => cancelRequested,
     };
@@ -1465,7 +1468,7 @@ export class BridgeScheduler {
               const targetHead = integration.targetHead;
               const verifiedHead = await taskHead(w.dir);
               current.files = await this.git.collectDiffs(executionCwd, targetHead);
-              await prepareDependencies(w, setupAbort.signal);
+              if (current.verifyCommand) await prepareDependencies(w, setupAbort.signal);
               setupAbort.signal.throwIfAborted();
               await verify();
               if (cancelRequested || this.shuttingDown) break;
@@ -1477,7 +1480,7 @@ export class BridgeScheduler {
                   this.appendLog(current, run, '[worktree] 目标分支已前进，重新集成并验收');
                   continue;
                 }
-                await publishTaskWorktree(w, targetHead, verifiedHead, setupAbort.signal);
+                await publishTaskWorktree(w, targetHead, verifiedHead, setupAbort.signal, () => { publishing = true; });
                 for (const file of current.files) file.absPath = path.join(w.root, file.path);
                 delete current.worktree;
                 this.appendLog(current, run, '[worktree] 已合入 ' + w.target);

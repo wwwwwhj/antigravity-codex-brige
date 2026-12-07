@@ -30,7 +30,7 @@ export interface GitHelper {
   ): Promise<VerifyResult>;
 }
 
-async function runGit(cwd: string, args: string[]): Promise<{ ok: boolean; stdout: string }> {
+async function runGit(cwd: string, args: string[]): Promise<{ ok: true; stdout: string } | { ok: false; stdout: string; error: string }> {
   try {
     const { stdout } = await execFileAsync('git', args, {
       cwd,
@@ -39,8 +39,9 @@ async function runGit(cwd: string, args: string[]): Promise<{ ok: boolean; stdou
       windowsHide: true,
     });
     return { ok: true, stdout };
-  } catch {
-    return { ok: false, stdout: '' };
+  } catch (err) {
+    const overflow = (err as NodeJS.ErrnoException).code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+    return { ok: false, stdout: '', error: overflow ? '(diff exceeds 4 MiB; preview omitted)' : '(git diff failed; preview unavailable)' };
   }
 }
 
@@ -173,7 +174,7 @@ export class LocalGitHelper implements GitHelper {
           ]);
           diff = fileDiff.ok
             ? truncateText(fileDiff.stdout.trim(), MAX_DIFF_CHARS_PER_FILE)
-            : '';
+            : fileDiff.error;
         }
         totalChars += diff.length;
       } else {

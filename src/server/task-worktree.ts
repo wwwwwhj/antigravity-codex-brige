@@ -93,13 +93,14 @@ export async function integrateTaskWorktree(w: TaskWorktree): Promise<{ targetHe
   return { targetHead, conflicts: '' };
 }
 
-export async function publishTaskWorktree(w: TaskWorktree, targetHead: string, verifiedHead: string, signal: AbortSignal): Promise<void> {
+export async function publishTaskWorktree(w: TaskWorktree, targetHead: string, verifiedHead: string, signal: AbortSignal, onMergeStart: () => void): Promise<void> {
   await checkTaskWorktree(w);
   await checkTarget(w);
   if (await git(w.root, 'rev-parse', 'HEAD') !== targetHead || await git(w.dir, 'rev-parse', 'HEAD') !== verifiedHead ||
       await git(w.dir, 'status', '--porcelain')) throw new Error('验收期间目标或任务工作树发生变化，已保留工作树。');
   await git(w.dir, 'merge-base', '--is-ancestor', targetHead, verifiedHead);
   signal.throwIfAborted();
+  onMergeStart();
   await git(w.root, 'merge', '--ff-only', '--no-overwrite-ignore', verifiedHead);
   if (await git(w.root, 'rev-parse', 'HEAD') !== verifiedHead) throw new Error('目标分支已改变，已保留工作树。');
 }

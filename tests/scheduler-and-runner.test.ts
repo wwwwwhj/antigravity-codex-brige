@@ -1030,6 +1030,35 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     assert.equal(c.verifyResult?.passed, false);
     assert.ok(fs.existsSync(failed.options.cwd));
     assert.equal(fs.readFileSync(path.join(repoA, 'result'), 'utf8'), 'both');
+    const d = await scheduler.pushDraft(draft);
+    scheduler.dispatchTask(d.id);
+    const last = await waitForRun(4);
+    // A project created by the task needs no offline install when verification is disabled.
+    fs.writeFileSync(path.join(last.options.cwd, 'package.json'), '{}');
+    const hooks = path.join(repoA, '.git', 'hooks');
+    git(repoA, 'config', 'core.hooksPath', hooks);
+    const entered = path.join(repoA, '.git', 'merge-entered');
+    const resume = path.join(repoA, '.git', 'merge-resume');
+    fs.writeFileSync(path.join(hooks, 'post-merge'), [
+      '#!/bin/sh',
+      'test -d .git || exit 0',
+      'touch .git/merge-entered',
+      'for i in 1 2 3 4 5 6 7 8 9 10; do test -f .git/merge-resume && break; sleep 1; done',
+    ].join('\n') + '\n', { mode: 0o755 });
+    last.finish({ sessionId: null });
+    const deadline = Date.now() + 30_000;
+    while (!fs.existsSync(entered) && d.status === 'working' && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    try {
+      assert.ok(fs.existsSync(entered), d.errorMessage ?? 'expected fast-forward merge');
+      assert.equal(scheduler.cancelTask(d.id).ok, false);
+    } finally {
+      fs.writeFileSync(resume, '');
+    }
+    await scheduler.waitForTasks([d.id], { timeoutMs: 30_000 });
+    assert.equal(d.status, 'done', d.errorMessage ?? '');
+    assert.equal(git(repoA, 'show', 'HEAD:package.json'), '{}');
   });
 
   it('does not partially mutate task when updateDraft races with dispatch', async () => {

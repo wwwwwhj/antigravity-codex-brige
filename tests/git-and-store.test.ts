@@ -92,6 +92,9 @@ it('reviews literal Unicode paths and renames from a repository subdirectory', a
   assert.match(moved.diff, /rename from/);
   assert.match(moved.diff, /\+added after rename/);
   assert.match(byPath.get(untracked)!.diff, /\+untracked preview/);
+  fs.writeFileSync(path.join(root, tracked), 'x'.repeat(4 * 1024 * 1024));
+  const oversized = (await new LocalGitHelper().collectDiffs(subdir)).find(file => file.path === tracked);
+  assert.match(oversized!.diff, /exceeds 4 MiB/);
 });
 
 it('preserves persisted files when startup encounters corrupt JSON', (t) => {
