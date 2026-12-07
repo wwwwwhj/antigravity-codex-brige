@@ -348,6 +348,28 @@ describe('Conversation session reuse', () => {
     await finish(3, second.task.id, 'recovered-session');
   });
 
+  it('keeps queued work and configuration intact when persistence fails', async t => {
+    const { store, dispatch, scheduler, finish } = setup(t);
+    const first = await dispatch();
+    const second = await dispatch();
+    assert.equal(second.status, 'queued');
+    const settings = store.getSettings();
+    const suites = store.getSuites();
+    const rename = t.mock.method(fs, 'renameSync', () => { throw new Error('disk full'); });
+    try {
+      assert.throws(() => scheduler.deleteTask(second.task.id), /disk full/);
+      assert.throws(() => scheduler.saveSettings({ workspaceWriteLock: !settings.workspaceWriteLock }), /disk full/);
+      assert.throws(() => scheduler.saveSuites([{ id: 'new', name: 'New', templates: [] }]), /disk full/);
+      assert.equal(store.getTask(second.task.id)?.status, 'queued');
+      assert.equal(store.getSettings(), settings);
+      assert.equal(store.getSuites(), suites);
+    } finally {
+      rename.mock.restore();
+    }
+    await finish(0, first.task.id, 'first');
+    await finish(1, second.task.id, 'second');
+  });
+
   it('isolates directories, roles, permissions, models, conversations and ephemeral tasks', async (t) => {
     const cases = [
       ['directory', (repoB: string) => ({ cwd: repoB })],
@@ -1050,13 +1072,16 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     while (!fs.existsSync(entered) && d.status === 'working' && Date.now() < deadline) {
       await new Promise(resolve => setTimeout(resolve, 20));
     }
+    let shutdown: Promise<void>;
     try {
       assert.ok(fs.existsSync(entered), d.errorMessage ?? 'expected fast-forward merge');
       assert.equal(scheduler.cancelTask(d.id).ok, false);
+      shutdown = scheduler.shutdown(true);
     } finally {
       fs.writeFileSync(resume, '');
     }
-    await scheduler.waitForTasks([d.id], { timeoutMs: 30_000 });
+    await shutdown;
+    assert.equal(new BridgeStore(dataDir).getTask(d.id)?.status, 'done');
     assert.equal(d.status, 'done', d.errorMessage ?? '');
     assert.equal(git(repoA, 'show', 'HEAD:package.json'), '{}');
   });

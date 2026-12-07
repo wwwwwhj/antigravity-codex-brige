@@ -1246,35 +1246,21 @@ async function main(): Promise<void> {
     throw err;
   }
 
-  let cleanedUp = false;
-  const shutdown = (force = false) => {
-    if (cleanedUp) return;
-    cleanedUp = true;
-    try {
-      scheduler.shutdown(force);
-    } finally {
-      lock.release();
-    }
+  let closing: Promise<void> | undefined;
+  const shutdown = () => closing ??= scheduler.shutdown(true).finally(() => lock.release());
+  const exitAfterShutdown = () => {
+    void shutdown().then(() => process.exit(0), err => {
+      console.error('[codex-bridge] Shutdown failed:', err);
+      process.exit(1);
+    });
   };
-
-  process.once('SIGINT', () => {
-    shutdown(true);
-    process.exit(0);
-  });
-  process.once('SIGTERM', () => {
-    shutdown(true);
-    process.exit(0);
-  });
-  process.once('exit', () => {
-    shutdown(true);
-  });
+  process.on('SIGINT', exitAfterShutdown);
+  process.on('SIGTERM', exitAfterShutdown);
 
   const transport = new StdioServerTransport();
-  transport.onclose = () => {
-    shutdown(true);
-  };
-  process.stdin.once('end', () => shutdown(true));
-  process.stdin.once('close', () => shutdown(true));
+  transport.onclose = exitAfterShutdown;
+  process.stdin.once('end', exitAfterShutdown);
+  process.stdin.once('close', exitAfterShutdown);
 
   await server.connect(transport);
 }

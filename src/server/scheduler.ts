@@ -51,6 +51,7 @@ export function shouldFallbackAfterResumeFailure(errorMessage: string | null | u
 }
 
 interface ActiveExecutionControl {
+  finished?: Promise<void>;
   runId: string;
   terminal: LiveTerminal;
   abort: (force?: boolean) => boolean;
@@ -723,11 +724,10 @@ export class BridgeScheduler {
     if (!task) return false;
     if (task.status === 'working') {
       return false;
-    } else if (task.status === 'queued') {
-      this.queue.delete(taskId);
     }
     const deleted = this.store.deleteTask(taskId);
     if (deleted) {
+      this.queue.delete(taskId);
       this.signalSavedResults();
       this.notifyStateChange(taskId);
     }
@@ -805,6 +805,7 @@ export class BridgeScheduler {
     taskId: string,
     { draftPrompt, approvedCommand, approvedCwd, resumeSession, useConversationSession, desktopConversationId, continueOnly }: DispatchOptions,
   ): DispatchResponse {
+    if (this.shuttingDown) return { ok: false, status: 'error', message: '服务正在关闭' };
     const task = this.store.getTask(taskId);
     if (!task) {
       return { ok: false, status: 'error', message: `未找到任务: ${taskId}` };
@@ -935,7 +936,7 @@ export class BridgeScheduler {
     return { ok: false, status: 'error', message: '任务当前未在运行或排队', task };
   }
 
-  shutdown(force = false): void {
+  async shutdown(force = false): Promise<void> {
     this.shuttingDown = true;
     if (this.queueWakeTimer) clearTimeout(this.queueWakeTimer);
     this.clearLogFlushTimer();
@@ -962,7 +963,7 @@ export class BridgeScheduler {
         };
       }
     }
-    this.activeHandles.clear();
+    const executions = Array.from(this.activeHandles.values(), control => control.finished);
     this.queue.clear();
     try {
       this.store.saveTasks();
@@ -972,6 +973,11 @@ export class BridgeScheduler {
     }
     this.notifyStateChange('*');
     this.stateListeners.clear();
+    await Promise.all(executions);
+    if (executions.length) {
+      this.store.saveTasks();
+      this.signalSavedResults();
+    }
   }
 
   saveSuites(suites: TemplateSuite[]): TemplateSuite[] {
@@ -1058,7 +1064,7 @@ export class BridgeScheduler {
   }
 
   private publishResult(task: BridgeTask): void {
-    if (!this.shuttingDown && task.desktopWake && (task.status === 'done' || task.status === 'failed')) {
+    if (task.desktopWake && (task.status === 'done' || task.status === 'failed')) {
       this.pendingDesktopSignal = true;
       this.pendingDesktopSignalRetries = 0;
     }
@@ -1316,7 +1322,7 @@ export class BridgeScheduler {
       return firstRes;
     };
 
-    void executeAndMaybeFallback()
+    control.finished = executeAndMaybeFallback()
       .then(async (res) => {
         const current = this.store.getTask(task.id);
         if (!current) return;

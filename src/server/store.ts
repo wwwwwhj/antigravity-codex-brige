@@ -360,13 +360,11 @@ export class BridgeStore {
   }
 
   deleteTask(id: string): boolean {
-    const before = this.tasks.length;
-    this.tasks = this.tasks.filter((t) => t.id !== id);
-    if (this.tasks.length !== before) {
-      this.saveTasks();
-      return true;
-    }
-    return false;
+    const next = this.tasks.filter(task => task.id !== id);
+    if (next.length === this.tasks.length) return false;
+    writeJsonAtomic(this.tasksPath, next);
+    this.tasks = next;
+    return true;
   }
 
   saveTasks(): void {
@@ -378,8 +376,9 @@ export class BridgeStore {
   }
 
   saveSuites(suites: TemplateSuite[]): TemplateSuite[] {
-    this.suites = suites.length > 0 ? suites : structuredClone(DEFAULT_SUITES);
-    writeJsonAtomic(this.templatesPath, this.suites);
+    const next = suites.length > 0 ? suites : structuredClone(DEFAULT_SUITES);
+    writeJsonAtomic(this.templatesPath, next);
+    this.suites = next;
     return this.suites;
   }
 
@@ -424,8 +423,8 @@ export class BridgeStore {
       typeof next.observeLocalQuota === 'boolean'
         ? next.observeLocalQuota
         : DEFAULT_SETTINGS.observeLocalQuota;
+    writeJsonAtomic(this.settingsPath, next);
     this.settings = next;
-    writeJsonAtomic(this.settingsPath, this.settings);
     return this.settings;
   }
 
