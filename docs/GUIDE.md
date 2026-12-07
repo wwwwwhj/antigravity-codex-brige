@@ -140,9 +140,11 @@ npm run install-plugin
 
 ## 响应式 MCP App 工作台界面
 
-- 基于 `@modelcontextprotocol/ext-apps` 构建，单文件自包含打包为 `dist/app.html`，兼容严格 CSP。
+- 基于 `@modelcontextprotocol/ext-apps` 构建，单文件自包含打包为 `dist/app.html`，采用 `default-src 'none'`。
 - 参考 OpenAI Codex 风格设计，自动跟随 Antigravity 宿主深色/浅色主题，并适配窄侧边栏（`aux_pane`）与全局宽屏（`global`）两种视图。
-- 提供 `Project -> Branch -> Codex Session` 可折叠任务树与跨项目会话归因、Markdown 渲染与时间线日志、真实本地 `git diff` 预览（支持跳转到工作区文件）、只读 **Session Snapshot（会话快照）** 查看器（读取 `~/.codex/sessions`），以及 Windows 平台一键打开只读 **实时终端（`实时查看`）**（优先拉起 Windows Terminal，回退至 `conhost.exe`，支持重放最近 256,000 字符并实时跟踪输出，关闭终端窗口不影响后台任务运行）。
+- 可折叠任务树按工作目录、分支名和任务创建时间排序，新任务在分支内排前。同一创建时间按任务 ID 排序，流式更新期间条目位置保持稳定。任务视图保留跨项目会话归因、Markdown 回复、时间线日志、本地 `git diff`（支持跳转到工作区文件）以及 `~/.codex/sessions` 下的只读会话快照。
+- 「实时查看」在 Windows 优先打开 Windows Terminal，回退至 `conhost.exe`。macOS 打开 Terminal，Linux 依次尝试 `x-terminal-emulator`、`gnome-terminal`、`konsole`、`xfce4-terminal` 和 `xterm`。查看器重放最近 256,000 字符并跟踪实时输出，关闭窗口后后台任务继续运行。
+- 当前 Antigravity 对话有执行中或排队的任务时，顶栏显示「取消当前对话任务 (N)」。窄面板用停止图标和数量显示同一操作。其他会话的任务和待确认草稿保留。
 
 ## 本地额度水位与手动刷新
 
@@ -151,6 +153,9 @@ npm run install-plugin
 
 ## 数据持久化与故障排查
 
+- **一键诊断** 在「设置 → 本地 Codex CLI」运行，或在仓库执行 `npm run doctor`。报告包含 Node.js、Codex、Git、数据目录和锁、桌面通知配置与插件产物。命令行可加 `-- --json` 导出结构化结果，或用 `-- --data-dir=目录 --codex-path=路径` 检查指定配置。
+- **Windows `.cmd` 或 `EINVAL`** `where codex` 找到的可能是 npm/pnpm shim。诊断会显示实际入口和 shim 处理方式。若 PATH 指向了失效的 shim，可在设置中填写有效的 Codex 可执行文件路径并重新探测。
+- **Windows `-1073741502`** `0xC0000142` / `STATUS_DLL_INIT_FAILED` 可能来自 `WinSta0\exebox-*` 桌面中的 Codex `mxc` 沙箱初始化。诊断会显示 CLI 是否支持 `--no-daemon`，Bridge 检测到支持时自动启用。若仍失败，可重启 Codex daemon 并检查 Windows 沙箱配置。
 - **数据目录**：默认位于 `${PLUGIN_DATA}`（即 `~/.gemini/config/plugin-data/codex-bridge`），也可通过 `--data-dir=` 或 `CODEX_BRIDGE_DATA_DIR` 指定。同一数据目录受单服务端实例文件锁保护。
 - **JSON 损坏保护**：若启动时报错 `Failed to load bridge data`，请先备份报错提示的 JSON 文件，修复格式或恢复已知可用副本后再重启 Bridge。Bridge 不会静默用默认值覆盖损坏的持久化文件。
-- **更多设计文档**：工作台的产品定位与主题设计规范可参考 [PRODUCT.md](../PRODUCT.md) 与 [DESIGN.md](../DESIGN.md)。
+- **更多设计文档**：参考 [PRODUCT.md](../PRODUCT.md)、[DESIGN.md](../DESIGN.md) 与 [LESSONS.md](../LESSONS.md)。

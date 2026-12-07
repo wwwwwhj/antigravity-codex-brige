@@ -359,6 +359,15 @@ export class BridgeStore {
     this.saveTasks();
   }
 
+  cancelQueuedTask(task: BridgeTask): void {
+    const now = new Date().toISOString();
+    const cancelled: BridgeTask = { ...task, status: 'aborted', updatedAt: now, finishedAt: now,
+      errorMessage: '用户取消了排队任务。' };
+    writeJsonAtomic(this.tasksPath, this.tasks.map(item => item === task ? cancelled : item));
+    Object.assign(task, cancelled);
+    this.taskVersions.delete(task);
+  }
+
   deleteTask(id: string): boolean {
     const next = this.tasks.filter(task => task.id !== id);
     if (next.length === this.tasks.length) return false;

@@ -5,10 +5,19 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it, type TestContext } from 'node:test';
 import {
+  buildChildEnv,
   buildCodexArgs,
+  CodexCliRunner,
+  codexHelpSupportsNoDaemon,
   createCodexLineReader,
+  findCodexInWindowsPath,
   findNewestCodexInDir,
+  formatWindowsSandboxInitHint,
+  PARENT_HOST_ENV_KEYS,
   parseCodexJsonlLine,
+  parseWindowsNodeCmdShim,
+  probeNoDaemonSupport,
+  resolveLaunchTarget,
 } from '../src/server/codex-runner.ts';
 import type {
   AgentRunner,
@@ -247,6 +256,145 @@ describe('Codex JSONL parser and CLI arg builder', () => {
     } finally {
       fs.rmSync(binDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('Windows Codex launch', () => {
+  it('scans directories in PATH order and considers only Windows executable extensions', () => {
+    const files = new Set([
+      'C:\\unix\\codex',
+      'C:\\npm bin\\codex.cmd',
+      'C:\\native\\codex.exe',
+      'C:\\native\\codex.bat',
+    ]);
+    assert.equal(
+      findCodexInWindowsPath(';C:\\unix;"C:\\npm bin";;C:\\native', (file) => files.has(file)),
+      'C:\\npm bin\\codex.cmd',
+    );
+    assert.equal(findCodexInWindowsPath('C:\\native', (file) => files.has(file)), 'C:\\native\\codex.exe');
+    files.delete('C:\\native\\codex.exe');
+    assert.equal(findCodexInWindowsPath('C:\\native', (file) => files.has(file)), 'C:\\native\\codex.bat');
+    assert.equal(findCodexInWindowsPath(';C:\\unix;;', (file) => files.has(file)), null);
+  });
+
+  it('unwraps recognized Node shims and falls back to cmd for other batch files', () => {
+    const dir = 'C:\\node tools';
+    const npm = '@"%~dp0\\node.exe" "%~dp0\\node_modules\\@openai\\codex\\bin\\codex.js" %*';
+    const standard = [
+      '@ECHO off', 'GOTO start', ':find_dp0', 'SET dp0=%~dp0', 'EXIT /b', ':start', 'SETLOCAL', 'CALL :find_dp0',
+      'IF EXIST "%dp0%\\node.exe" (', 'SET "_prog=%dp0%\\node.exe"', ') ELSE (', 'SET "_prog=node"',
+      'SET PATHEXT=%PATHEXT:;.JS;=;%', ')',
+      'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\\node_modules\\@OpenAI\\Codex\\bin\\codex.mjs" %*',
+    ].join('\r\n');
+    assert.equal(parseWindowsNodeCmdShim(dir, 'set CODEX_HOME=C:\\custom\r\n' + npm), null);
+    assert.equal(parseWindowsNodeCmdShim(dir, npm.replace('%*', '--profile custom %*')), null);
+    const fallbackNode = process.platform === 'win32' ? process.execPath : 'node.exe';
+    for (const [content, program, script] of [
+      [npm, `${dir}\\node.exe`, 'node_modules\\@openai\\codex\\bin\\codex.js'],
+      [standard, fallbackNode, 'node_modules\\@OpenAI\\Codex\\bin\\codex.mjs'],
+    ]) {
+      const isFile = (file: string) => content === npm && file === `${dir}\\node.exe`;
+      const expected = { program, prefixArgs: [`${dir}\\${script}`] };
+      assert.deepEqual(parseWindowsNodeCmdShim(dir, content, isFile), expected);
+      assert.deepEqual(resolveLaunchTarget(`${dir}\\codex.cmd`, {
+        platform: 'win32',
+        readFile: () => content,
+        isFile,
+      }), { ...expected, unwrappedShim: true });
+    }
+
+    const binPath = `${dir}\\codex.bat`;
+    const nonNode = '@echo %*\r\nrem "%~dp0node_modules\\sample.cjs" %*';
+    assert.equal(parseWindowsNodeCmdShim(dir, nonNode), null);
+    assert.deepEqual(resolveLaunchTarget(binPath, { platform: 'win32', readFile: () => nonNode }), {
+      program: process.env.ComSpec || 'cmd.exe',
+      prefixArgs: ['/d', '/s', '/c', binPath],
+      unwrappedShim: false,
+    });
+    assert.deepEqual(resolveLaunchTarget(binPath, { platform: 'linux' }), {
+      program: binPath, prefixArgs: [], unwrappedShim: false,
+    });
+  });
+
+  it('strips parent host variables case-insensitively on Windows without mutating the input', () => {
+    const hostVars = Object.fromEntries(PARENT_HOST_ENV_KEYS.map((key) => [key, 'host']));
+    const lowerCaseVars = Object.fromEntries(PARENT_HOST_ENV_KEYS.map((key) => [key.toLowerCase(), 'host']));
+    const base = { ...hostVars, ...lowerCaseVars, Path: 'C:\\node' };
+    assert.deepEqual(buildChildEnv(base, 'win32'), { Path: 'C:\\node' });
+    assert.deepEqual(buildChildEnv(base, 'linux'), { ...lowerCaseVars, Path: 'C:\\node' });
+    assert.deepEqual(base, { ...hostVars, ...lowerCaseVars, Path: 'C:\\node' });
+  });
+
+  it('recognizes the top-level flag and puts it before both forms of exec', () => {
+    assert.equal(codexHelpSupportsNoDaemon('--no-daemon'), true);
+    assert.equal(codexHelpSupportsNoDaemon('Options:\r\n  --no-daemon, disable daemon'), true);
+    assert.equal(codexHelpSupportsNoDaemon('tool--no-daemon --no-daemon-extra'), false);
+    const params = { sandbox: 'read-only' as const, cwd: 'E:\\repo', ephemeral: false, outputFile: 'C:\\out' };
+    for (const resumeSessionId of [undefined, 'thr_prev_123']) {
+      const runParams = { ...params, resumeSessionId };
+      assert.deepEqual(buildCodexArgs({ ...runParams, noDaemon: true }), [
+        '--no-daemon', ...buildCodexArgs(runParams),
+      ]);
+    }
+  });
+
+  it('explains Windows DLL initialization failures from either the exit code or stderr', () => {
+    const hint = formatWindowsSandboxInitHint(-1073741502, '');
+    assert.ok(hint);
+    assert.match(hint, /WinSta0\\exebox-\*.*mxc.*user32\.dll.*--no-daemon/);
+    assert.equal(formatWindowsSandboxInitHint(3221225794, ''), hint);
+    for (const message of ['error 0xc0000142', 'exit -1073741502', 'mxc: status_dll_init_failed']) {
+      assert.equal(formatWindowsSandboxInitHint(null, message), hint);
+    }
+    assert.equal(formatWindowsSandboxInitHint(1, 'unrelated error'), null);
+  });
+
+  it('uses the same batch fallback for both probes and execution', { skip: process.platform !== 'win32' }, async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex launch '));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const wrapper = path.join(dir, 'codex %PATH%!.cmd');
+    const helpLog = path.join(dir, 'help.log');
+    fs.writeFileSync(wrapper, `@"${process.execPath}" "%~dp0fake-cli.cjs" %*\r\n`, 'utf8');
+    fs.writeFileSync(path.join(dir, 'fake-cli.cjs'), `
+      const args = process.argv.slice(2);
+      process.stdin.resume();
+      if (Object.keys(process.env).some(key => ${JSON.stringify(PARENT_HOST_ENV_KEYS)}.includes(key.toUpperCase()))) {
+        console.error('inherited host environment');
+        process.exitCode = 1;
+      } else if (args[0] === '--version') {
+        console.log('codex-cli fixture');
+      } else if (args[0] === '--help') {
+        require('node:fs').appendFileSync(${JSON.stringify(helpLog)}, 'help\\n');
+        console.log('  --no-daemon');
+      } else {
+        console.error(JSON.stringify(args));
+        console.error('mxc: STATUS_DLL_INIT_FAILED');
+        process.exitCode = 1;
+      }
+    `, 'utf8');
+    const hostKey = 'agent_bridge_client_kind';
+    const previous = process.env[hostKey];
+    process.env[hostKey] = 'fixture-host';
+    t.after(() => {
+      if (previous === undefined) delete process.env[hostKey];
+      else process.env[hostKey] = previous;
+    });
+
+    const runner = new CodexCliRunner();
+    assert.equal(runner.detectBinary(wrapper).version, 'codex-cli fixture');
+    const result = await runner.run({
+      customCodexPath: wrapper, cwd: dir, prompt: 'fixture', sandbox: 'read-only',
+      model: 'model & %PATH%!', ephemeral: false, timeoutMs: 5_000,
+    }).promise;
+    assert.equal(result.exitCode, 1);
+    assert.ok(result.errorMessage);
+    const args = JSON.parse(result.errorMessage.split(/\r?\n/)[0]) as string[];
+    assert.deepEqual(args.slice(0, 2), ['--no-daemon', 'exec']);
+    assert.equal(args[args.indexOf('-C') + 1], canonicalizeCwd(dir));
+    assert.equal(args[args.indexOf('-m') + 1], 'model & %PATH%!');
+    assert.match(result.errorMessage, /STATUS_DLL_INIT_FAILED[\s\S]*user32\.dll/);
+    assert.equal(probeNoDaemonSupport(wrapper), true);
+    assert.equal(fs.readFileSync(helpLog, 'utf8'), 'help\n');
   });
 });
 

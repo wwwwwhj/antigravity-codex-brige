@@ -917,12 +917,13 @@ export class BridgeScheduler {
     }
 
     if (task.status === 'queued') {
-      task.status = 'aborted';
+      try {
+        this.store.cancelQueuedTask(task);
+      } catch (err) {
+        return { ok: false, status: 'error', message: `无法保存取消结果：${err}`, task };
+      }
       this.queue.delete(taskId);
-      task.updatedAt = new Date().toISOString();
-      task.finishedAt = task.updatedAt;
-      task.errorMessage = '用户取消了排队任务。';
-      this.flushTaskUpsert(task);
+      this.signalSavedResults();
       this.notifyStateChange(task.id);
       return { ok: true, status: 'started', message: '已移出等待队列', task };
     }
@@ -934,6 +935,32 @@ export class BridgeScheduler {
     }
 
     return { ok: false, status: 'error', message: '任务当前未在运行或排队', task };
+  }
+
+  cancelConversationTasks(conversationId: string) {
+    conversationId = conversationId.trim();
+    const cancelledIds: string[] = [];
+    if (!conversationId || ['autonomous', 'manual', 'unknown'].includes(conversationId.toLowerCase())) {
+      return { ok: false, conversationId, cancelledIds, message: '批量取消需要明确的会话 ID。' };
+    }
+
+    const tasks = this.store.getTasks().filter(t =>
+      t.conversationId?.trim() === conversationId && (t.status === 'working' || t.status === 'queued'));
+    const failures: { taskId: string; message: string }[] = [];
+    for (const task of tasks) {
+      try {
+        const result = this.cancelTask(task.id);
+        if (result.ok) cancelledIds.push(task.id);
+        else failures.push({ taskId: task.id, message: result.message });
+      } catch (err) {
+        failures.push({ taskId: task.id, message: String(err) });
+      }
+    }
+    const skipped = tasks.length - cancelledIds.length;
+    const message = tasks.length
+      ? `已受理 ${cancelledIds.length} 项任务的取消请求。${skipped ? `有 ${skipped} 项任务当前无法取消。` : ''}`
+      : '该会话没有运行中或排队的任务。';
+    return { ok: !skipped, conversationId, cancelledIds, message, ...(skipped ? { failures } : {}) };
   }
 
   async shutdown(force = false): Promise<void> {

@@ -14,6 +14,29 @@ const MAX_STDOUT_LINE_BUFFER = 256_000;
 const DEFAULT_POST_TURN_GRACE_MS = 20_000;
 const DEFAULT_EXIT_CLOSE_GRACE_MS = 5_000;
 
+export const PARENT_HOST_ENV_KEYS = [
+  'ANTIGRAVITY_CONVERSATION_ID',
+  'ANTIGRAVITY_TRAJECTORY_ID',
+  'ANTIGRAVITY_AGENT',
+  'CODEX_THREAD_ID',
+  'CODEX_SESSION_ID',
+  'AGENT_BRIDGE_CLIENT_KIND',
+  'AGENT_BRIDGE_CLIENT_SESSION_ID',
+] as const;
+const parentHostEnvKeys = new Set<string>(PARENT_HOST_ENV_KEYS);
+const noDaemonSupportByPath = new Map<string, boolean>();
+
+export function buildChildEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
+  return Object.fromEntries(
+    Object.entries(baseEnv).filter(([key]) =>
+      !parentHostEnvKeys.has(platform === 'win32' ? key.toUpperCase() : key),
+    ),
+  );
+}
+
 export function createCodexLineReader(onLine: (line: string) => void, onOverflow: () => void) {
   let pending = '';
   let skipping = false;
@@ -197,14 +220,16 @@ export function buildCodexArgs(params: {
   ephemeral: boolean;
   outputFile: string;
   resumeSessionId?: string;
+  noDaemon?: boolean;
 }): string[] {
   const model = (params.model || '').trim();
   const effort = params.reasoningEffort || '';
   const resumeId = (params.resumeSessionId || '').trim();
+  const command = params.noDaemon ? ['--no-daemon', 'exec'] : ['exec'];
 
   if (resumeId) {
     const args = [
-      'exec',
+      ...command,
       'resume',
       '--json',
       '--skip-git-repo-check',
@@ -219,7 +244,7 @@ export function buildCodexArgs(params: {
   }
 
   const args = [
-    'exec',
+    ...command,
     '--sandbox',
     params.sandbox,
     '--json',
@@ -236,24 +261,146 @@ export function buildCodexArgs(params: {
   return args;
 }
 
+function isRegularFile(file: string): boolean {
+  try {
+    return fs.statSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
+
+export function findCodexInWindowsPath(
+  pathEnv: string,
+  isFile = isRegularFile,
+): string | null {
+  for (const entry of pathEnv.split(';')) {
+    const dir = entry.trim().replace(/^"(.*)"$/, '$1');
+    if (!dir) continue;
+    for (const name of ['codex.exe', 'codex.cmd', 'codex.bat']) {
+      const file = path.win32.join(dir, name);
+      if (isFile(file)) return file;
+    }
+  }
+  return null;
+}
+
+export function parseWindowsNodeCmdShim(
+  cmdDir: string,
+  content: string,
+  isFile = isRegularFile,
+): { program: string; prefixArgs: string[] } | null {
+  // Match the complete shim so custom setup and fixed arguments stay with cmd.exe.
+  const lines = content.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  const invocation = lines.pop() ?? '';
+  const npmHeader = [
+    '@echo off', 'goto start', ':find_dp0', 'set dp0=%~dp0', 'exit /b', ':start',
+    'setlocal', 'call :find_dp0', 'if exist "%dp0%\\node.exe" (', 'set "_prog=%dp0%\\node.exe"',
+    ') else (', 'set "_prog=node"', 'set pathext=%pathext:;.js;=;%', ')',
+  ];
+  const standardNpm = lines.join('\n').toLowerCase() === npmHeader.join('\n');
+  const script = standardNpm
+    ? /^endlocal & goto #_undefined_# 2>NUL \|\| title %COMSPEC% & "%_prog%"\s+"%dp0%[\\/](node_modules[\\/][\w@.\\/-]+\.[cm]?js)" %\*$/i.exec(invocation)
+    : !lines.length && /^@"%~dp0[\\/]node\.exe" "%~dp0[\\/](node_modules[\\/][\w@.\\/-]+\.[cm]?js)" %\*$/i.exec(invocation);
+  if (!script) return null;
+  const localNode = path.win32.join(cmdDir, 'node.exe');
+  const program = !standardNpm || isFile(localNode) ? localNode : process.platform === 'win32' ? process.execPath : 'node.exe';
+  return { program, prefixArgs: [path.win32.join(cmdDir, script[1])] };
+}
+
+export function resolveLaunchTarget(
+  binPath: string,
+  opts: {
+    platform?: NodeJS.Platform;
+    readFile?: (p: string) => string;
+    isFile?: (p: string) => boolean;
+  } = {},
+): { program: string; prefixArgs: string[]; unwrappedShim: boolean } {
+  if ((opts.platform ?? process.platform) !== 'win32' || !/\.(?:cmd|bat)$/i.test(binPath)) {
+    return { program: binPath, prefixArgs: [], unwrappedShim: false };
+  }
+  try {
+    const content = opts.readFile ? opts.readFile(binPath) : fs.readFileSync(binPath, 'utf8');
+    const shim = parseWindowsNodeCmdShim(path.win32.dirname(binPath), content, opts.isFile);
+    if (shim) return { ...shim, unwrappedShim: true };
+  } catch {
+    // Let cmd.exe report errors for wrappers we could not read.
+  }
+  return {
+    program: process.env.ComSpec || 'cmd.exe',
+    prefixArgs: ['/d', '/s', '/c', binPath],
+    unwrappedShim: false,
+  };
+}
+
+function prepareLaunch(binPath: string, args: string[]) {
+  const { program, prefixArgs } = resolveLaunchTarget(binPath);
+  const env = buildChildEnv();
+  if (prefixArgs[2] === '/c') {
+    const wrapper = prefixArgs[3];
+    if ([wrapper, ...args].some((arg) => /["\r\n]/.test(arg))) {
+      throw new Error('Windows 批处理启动参数不能包含双引号或换行');
+    }
+    const quotedArgs = args.map((arg) => !arg || /[\s&()<>|^,;=]/.test(arg) ? `"${arg}"` : arg);
+    // cmd expands the command once, preserving literal percent signs in paths and arguments.
+    env.AGENT_BRIDGE_CODEX_CMD_LINE = [`"${wrapper}"`, ...quotedArgs].join(' ');
+    return {
+      program,
+      args: ['/d', '/s', '/v:off', '/c', '"%AGENT_BRIDGE_CODEX_CMD_LINE%"'],
+      options: { env, windowsVerbatimArguments: true },
+    };
+  }
+  return { program, args: [...prefixArgs, ...args], options: { env } };
+}
+
+function probeCodex(binPath: string, flag: string): string {
+  const launch = prepareLaunch(binPath, [flag]);
+  return execFileSync(launch.program, launch.args, {
+    ...launch.options,
+    timeout: 3_000,
+    windowsHide: true,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+}
+
 function probeVersion(binPath: string): string | null {
   try {
-    const out = execFileSync(binPath, ['--version'], {
-      timeout: 3_000,
-      windowsHide: true,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    return out.trim().split(/\r?\n/)[0] || null;
+    return probeCodex(binPath, '--version').trim().split(/\r?\n/)[0] || null;
   } catch {
     return null;
   }
 }
 
-function findInPath(): string | null {
+export function codexHelpSupportsNoDaemon(helpText: string): boolean {
+  return /(?:^|\s)--no-daemon(?:\s|,|$)/.test(helpText);
+}
+
+export function probeNoDaemonSupport(binPath: string): boolean {
+  if (process.platform !== 'win32') return false;
+  const cached = noDaemonSupportByPath.get(binPath);
+  if (cached !== undefined) return cached;
+  let supported = false;
   try {
-    const cmd = process.platform === 'win32' ? 'where' : 'which';
-    const out = execFileSync(cmd, ['codex'], {
+    supported = codexHelpSupportsNoDaemon(probeCodex(binPath, '--help'));
+  } catch {
+    // Older or unavailable CLIs must still be launched without the flag.
+  }
+  noDaemonSupportByPath.set(binPath, supported);
+  return supported;
+}
+
+export function formatWindowsSandboxInitHint(exitCode: number | null, stderrText: string): string | null {
+  if (exitCode === -1073741502 || exitCode === 3221225794 ||
+    /0xC0000142|-1073741502|STATUS_DLL_INIT_FAILED/i.test(stderrText)) {
+    return 'Windows 沙箱初始化失败（0xC0000142 / STATUS_DLL_INIT_FAILED）。Antigravity 的 WinSta0\\exebox-* 桌面可能导致 Codex mxc 无法初始化 user32.dll。可使用 --no-daemon，或重启 Codex daemon 并检查 Windows 沙箱配置。';
+  }
+  return null;
+}
+
+function findInPath(): string | null {
+  if (process.platform === 'win32') return findCodexInWindowsPath(process.env.PATH || '');
+  try {
+    const out = execFileSync('which', ['codex'], {
       timeout: 3_000,
       windowsHide: true,
       encoding: 'utf8',
@@ -318,7 +465,8 @@ function findBundledDesktopBinary(): string | null {
 export class CodexCliRunner implements AgentRunner {
   detectBinary(customPath?: string): CodexBinaryInfo {
     const trimmedCustom = (customPath || '').trim();
-    if (trimmedCustom && fs.existsSync(trimmedCustom)) {
+    if (trimmedCustom) {
+      if (!isRegularFile(trimmedCustom)) return { found: false, path: null, source: 'missing', version: null };
       return {
         found: true,
         path: trimmedCustom,
@@ -391,6 +539,7 @@ export class CodexCliRunner implements AgentRunner {
       ephemeral: options.ephemeral,
       outputFile,
       resumeSessionId: options.resumeSessionId,
+      noDaemon: process.platform === 'win32' && probeNoDaemonSupport(binary.path),
     });
 
     const postTurnGraceMs = options.postTurnGraceMs ?? DEFAULT_POST_TURN_GRACE_MS;
@@ -408,7 +557,9 @@ export class CodexCliRunner implements AgentRunner {
 
       let child: ReturnType<typeof spawn>;
       try {
-        child = spawn(binary.path!, args, {
+        const launch = prepareLaunch(binary.path!, args);
+        child = spawn(launch.program, launch.args, {
+          ...launch.options,
           cwd: normalizedCwd,
           detached: process.platform !== 'win32',
           windowsHide: true,
@@ -440,6 +591,7 @@ export class CodexCliRunner implements AgentRunner {
       let lastAgentMessage = '';
       let failedMessage: string | null = null;
       let stderrTail = '';
+      let sandboxInitHint: string | null = null;
       let observedExitCode: number | null = null;
       let observedExitSignal: string | null = null;
       let settled = false;
@@ -526,6 +678,7 @@ export class CodexCliRunner implements AgentRunner {
                 (finalSignal
                   ? `Codex CLI terminated by signal ${finalSignal}`
                   : `Codex CLI exited with code ${finalCode}`);
+        const hint = errMsg && (sandboxInitHint ?? formatWindowsSandboxInitHint(finalCode, ''));
 
         options.onLogLine?.(
           `[process.exit] pid=${childPid ?? 'unknown'} code=${finalCode ?? 'null'} signal=${finalSignal ?? 'null'} clean=${cleanExit}`,
@@ -547,7 +700,7 @@ export class CodexCliRunner implements AgentRunner {
           cleanExit,
           sessionId,
           lastMessage: finalMessage,
-          errorMessage: errMsg,
+          errorMessage: hint ? `${errMsg}\n${hint}` : errMsg,
         });
       };
 
@@ -594,7 +747,9 @@ export class CodexCliRunner implements AgentRunner {
 
       child.stderr?.setEncoding('utf8').on('data', (text: string) => {
         options.onActivity?.(new Date().toISOString(), turnCompleted ? 'exiting' : 'running');
-        stderrTail = (stderrTail + text).slice(-4000);
+        const stderr = stderrTail + text;
+        sandboxInitHint ??= formatWindowsSandboxInitHint(null, stderr);
+        stderrTail = stderr.slice(-4000);
         for (const line of text.split(/\r?\n/)) {
           const trimmed = line.trim();
           if (trimmed) options.onLogLine?.(`[stderr] ${trimmed}`);

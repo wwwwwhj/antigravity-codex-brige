@@ -30,12 +30,20 @@ flowchart LR
 
 > 注：工作台前端界面还会通过 `app_*` 私有应用工具（`visibility: ["app"]`）与后端直连交互，不消耗模型上下文或 Token。
 
+## 面板运行边界
+
+- 顶栏的「取消当前对话任务」调用 `app_cancel_conversation`。调度器按明确的 `conversation_id` 筛选执行中和排队任务，并返回更新后的面板快照。
+- `app_run_doctor` 为「一键诊断」返回检查明细，与 `npm run doctor` 共用 `runDoctorReport`。Windows CLI 探测与派发共用 `.cmd` shim 解析，并按帮助探测结果启用 `--no-daemon`。`-1073741502` 等沙箱退出特征提供专用提示。
+- 实时终端查看器通过本地 SSE 接收日志。启动计划按 Windows、macOS 和 Linux 选择各自的终端，复用同一个查看器。
+- `dist/app.html` 在 `default-src 'none'` 下通过自包含的内联脚本和样式运行。任务树按稳定键排序，线程元信息使用固定网格，临时提示使用浮层。
+
 ## 项目架构
 
 ```text
 ├── README.md                      # 项目入口、快速安装与使用
 ├── PRODUCT.md                     # 产品定位
 ├── DESIGN.md                      # UI 设计规范
+├── LESSONS.md                     # 生产经验与回归护栏
 ├── CHANGELOG.md                    # 版本变更与升级说明
 ├── docs/                          # 详细文档
 │   ├── GUIDE.md                   # 使用与配置
@@ -58,8 +66,9 @@ flowchart LR
 │   │   ├── store.ts                # ${PLUGIN_DATA} 原子 JSON 持久化与防损坏校验
 │   │   ├── data-dir-lock.ts        # 单实例数据目录独占锁
 │   │   ├── desktop-wake.ts         # 桌面唤醒协议与 Sidecar 投递状态管理
-│   │   ├── live-terminal.ts        # 本地 SSE 实时终端日志流与 Windows Terminal 拉起
-│   │   ├── viewer.ts               # Windows 独立终端查看器进程
+│   │   ├── live-terminal.ts        # 本地 SSE 实时日志流与跨平台终端启动
+│   │   ├── viewer.ts               # 独立终端查看器进程
+│   │   ├── doctor.ts               # 面板与命令行共用的环境诊断
 │   │   └── session-snapshot.ts     # 只读读取 ~/.codex/sessions 下的 rollout 会话快照
 │   ├── hooks/
 │   │   ├── cli.ts                  # dist/hook.mjs 入口
@@ -74,4 +83,4 @@ flowchart LR
 └── tests/                          # Node 内置 test runner 单元测试套件
 ```
 
-相关文档：[产品定位](../PRODUCT.md) · [UI 设计规范](../DESIGN.md) · [变更日志与升级记录](../CHANGELOG.md)
+相关文档：[产品定位](../PRODUCT.md) · [UI 设计规范](../DESIGN.md) · [变更日志与升级记录](../CHANGELOG.md) · [生产经验与回归护栏](../LESSONS.md)

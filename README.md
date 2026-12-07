@@ -79,7 +79,8 @@ git pull && npm install && npm run install-plugin
 - **并发调度** 提供 FIFO 队列、工作区写锁和可选独立 Git 工作树。
 - **会话复用** 返工可续跑原会话，同一 Antigravity 对话可按上下文 1 对 1 复用 Codex 会话。
 - **桌面唤醒** Sidecar 在执行和验收结束后通知原 Antigravity 会话。
-- **响应式工作台** 适配侧边栏和宽屏，可查看日志与差异，并手动刷新本地额度。
+- **响应式工作台** 适配侧边栏和宽屏，可查看日志与差异、打开 Windows/macOS/Linux 实时终端，并一键取消当前对话中运行或排队的任务。
+- **本地诊断** 在「设置 → 本地 Codex CLI」点击「一键诊断」，或在仓库运行 `npm run doctor`。Windows `.cmd` 启动异常和 `-1073741502` 沙箱退出的排查步骤见[使用指南](docs/GUIDE.md#数据持久化与故障排查)。
 
 ## 文档导航
 
@@ -88,6 +89,7 @@ git pull && npm install && npm run install-plugin
 | [详细使用与配置指南](docs/GUIDE.md) | 安装、调度、工作树、会话复用与故障排查 |
 | [合规性与账号安全说明](docs/SECURITY.md) | 架构边界、官方依据与账号使用提示 |
 | [架构设计、工作流与 MCP 工具参考](docs/ARCHITECTURE.md) | 调度流程、工具接口与项目目录 |
+| [生产经验与回归护栏](LESSONS.md) | Windows 启动、进程恢复、持久化、工作树与面板稳定性 |
 | [变更日志与升级记录](CHANGELOG.md) | 各版本改动与升级说明 |
 | [产品定位](PRODUCT.md) · [UI 设计规范](DESIGN.md) | 产品目标与工作台设计 |
 

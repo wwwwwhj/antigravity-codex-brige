@@ -7,6 +7,7 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "install-plugin": "node scripts/build.mjs && node scripts/install-plugin.mjs",
+    "doctor": "node --experimental-strip-types src/doctor/cli.ts",
     "typecheck": "tsc --noEmit",
     "test": "node --experimental-strip-types --test tests/*.test.ts"
   },

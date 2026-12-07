@@ -2,6 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Codex Bridge</title>
   <style>
@@ -295,6 +296,8 @@
       font-weight: 500;
       letter-spacing: -0.01em;
     }
+    #btn-cancel-conversation { white-space: nowrap; }
+    #btn-cancel-conversation .ico { display: none; }
 
     /* ==================== BUTTONS & CONTROLS ==================== */
     .btn {
@@ -748,11 +751,13 @@
       border-bottom: 1px solid var(--border-secondary);
     }
     .thread-title-row {
-      display: flex;
-      align-items: baseline;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 6em 10ch;
+      grid-auto-rows: 26px;
+      align-items: center;
       gap: 8px;
     }
-    #stage-timer { margin-inline-start: auto; white-space: nowrap; }
+    #stage-timer { text-align: end; }
     .thread-title {
       margin: 0;
       font-size: 18px;
@@ -760,25 +765,42 @@
       line-height: 1.3;
       letter-spacing: -0.02em;
       color: var(--text-primary);
-      overflow-wrap: anywhere;
     }
     .thread-meta-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      flex-wrap: wrap;
+      display: grid;
+      gap: 4px;
       font-size: 12px;
       color: var(--text-secondary);
     }
     .thread-meta-items {
-      display: flex;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.4fr);
+      grid-auto-rows: 22px;
       align-items: center;
-      gap: 8px;
-      flex-wrap: wrap;
-      min-width: 0;
+      column-gap: 8px;
+    }
+    #stage-process { grid-column: span 2; }
+    .thread-title-row .badge, #stage-process .badge {
+      display: block;
+      width: fit-content;
       max-width: 100%;
-      overflow-wrap: anywhere;
+      line-height: 20px;
+    }
+    .thread-cross-conversation { color: var(--tone-warn); }
+    .thread-meta-actions {
+      position: relative;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 5.5em 3.6em 3.6em;
+      grid-auto-rows: 26px;
+      align-items: center;
+    }
+    .thread-meta-actions .btn-sm {
+      padding-inline: 4px;
+      white-space: nowrap;
+    }
+    .thread-meta-actions [hidden] {
+      display: inline-flex;
+      visibility: hidden;
     }
     .meta-sep {
       color: var(--text-tertiary);
@@ -796,11 +818,13 @@
       gap: 10px;
     }
     .prompt-chips {
-      display: flex;
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr)) minmax(0, 1.3fr);
+      grid-auto-rows: 23px;
       align-items: center;
       gap: 6px;
-      flex-wrap: wrap;
     }
+    .prompt-chips .micro-chip { display: block; width: fit-content; max-width: 100%; }
     .micro-chip {
       display: inline-flex;
       align-items: center;
@@ -1073,6 +1097,7 @@
     .run-facts > div + div { border-top: 1px solid var(--border-secondary); }
     .run-facts dt { color: var(--text-tertiary); }
     .run-facts dd { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; user-select: text; color: var(--text-primary); }
+    .task-facts dd.truncate { white-space: nowrap; }
 
     .code-box {
       margin: 4px 0 0;
@@ -1275,22 +1300,35 @@
     .quota-window-pct.is-warn { color: var(--tone-warn); }
     .quota-window-pct.is-danger { color: var(--tone-danger); }
 
+    .quota-disclosure > summary {
+      display: flex;
+      min-width: 0;
+      height: 26px;
+      cursor: pointer;
+    }
+    .quota-disclosure[open] > summary .ico-chev { transform: rotate(90deg); }
     .quota-alert {
+      position: absolute;
+      inset-inline-start: 0;
+      top: 100%;
+      z-index: 2;
+      width: min(420px, 100%);
+      max-height: min(36vh, 260px);
+      overflow: auto;
       padding: 13px 16px;
       border-radius: var(--radius-lg);
       border: 1px solid var(--tone-warn-border);
-      background: var(--tone-warn-bg);
+      background: var(--bg-secondary);
+      box-shadow: var(--shadow-overlay);
       display: flex;
       flex-direction: column;
       gap: 10px;
     }
     .quota-alert.is-danger {
       border-color: var(--tone-danger-border);
-      background: var(--tone-danger-bg);
     }
     .quota-alert.is-recovered {
       border-color: var(--tone-ok-border);
-      background: var(--tone-ok-bg);
     }
     .quota-alert-head {
       display: flex;
@@ -1309,6 +1347,8 @@
     }
     .quota-alert.is-danger .quota-alert-title { color: var(--tone-danger); }
     .quota-alert.is-recovered .quota-alert-title { color: var(--tone-ok); }
+    .quota-alert-title.is-danger { color: var(--tone-danger); }
+    .quota-alert-title.is-recovered { color: var(--tone-ok); }
     .quota-alert-body {
       font-size: 12.5px;
       line-height: 1.55;
@@ -1340,6 +1380,7 @@
       flex-shrink: 0;
     }
     .composer-inner {
+      position: relative;
       width: 100%;
       max-width: 800px;
       margin: 0 auto;
@@ -1436,6 +1477,13 @@
     }
     .task-actions #btn-edit-dispatch { margin-inline-end: auto; }
     #composer-guard-btn { text-underline-offset: 2px; }
+    #composer-guard {
+      position: absolute;
+      inset-inline: 0;
+      bottom: calc(100% + 6px);
+      z-index: 3;
+      background: var(--bg-secondary);
+    }
 
     /* ==================== RIGHT INSPECTOR: DIFF & TEMPLATES ==================== */
     .inspector-body {
@@ -1639,6 +1687,22 @@
       flex-direction: column;
       gap: 10px;
     }
+    .doctor-results {
+      list-style: none;
+      margin: 0;
+      padding: 4px 16px;
+      border-top: 1px solid var(--border-secondary);
+    }
+    .doctor-check {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr);
+      gap: 8px;
+      padding-block: 8px;
+      overflow-wrap: anywhere;
+    }
+    .doctor-check + .doctor-check { border-top: 1px solid var(--border-secondary); }
+    .doctor-check > .dot { margin-top: 7px; }
+    .doctor-detail { white-space: pre-line; }
     .setting-row-stack + .setting-row,
     .setting-row + .setting-row-stack,
     .setting-row-stack + .setting-row-stack {
@@ -1854,7 +1918,11 @@
 
     /* Toast */
     .toast {
-      margin: 8px clamp(14px, 3vw, 32px) 0;
+      position: absolute;
+      inset-block-start: 54px;
+      inset-inline-end: clamp(14px, 3vw, 32px);
+      z-index: 50;
+      max-width: min(460px, calc(100% - 28px));
       padding: 8px 12px;
       border-radius: var(--radius-md);
       border: 1px solid var(--border-primary);
@@ -1936,7 +2004,11 @@
       .topbar { padding: 0 8px; gap: 6px; }
       .seg-btn { padding: 0 7px; font-size: 11.5px; }
       .thread-title { font-size: 16px; }
+      #btn-cancel-conversation .ico { display: block; }
+      .conversation-cancel-label { display: none; }
       .prompt-block { padding: 11px 12px; }
+      .prompt-chips { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .prompt-chips > :last-child { grid-column: span 2; }
       .timeline-card > .step-body { padding-left: 12px; }
       .quota-grid { grid-template-columns: 1fr; }
       .hide-xs { display: none !important; }
@@ -2017,6 +2089,11 @@
         </div>
 
         <div class="row shrink-0">
+          <button id="btn-cancel-conversation" class="btn-ghost btn-sm row hidden">
+            <svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+            <span class="conversation-cancel-label">取消当前对话任务</span>
+            <span class="conversation-cancel-count tabular"></span>
+          </button>
           <button id="slot-pill-top" class="slot-badge mono hidden" title="全局并发槽位">0/1</button>
           <div class="seg-group" role="group" aria-label="检视面板">
             <button id="btn-ins-diff" class="seg-btn">变更</button>
@@ -2030,14 +2107,6 @@
           </button>
         </div>
       </header>
-
-      <span id="workspace-toast-anchor" hidden></span>
-      <div id="toast" class="toast hidden" role="status" aria-live="polite">
-        <span id="toast-text" class="truncate"></span>
-        <button id="toast-close" class="btn-icon" aria-label="关闭提示">
-          <svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
-        </button>
-      </div>
 
       <main id="timeline-stream" class="stream"></main>
 
@@ -2076,6 +2145,13 @@
         </div>
       </div>
     </section>
+
+    <div id="toast" class="toast hidden" role="status" aria-live="polite">
+      <span id="toast-text" class="truncate"></span>
+      <button id="toast-close" class="btn-icon shrink-0" aria-label="关闭提示">
+        <svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
 
     <!-- FULL-PAGE: SESSION TRANSCRIPT VIEW -->
     <section id="session-page" class="hidden" aria-labelledby="session-title">

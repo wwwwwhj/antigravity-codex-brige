@@ -5,6 +5,12 @@ import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 
+export function resolveDataDir(override?: string): string {
+  const arg = process.argv.slice(2).find(value => value.startsWith('--data-dir=') && value.slice(11).trim());
+  return path.resolve(override || arg?.slice(11).trim() || process.env.CODEX_BRIDGE_DATA_DIR ||
+    process.env.PLUGIN_DATA || path.join(os.homedir(), '.gemini', 'config', 'plugin-data', 'codex-bridge'));
+}
+
 async function probeSocketAlive(endpoint: string): Promise<boolean> {
   return new Promise<boolean>((resolve) => {
     const sock = net.createConnection(endpoint);
@@ -13,6 +19,7 @@ async function probeSocketAlive(endpoint: string): Promise<boolean> {
       sock.destroy();
       resolve(alive);
     };
+    sock.setTimeout(1_000, () => done(true));
     sock.once('connect', () => done(true));
     sock.once('error', (err: NodeJS.ErrnoException) => {
       if (err.code === 'ECONNREFUSED' || err.code === 'ENOENT') {
@@ -22,6 +29,26 @@ async function probeSocketAlive(endpoint: string): Promise<boolean> {
       }
     });
   });
+}
+
+function lockEndpoint(canonicalDir: string, scope: 'server' | 'sessions') {
+  const dirId = createHash('sha256')
+    .update(process.platform === 'win32' ? canonicalDir.toLowerCase() : canonicalDir)
+    .digest('hex')
+    .slice(0, 32);
+  const pipeName = 'codex-bridge-' + dirId + (scope === 'sessions' ? '-sessions' : '');
+  const endpoint =
+    process.platform === 'win32'
+      ? '\\\\.\\pipe\\' + pipeName
+      : process.platform === 'linux'
+        ? '\0' + pipeName
+        : path.join(os.tmpdir(), pipeName + '.sock');
+  return { endpoint, dirId };
+}
+
+export function probeDataDirLock(dataDir: string): Promise<boolean> {
+  const { endpoint } = lockEndpoint(fs.realpathSync.native(dataDir), 'server');
+  return probeSocketAlive(endpoint);
 }
 
 export async function acquireDataDirLock(dataDir: string, scope: 'server' | 'sessions' = 'server'): Promise<{ release: () => void }> {
@@ -42,18 +69,8 @@ export async function acquireDataDirLock(dataDir: string, scope: 'server' | 'ses
     });
     return { release: () => helper.stdin.end() };
   }
-  const dirId = createHash('sha256')
-    .update(process.platform === 'win32' ? canonicalDir.toLowerCase() : canonicalDir)
-    .digest('hex')
-    .slice(0, 32);
-  const pipeName = 'codex-bridge-' + dirId + (scope === 'sessions' ? '-sessions' : '');
+  const { endpoint, dirId } = lockEndpoint(canonicalDir, scope);
   const isFsSocket = scope === 'server' && process.platform !== 'win32' && process.platform !== 'linux';
-  const endpoint =
-    process.platform === 'win32'
-      ? '\\\\.\\pipe\\' + pipeName
-      : process.platform === 'linux'
-        ? '\0' + pipeName
-        : path.join(os.tmpdir(), pipeName + '.sock');
 
   const listenOnce = () =>
     new Promise<net.Server>((resolve, reject) => {

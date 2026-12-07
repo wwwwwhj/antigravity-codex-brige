@@ -15,6 +15,7 @@ if (
   !fs.existsSync(path.join(distSrc, 'hook.mjs')) ||
   !fs.existsSync(path.join(distSrc, 'completion.mjs')) ||
   !fs.existsSync(path.join(distSrc, 'viewer.mjs')) ||
+  !fs.existsSync(path.join(distSrc, 'doctor.mjs')) ||
   !fs.existsSync(path.join(distSrc, 'app.html'))
 ) {
   console.error('[codex-bridge] dist/ artifacts missing. Run `npm run build` first.');

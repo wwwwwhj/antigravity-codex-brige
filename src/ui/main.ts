@@ -6,17 +6,15 @@ import {
   hasResumableSession,
   isReusableConversationId,
 } from '../shared/task-guards.ts';
-import {
-  App,
-  applyDocumentTheme,
-  applyHostStyleVariables,
-} from '@modelcontextprotocol/ext-apps';
+import type { App } from '@modelcontextprotocol/ext-apps';
 import { z } from 'zod';
+import { config as configureSdkValidation } from 'zod/v4/core';
 import type {
   BridgeSettings,
   BridgeSnapshot,
   BridgeTask,
   CodexRateLimitsSnapshot,
+  DoctorReport,
   RateLimitWindow,
   ReasoningEffort,
   SandboxMode,
@@ -46,6 +44,7 @@ import { timelineWithLogs } from './timeline-logs.ts';
 const transcriptMarkdown = new MarkdownIt({ html: false }).disable(['image', 'link', 'autolink']);
 
 interface ToolStructuredPayload {
+  report?: DoctorReport;
   session?: { entries: SessionEntry[]; truncated: boolean } | null;
   snapshot?: BridgeSnapshot;
   delta?: BridgeSnapshot;
@@ -61,7 +60,7 @@ interface ToolStructuredPayload {
   };
 }
 
-const app = new App({ name: 'Codex Bridge', version: '0.1.0' }, {});
+let app: App;
 
 const uiState = {
   snapshot: null as BridgeSnapshot | null,
@@ -88,6 +87,8 @@ const uiState = {
   countdownTimer: null as ReturnType<typeof setInterval> | null,
   manualDraftModalCwd: null as string | null,
   canSendMessage: false,
+  doctorReport: null as DoctorReport | null,
+  doctorRunning: false,
 };
 
 const STATUS_META: Record<TaskStatus, { cn: string; dot: string; badge: string }> = {
@@ -249,18 +250,22 @@ function renderTaskLimitAlert(task: BridgeTask, info: TaskLimitInfo, nowMs = Dat
       ? `<span class="badge mono ${isAuth ? 'badge-danger' : 'badge-warn'}">${esc(info.codexErrorInfo)}</span>`
       : '';
 
-  return `<section class="quota-alert ${alertCls}" role="status">
-    <div class="quota-alert-head">
-      <span class="quota-alert-title"><span class="dot ${dotCls}"></span><span>${esc(titleText)}</span></span>
-      ${pillHtml}
-    </div>
-    <div class="quota-alert-body">
-      ${resetStr ? `<div class="quota-alert-meta"><span>预计恢复时间：<strong class="mono tabular">${esc(resetStr)}</strong></span>${sourceLabel ? `<span class="quiet">· ${esc(sourceLabel)}</span>` : ''}</div>` : ''}
-      ${windowsHtml}
-      ${task.errorMessage ? `<details class="sub-disclosure"><summary>${ico('chevron', 'ico-chev ico-xs')}查看原始报错</summary><pre class="code-box" tabindex="0">${esc(task.errorMessage)}</pre></details>` : ''}
-    </div>
-    <div class="quota-alert-hint">${esc(hintText)}</div>
-  </section>`;
+  const key = `${task.id}:limit`;
+  return `<details class="quota-disclosure" data-card="${esc(key)}" ${uiState.expandedCards.get(key) ? 'open' : ''}>
+    <summary class="quota-alert-title ${alertCls}" title="${esc(titleText)}">${ico('chevron', 'ico-chev ico-xs')}<span class="truncate">${esc(titleText)}</span></summary>
+    <section class="quota-alert ${alertCls}" aria-label="${esc(titleText)}">
+      <div class="quota-alert-head">
+        <span class="quota-alert-title"><span class="dot ${dotCls}"></span><span>${esc(titleText)}</span></span>
+        ${pillHtml}
+      </div>
+      <div class="quota-alert-body">
+        ${resetStr ? `<div class="quota-alert-meta"><span>预计恢复时间：<strong class="mono tabular">${esc(resetStr)}</strong></span>${sourceLabel ? `<span class="quiet">· ${esc(sourceLabel)}</span>` : ''}</div>` : ''}
+        ${windowsHtml}
+        ${task.errorMessage ? `<details class="sub-disclosure"><summary>${ico('chevron', 'ico-chev ico-xs')}查看原始报错</summary><pre class="code-box" tabindex="0">${esc(task.errorMessage)}</pre></details>` : ''}
+      </div>
+      <div class="quota-alert-hint">${esc(hintText)}</div>
+    </section>
+  </details>`;
 }
 
 function renderSidebarQuota(): void {
@@ -474,7 +479,7 @@ function applyPanelDelta(base: BridgeSnapshot, delta: BridgeSnapshot, versions: 
 }
 
 function applyPayload(payload: ToolStructuredPayload): void {
-  if (payload.currentConversationId) {
+  if (payload.currentConversationId !== undefined) {
     uiState.currentConversationId = payload.currentConversationId;
   }
   if (payload.currentConversationTitle) {
@@ -606,7 +611,6 @@ let settingsOpener: HTMLElement | null = null;
 
 function leaveSettings(): void {
   document.getElementById('right-inspector')!.append(document.getElementById('inspector-body')!);
-  document.getElementById('workspace-toast-anchor')!.after(document.getElementById('toast')!);
   document.getElementById('settings-page')!.classList.add('hidden');
   document.getElementById('app-shell')!.classList.remove('settings-open');
   renderInspector();
@@ -621,7 +625,7 @@ function openInspector(tab: 'diff' | 'templates' | 'settings', toggleIfSame = fa
     settingsOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     document.getElementById('app-shell')!.classList.add('settings-open');
     page.classList.remove('hidden');
-    page.append(document.getElementById('toast')!, document.getElementById('inspector-body')!);
+    page.append(document.getElementById('inspector-body')!);
     renderInspector();
     document.getElementById('inspector-body')!.scrollTop = 0;
     document.getElementById('settings-back')!.focus();
@@ -746,6 +750,12 @@ function renderConcurrencyPills(): void {
 
 function renderTopButtons(): void {
   renderConcurrencyPills();
+  const count = countConversationTasks();
+  const cancel = document.getElementById('btn-cancel-conversation')!;
+  cancel.classList.toggle('hidden', count === 0);
+  cancel.querySelector('.conversation-cancel-count')!.textContent = `(${count})`;
+  cancel.title = `取消当前对话任务 (${count})`;
+  cancel.setAttribute('aria-label', cancel.title);
   const task = getSelectedTask();
   for (const tab of ['diff', 'templates'] as const) {
     const selected = uiState.inspectorTab === tab;
@@ -762,6 +772,14 @@ function renderTopButtons(): void {
   else overview.setAttribute('aria-current', 'page');
   document.getElementById('btn-ins-diff')!.textContent =
     task && task.files.length > 0 ? `变更 ${task.files.length}` : '变更';
+}
+
+function countConversationTasks(): number {
+  const id = uiState.currentConversationId?.trim();
+  if (!id || ['autonomous', 'manual', 'unknown'].includes(id.toLowerCase())) return 0;
+  return getTasks().filter(t =>
+    t.conversationId?.trim() === id && (t.status === 'working' || t.status === 'queued'),
+  ).length;
 }
 
 function renderOrcaTree(): void {
@@ -799,15 +817,16 @@ function projectTree(tasks: BridgeTask[]): string {
   }
 
   const parts: string[] = [];
-  for (const [cwd, data] of byProject.entries()) {
+  for (const [cwd, data] of [...byProject].sort(([a], [b]) => a.localeCompare(b))) {
     const collapsed = uiState.collapsedProjects.has(cwd);
     const total = Array.from(data.branches.values()).reduce((sum, arr) => sum + arr.length, 0);
 
     let branchesHtml = '';
     if (!collapsed) {
       const branchParts: string[] = [];
-      for (const [branch, sessions] of data.branches.entries()) {
+      for (const [branch, sessions] of [...data.branches].sort(([a], [b]) => a.localeCompare(b))) {
         const itemsHtml = sessions
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || a.id.localeCompare(b.id))
           .map((t) => {
             const sel = t.id === uiState.selectedTaskId;
             const sm = getTaskStatusDisplay(t);
@@ -860,7 +879,7 @@ function projectTree(tasks: BridgeTask[]): string {
 
 function renderProcessBadge(task: BridgeTask): string {
   const proc = task.process;
-  if (!proc || proc.phase === 'idle') return '';
+  if (!proc || proc.phase === 'idle') return '-';
   const pidLabel = proc.pid ? `PID ${proc.pid}` : '启动中';
   if (task.status === 'working') {
     const phaseMap: Record<string, string> = {
@@ -875,18 +894,21 @@ function renderProcessBadge(task: BridgeTask): string {
       : null;
     const idleHint = idleSec !== null ? ` · 活跃 ${idleSec}s 前` : '';
     const cls = idleSec !== null && idleSec >= 60 ? 'badge-warn' : 'badge-info';
-    return `<span class="badge mono ${cls}">${esc(pidLabel)} · ${esc(phaseMap[proc.phase] || proc.phase)}${esc(idleHint)}</span>`;
+    const label = `${pidLabel} · ${phaseMap[proc.phase] || proc.phase}${idleHint}`;
+    return `<span class="badge mono truncate ${cls}" title="${esc(label)}">${esc(label)}</span>`;
   }
   if (proc.phase === 'exited') {
     if (proc.cleanExit === true) {
-      return `<span class="badge mono badge-ok" title="子进程正常退出">${proc.pid ? `${esc(pidLabel)} · ` : ''}code ${proc.exitCode ?? 0}</span>`;
+      const label = `${proc.pid ? `${pidLabel} · ` : ''}code ${proc.exitCode ?? 0}`;
+      return `<span class="badge mono truncate badge-ok" title="${esc(label)} · 子进程正常退出">${esc(label)}</span>`;
     }
     const detail = proc.exitSignal
       ? `signal ${proc.exitSignal}`
       : `code ${proc.exitCode ?? 'unknown'}`;
-    return `<span class="badge mono badge-danger">异常退出 · ${esc(pidLabel)} · ${esc(detail)}</span>`;
+    const label = `异常退出 · ${proc.pid ? `${pidLabel} · ` : ''}${detail}`;
+    return `<span class="badge mono truncate badge-danger" title="${esc(label)}">${esc(label)}</span>`;
   }
-  return '';
+  return '-';
 }
 
 function renderExecutionLog(taskId: string, run?: TaskEvent, label = '执行日志'): string {
@@ -1045,7 +1067,7 @@ function renderStage(): void {
   document.getElementById('stage-dot')!.className = `dot ${stageStatus ? stageStatus.dot : 'dot-muted'}`;
   document.getElementById('stage-title')!.textContent = task?.title ?? '运行总览';
   const projectCrumb = document.getElementById('stage-project-crumb')!;
-  projectCrumb.textContent = task?.project ?? '';
+  projectCrumb.textContent = task ? task.project || '-' : '';
   projectCrumb.classList.toggle('hidden', !task);
   document.getElementById('stage-crumb-sep')!.classList.toggle('hidden', !task);
   document.getElementById('composer-wrap')!.classList.toggle('hidden', !task);
@@ -1058,46 +1080,47 @@ function renderStage(): void {
   const sm = stageStatus!;
   const isCross = uiState.currentConversationId && task.conversationId !== 'manual' && task.conversationId !== uiState.currentConversationId;
   const taskId = esc(task.id);
+  const conversation = task.conversationId
+    ? `${task.conversationTitle || '-'} (#${task.conversationId.slice(-4)})`
+    : '-';
+  const worktree = task.worktree ? `${task.worktree.cwd} → ${task.worktree.target}` : '-';
   const { events, unassignedLogs } = timelineWithLogs(task);
   const limitInfo = buildFallbackLimitInfo(task);
   let html = `<header class="thread-header">
     <div class="thread-title-row">
-      <h1 class="thread-title">${esc(task.title)}</h1>
-      <span class="badge ${sm.badge}">${sm.cn}</span>
-      <span class="muted mono tabular" id="stage-timer">${formatDuration(task.elapsedMs)}</span>
+      <h1 class="thread-title truncate" title="${esc(task.title)}">${esc(task.title)}</h1>
+      <span class="badge truncate ${sm.badge}" title="${esc(sm.cn)}">${sm.cn}</span>
+      <span class="muted mono tabular truncate" id="stage-timer">${formatDuration(task.elapsedMs)}</span>
     </div>
     <div class="thread-meta-row">
       <div class="thread-meta-items">
-        <span>${esc(task.project)}</span>
-        <span class="row mono">${ico('branch', 'ico-sm')} ${esc(task.branch)}</span>
-        <span title="${esc(task.conversationId)}">${esc(task.conversationTitle)} (#${esc(task.conversationId.slice(-4))})</span>
-        ${isCross ? '<span class="badge badge-warn">非当前窗口</span>' : ''}
-        <span id="stage-process">${renderProcessBadge(task)}</span>
+        <span class="truncate" title="${esc(task.project || '-')}">${esc(task.project || '-')}</span>
+        <span class="row mono" title="${esc(task.branch || '-')}">${ico('branch', 'ico-sm')}<span class="truncate">${esc(task.branch || '-')}</span></span>
+        <span class="truncate" title="${esc(`${conversation} · ${task.conversationId || '-'}`)}">${esc(conversation)}</span>
+        <span class="truncate" id="stage-process">${renderProcessBadge(task)}</span>
+        <span class="truncate ${isCross ? 'thread-cross-conversation' : ''}">${isCross ? '非当前窗口' : '-'}</span>
       </div>
-      <div class="row shrink-0">
+      <div class="thread-meta-actions">
+        <div>${limitInfo ? renderTaskLimitAlert(task, limitInfo) : ''}</div>
         <button class="btn-ghost btn-sm" data-copy-task-id="${taskId}">复制 ID</button>
-        ${task.status !== 'working' && task.status !== 'queued' ? `<button class="btn-ghost btn-sm" data-edit-meta="${taskId}" title="编辑标题、工作目录与验收命令">编辑</button>` : ''}
-        ${task.status !== 'working' ? `<button class="btn-ghost btn-sm" data-delete-task="${taskId}">删除</button>` : ''}
+        <button class="btn-ghost btn-sm" data-edit-meta="${taskId}" title="编辑标题、工作目录与验收命令" ${task.status === 'working' || task.status === 'queued' ? 'hidden' : ''}>编辑</button>
+        <button class="btn-ghost btn-sm" data-delete-task="${taskId}" ${task.status === 'working' ? 'hidden' : ''}>删除</button>
       </div>
     </div>
   </header>
-  ${limitInfo ? renderTaskLimitAlert(task, limitInfo) : ''}
   <section class="prompt-block">
     <div class="prompt-chips">
-      <span class="micro-chip">${esc(task.templateName || '自由指令')}</span>
-      <span class="micro-chip mono">${esc(task.model || 'CLI 默认模型')}</span>
-      <span class="micro-chip mono">${esc(task.reasoningEffort || 'CLI 默认思考强度')}</span>
-      <span class="micro-chip mono">${esc(task.sandbox)}</span>
-      ${task.verifyCommand ? `<span class="micro-chip mono truncate" title="${esc(task.verifyCommand)}">验收 ${esc(task.verifyCommand)}</span>` : ''}
+      ${[task.templateName || '自由指令', task.model || 'CLI 默认模型', task.reasoningEffort || 'CLI 默认思考强度', task.sandbox, `验收 ${task.verifyCommand || '-'}`]
+        .map((value, i) => `<span class="micro-chip truncate ${i ? 'mono' : ''}" title="${esc(value)}">${esc(value)}</span>`).join('')}
     </div>
     ${renderPrompt(`${task.id}:spec`, task.draftPrompt || '请在下方输入任务指令')}
     ${disclosure(task.id, 'spec:meta', '任务标识与目录', `
-      <dl class="run-facts">
-        <div><dt>cwd</dt><dd class="mono">${esc(task.cwd)}</dd></div>
-        ${task.worktree ? `<div><dt>任务工作树</dt><dd class="mono">${esc(task.worktree.cwd)} → ${esc(task.worktree.target)}</dd></div>` : ''}
-        <div><dt>Task ID</dt><dd class="mono">${taskId} <button class="link-btn" data-copy-task-id="${taskId}" aria-label="复制 Task ID">复制</button></dd></div>
-        <div><dt>来源会话 ID</dt><dd class="mono">${esc(task.conversationId)}</dd></div>
-        ${task.codexSessionId ? `<div><dt>Codex 会话 ID</dt><dd class="mono">${esc(task.codexSessionId)}</dd></div>` : ''}
+      <dl class="run-facts task-facts">
+        <div><dt>cwd</dt><dd class="mono truncate" title="${esc(task.cwd)}">${esc(task.cwd)}</dd></div>
+        <div><dt>任务工作树</dt><dd class="mono truncate" title="${esc(worktree)}">${esc(worktree)}</dd></div>
+        <div><dt>Task ID</dt><dd class="row mono"><span class="truncate" title="${taskId}">${taskId}</span> <button class="link-btn shrink-0" data-copy-task-id="${taskId}" aria-label="复制 Task ID">复制</button></dd></div>
+        <div><dt>来源会话 ID</dt><dd class="mono truncate" title="${esc(task.conversationId || '-')}">${esc(task.conversationId || '-')}</dd></div>
+        <div><dt>Codex 会话 ID</dt><dd class="mono truncate" title="${esc(task.codexSessionId || '-')}">${esc(task.codexSessionId || '-')}</dd></div>
       </dl>
       ${unassignedLogs ? renderExecutionLog(task.id, { id: 'legacy-unassigned', kind: 'run', text: unassignedLogs, timestamp: task.createdAt }, '无法关联轮次的旧日志') : ''}
     `, 'prompt-meta-disclosure')}
@@ -1161,7 +1184,7 @@ function renderStage(): void {
     if (run && !liveRun) html += renderRunRecord(task, run, '');
     html += `<section class="run-step">
       <div class="live-banner">
-        <div class="thread-meta-items">
+        <div class="row wrap min-w-0">
           <span class="run-step-label"><span class="dot dot-info"></span>Codex 正在执行</span>
           <span class="muted mono" title="${esc(session)}">${session ? `会话 ${esc(session.slice(0, 8))}` : '正在建立会话'}</span>
         </div>
@@ -1323,6 +1346,30 @@ function renderComposer(): void {
 }
 
 let lastInspectorFormHtml = '';
+
+function renderDoctor(): void {
+  const button = document.querySelector<HTMLButtonElement>('[data-run-doctor]');
+  if (!button) return;
+  button.disabled = uiState.doctorRunning;
+  button.textContent = uiState.doctorRunning ? '诊断中…' : '一键诊断';
+  const results = document.getElementById('doctor-results')!;
+  const report = uiState.doctorReport;
+  results.classList.toggle('hidden', !report);
+  const status = {
+    ok: { label: '通过', dot: 'dot-ok' },
+    warn: { label: '警告', dot: 'dot-warn' },
+    fail: { label: '失败', dot: 'dot-danger' },
+  } as const;
+  results.innerHTML = report?.checks.map(check => `<li class="doctor-check">
+    <span class="dot ${status[check.status].dot}" aria-hidden="true"></span>
+    <div>
+      <div><strong>${esc(check.label)}</strong> <span class="setting-hint">· ${status[check.status].label}</span></div>
+      <div>${esc(check.summary)}</div>
+      ${check.detail ? `<div class="setting-hint doctor-detail">${esc(check.detail)}</div>` : ''}
+      ${check.hint ? `<div class="setting-hint">${esc(check.hint)}</div>` : ''}
+    </div>
+  </li>`).join('') ?? '';
+}
 
 function renderUnifiedDiff(diff: string): string {
   if (!diff.trim()) return '<span class="diff-line">(binary or empty diff)</span>';
@@ -1665,8 +1712,12 @@ function renderInspector(): void {
                 <span class="row"><span class="dot ${bin.found ? 'dot-ok' : 'dot-danger'}"></span>${bin.found ? `已就绪 · ${esc(bin.version || 'codex')} (${esc(bin.source)})` : '未检测到本地 Codex CLI'}</span>
                 ${bin.path ? `<code class="mono truncate setting-hint" title="${esc(bin.path)}">${esc(bin.path)}</code>` : ''}
               </div>
-              <button class="link-btn shrink-0" data-detect-codex="1">重新探测</button>
+              <div class="row shrink-0">
+                <button class="link-btn shrink-0" data-detect-codex="1">重新探测</button>
+                <button class="btn-ghost btn-sm shrink-0" data-run-doctor="1" aria-controls="doctor-results">一键诊断</button>
+              </div>
             </div>
+            <ul id="doctor-results" class="doctor-results hidden" aria-label="诊断结果" aria-live="polite"></ul>
             <div class="setting-row-stack">
               <label class="setting-label" for="set-codex-path">可执行文件路径</label>
               <div class="row">
@@ -1693,6 +1744,7 @@ function renderInspector(): void {
   if (formHtml !== lastInspectorFormHtml) {
     body.innerHTML = formHtml;
     lastInspectorFormHtml = formHtml;
+    renderDoctor();
   }
   const count = document.getElementById('settings-hourly-count');
   if (count && snap) count.textContent = `${snap.hourlyCounter.count}/${snap.settings.hourlyCap || '不限'}`;
@@ -1801,6 +1853,19 @@ function wireEvents(): void {
   document.getElementById('btn-refresh')!.addEventListener('click', async () => {
     await callAppTool('app_get_state', {});
     showToast('已同步最新状态');
+  });
+
+  const cancelConversation = document.getElementById('btn-cancel-conversation') as HTMLButtonElement;
+  cancelConversation.addEventListener('click', async () => {
+    const conversationId = uiState.currentConversationId;
+    if (!conversationId || !countConversationTasks() || cancelConversation.disabled) return;
+    cancelConversation.disabled = true;
+    try {
+      const result = await callAppTool('app_cancel_conversation', { conversation_id: conversationId }, true);
+      if (result?.dispatch) showToast(result.dispatch.message);
+    } finally {
+      cancelConversation.disabled = false;
+    }
   });
 
   document.getElementById('slot-pill-left')!.addEventListener('click', () => openInspector('settings'));
@@ -2324,6 +2389,17 @@ function wireEvents(): void {
     } else if (target.dataset.detectCodex) {
       await callAppTool('app_detect_codex', {});
       showToast('已重新探测本地 Codex CLI');
+    } else if (target.dataset.runDoctor) {
+      if (uiState.doctorRunning) return;
+      uiState.doctorRunning = true;
+      renderDoctor();
+      try {
+        const result = await callAppTool('app_run_doctor', {});
+        if (result?.report) uiState.doctorReport = result.report;
+      } finally {
+        uiState.doctorRunning = false;
+        renderDoctor();
+      }
     } else if (target.dataset.addModel) {
       const inp = document.getElementById('set-add-model') as HTMLInputElement | null;
       const val = inp?.value.trim() ?? '';
@@ -2423,18 +2499,22 @@ function wireEvents(): void {
 }
 
 // ==================== BOOTSTRAP ====================
-app.ontoolresult = (result) => {
-  const payload = (result?.structuredContent ?? null) as ToolStructuredPayload | null;
-  if (payload) applyPayload(payload);
-  void callAppTool('app_get_state');
-};
-
-app.onhostcontextchanged = (ctx) => {
-  if (ctx.theme) applyDocumentTheme(ctx.theme);
-  if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-};
-
 async function init(): Promise<void> {
+  // The SDK constructs protocol schemas during import. Disable their eval probe first.
+  configureSdkValidation({ jitless: true });
+  const { App: McpApp, applyDocumentTheme, applyHostStyleVariables } = await import('@modelcontextprotocol/ext-apps');
+  app = new McpApp({ name: 'Codex Bridge', version: '0.1.0' }, {});
+  app.ontoolresult = (result) => {
+    const payload = (result?.structuredContent ?? null) as ToolStructuredPayload | null;
+    if (payload) applyPayload(payload);
+    void callAppTool('app_get_state');
+  };
+
+  app.onhostcontextchanged = (ctx) => {
+    if (ctx.theme) applyDocumentTheme(ctx.theme);
+    if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+  };
+
   wireEvents();
 
   const ro = new ResizeObserver(() => {

@@ -22,12 +22,13 @@ await esbuild.build({
   },
 });
 
-// 1b. Bundle lifecycle hook runner into a standalone ESM file (dist/hook.mjs) alongside the desktop Sidecar.
+// 1b. Bundle standalone entry points for the hook, desktop Sidecar, viewer, and diagnostics.
 await esbuild.build({
   entryPoints: {
     hook: path.join(root, 'src', 'hooks', 'cli.ts'),
     completion: path.join(root, 'src', 'sidecar', 'completion.ts'),
     viewer: path.join(root, 'src', 'server', 'viewer.ts'),
+    doctor: path.join(root, 'src', 'doctor', 'cli.ts'),
   },
   bundle: true,
   platform: 'node',
@@ -62,5 +63,5 @@ const serverSizeKb = (fs.statSync(path.join(distDir, 'server.mjs')).size / 1024)
 const hookSizeKb = (fs.statSync(path.join(distDir, 'hook.mjs')).size / 1024).toFixed(1);
 const htmlSizeKb = (fs.statSync(path.join(distDir, 'app.html')).size / 1024).toFixed(1);
 console.log(
-  `[codex-bridge] Built dist/server.mjs (${serverSizeKb} KB), dist/hook.mjs (${hookSizeKb} KB), dist/completion.mjs and dist/app.html (${htmlSizeKb} KB)`,
+  `[codex-bridge] Built dist/server.mjs (${serverSizeKb} KB), dist/hook.mjs (${hookSizeKb} KB), dist/completion.mjs, dist/viewer.mjs, dist/doctor.mjs and dist/app.html (${htmlSizeKb} KB)`,
 );

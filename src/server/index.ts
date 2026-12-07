@@ -1,7 +1,6 @@
 import { readSessionSnapshot } from './session-snapshot.ts';
 import fs from 'node:fs';
-import { acquireDataDirLock } from './data-dir-lock.ts';
-import os from 'node:os';
+import { acquireDataDirLock, resolveDataDir } from './data-dir-lock.ts';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
@@ -13,6 +12,7 @@ import {
   ReadResourceRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 import { cleanupStaleOutputFiles, CodexCliRunner } from './codex-runner.ts';
+import { formatDoctorReport, runDoctorReport } from './doctor.ts';
 import { canonicalizeCwd, cleanupOrphanCodexPid, LocalGitHelper } from './git-utils.ts';
 import { BridgeScheduler } from './scheduler.ts';
 import { BridgeStore } from './store.ts';
@@ -216,20 +216,6 @@ function summarizeTaskMeta(task: BridgeTask) {
 
 const APP_URI = 'ui://codex-bridge/app.html';
 const APP_MIME = 'text/html;profile=mcp-app';
-
-function resolveDataDir(): string {
-  for (const arg of process.argv.slice(2)) {
-    if (arg.startsWith('--data-dir=')) {
-      const val = arg.slice('--data-dir='.length).trim();
-      if (val) return path.resolve(val);
-    }
-  }
-  if (process.env.CODEX_BRIDGE_DATA_DIR) {
-    return path.resolve(process.env.CODEX_BRIDGE_DATA_DIR);
-  }
-  if (process.env.PLUGIN_DATA) return path.resolve(process.env.PLUGIN_DATA);
-  return path.join(os.homedir(), '.gemini', 'config', 'plugin-data', 'codex-bridge');
-}
 
 function loadAppHtml(): string {
   const overridePath = process.env.CODEX_BRIDGE_APP_HTML;
@@ -438,12 +424,12 @@ const TOOLS = [
     name: 'cancel_codex_task',
     title: 'Cancel Codex Task',
     description:
-      'Abort a currently running Codex CLI task (terminating its process tree) or remove a queued task from the local FIFO queue.',
+      'Cancel a running or queued Codex task by task_id, or cancel all running and queued tasks in a conversation by conversation_id. Supply at least one ID. task_id takes precedence.',
     inputSchema: {
       type: 'object',
-      required: ['task_id'],
       properties: {
         task_id: { type: 'string', description: 'The task ID to cancel.' },
+        conversation_id: { type: 'string', description: 'The conversation ID whose active tasks should be cancelled.' },
       },
     },
   },
@@ -628,6 +614,24 @@ const TOOLS = [
         task_id: { type: 'string' },
       },
     },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_cancel_conversation',
+    title: 'Cancel Conversation Tasks',
+    description: 'Internal UI tool to cancel running and queued tasks in a conversation.',
+    inputSchema: {
+      type: 'object',
+      required: ['conversation_id'],
+      properties: { conversation_id: { type: 'string' } },
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_run_doctor',
+    title: 'Run Bridge Diagnostics',
+    description: 'Internal UI tool to run read-only diagnostics for Codex Bridge.',
+    inputSchema: { type: 'object', properties: {} },
     _meta: { ui: { visibility: ['app'] } },
   },
   {
@@ -971,6 +975,20 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     }
 
     case 'cancel_codex_task': {
+      if (args.task_id === undefined) {
+        if (typeof args.conversation_id !== 'string') {
+          return {
+            content: [{ type: 'text', text: '请提供 task_id 或 conversation_id。' }],
+            isError: true,
+          };
+        }
+        const res = scheduler.cancelConversationTasks(args.conversation_id);
+        return {
+          content: [{ type: 'text', text: res.message }],
+          structuredContent: res,
+          isError: !res.ok,
+        };
+      }
       const taskId = String(args.task_id || '').trim();
       const res = scheduler.cancelTask(taskId);
       return {
@@ -1191,6 +1209,19 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     case 'app_cancel_task': {
       const res = scheduler.cancelTask(String(args.task_id || ''));
       return snapshotResult(res.message, { dispatch: res });
+    }
+
+    case 'app_cancel_conversation': {
+      const res = scheduler.cancelConversationTasks(typeof args.conversation_id === 'string' ? args.conversation_id : '');
+      return snapshotResult(res.message, { dispatch: res });
+    }
+
+    case 'app_run_doctor': {
+      const report = await runDoctorReport({ dataDir: store.dataDir, customCodexPath: store.getSettings().codexPath });
+      return {
+        content: [{ type: 'text', text: formatDoctorReport(report) }],
+        structuredContent: { report },
+      };
     }
 
     case 'app_save_suites': {

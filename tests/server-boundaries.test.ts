@@ -100,5 +100,35 @@ it('isolates panel data and admits one server per data directory', async (t) => 
   for (const required of ['dispatch_codex_task', 'wait_codex_task', 'list_codex_tasks', 'cancel_codex_task']) {
     assert.ok(toolNames.includes(required), `missing tool ${required}`);
   }
+  const cancelSchema = tools.tools.find(tool => tool.name === 'cancel_codex_task')?.inputSchema;
+  assert.ok(cancelSchema?.properties?.task_id && cancelSchema.properties.conversation_id);
+  assert.deepEqual(cancelSchema.required ?? [], []);
+
+  const missingIds = await next.callTool({ name: 'cancel_codex_task', arguments: {} });
+  assert.equal(missingIds.isError, true);
+  assert.match(JSON.stringify(missingIds.content), /task_id 或 conversation_id/);
+  const batch = await next.callTool({ name: 'cancel_codex_task', arguments: { conversation_id: ' a ' } });
+  assert.equal(batch.isError, false);
+  assert.deepEqual(batch.structuredContent, {
+    ok: true, conversationId: 'a', cancelledIds: [], message: '该会话没有运行中或排队的任务。',
+  });
+  const single = await next.callTool({ name: 'cancel_codex_task', arguments: {
+    task_id: taskId, conversation_id: 'a',
+  } });
+  assert.equal(single.isError, true);
+  assert.deepEqual(single.structuredContent, {
+    ok: false, message: '任务当前未在运行或排队', taskId, status: 'done',
+  });
+
+  for (const name of ['app_run_doctor', 'app_cancel_conversation']) {
+    assert.deepEqual(tools.tools.find(tool => tool.name === name)?._meta?.ui, { visibility: ['app'] });
+  }
+  const appBatch = await next.callTool({ name: 'app_cancel_conversation', arguments: { conversation_id: 'a' } });
+  assert.deepEqual((appBatch.structuredContent as { dispatch: unknown }).dispatch, batch.structuredContent);
+  const doctor = await next.callTool({ name: 'app_run_doctor', arguments: {} });
+  assert.deepEqual(Object.keys(doctor.structuredContent ?? {}), ['report']);
+  assert.match(JSON.stringify(doctor.structuredContent), /持有数据目录锁/);
+  assert.doesNotMatch(JSON.stringify(doctor), /PRIVATE_(LOG|DIFF|HISTORY)_MARKER|private project instructions/);
+
   await next.close();
 });

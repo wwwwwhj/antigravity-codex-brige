@@ -16,6 +16,23 @@ export type DelegationLoopMode = 'strict' | 'advisory' | 'off';
 
 export type DesktopDelivery = 'pending' | 'unconfirmed' | 'sent' | 'read' | 'failed';
 
+export type DoctorCheckStatus = 'ok' | 'warn' | 'fail';
+
+export type DoctorCheck = {
+  id: string;
+  label: string;
+  status: DoctorCheckStatus;
+  summary: string;
+  detail?: string;
+  hint?: string;
+};
+
+export type DoctorReport = {
+  ok: boolean;
+  generatedAt: string;
+  checks: DoctorCheck[];
+};
+
 export interface RateLimitWindow {
   usedPercent: number;
   windowMinutes: number;
