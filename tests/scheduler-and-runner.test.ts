@@ -1011,12 +1011,14 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     assert.match(repair.options.prompt, /冲突/);
     fs.writeFileSync(path.join(repair.options.cwd, 'result'), 'both');
     git(repair.options.cwd, 'add', 'result');
+    git(repoA, 'worktree', 'lock', second.options.cwd);
     repair.finish({ sessionId: null });
     await scheduler.waitForTasks([b.id], { timeoutMs: 30_000 });
     assert.equal(b.status, 'done', b.errorMessage ?? '');
     assert.match(b.files[0].diff, /\+both/);
     assert.equal(fs.readFileSync(path.join(repoA, 'result'), 'utf8'), 'both');
-    assert.equal(fs.existsSync(second.options.cwd), false);
+    assert.equal(fs.existsSync(second.options.cwd), true);
+    assert.equal(b.worktree, undefined);
     const command = '"'+process.execPath+'" -e "process.exit(1)"';
     const c = await scheduler.pushDraft({ ...draft, verifyCommand: command });
     scheduler.dispatchTask(c.id, { approvedCommand: command, approvedCwd: repoA });

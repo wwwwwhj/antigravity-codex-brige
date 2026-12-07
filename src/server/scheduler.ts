@@ -29,7 +29,7 @@ import {
   isReusableConversationId,
 } from '../shared/task-guards.ts';
 import type { AgentRunner, RunningHandle } from './codex-runner.ts';
-import { checkTaskWorktree, createTaskWorktree, integrateTaskWorktree, prepareDependencies, publishTaskWorktree, taskHead } from './task-worktree.ts';
+import { cleanupTaskWorktree, checkTaskWorktree, createTaskWorktree, integrateTaskWorktree, prepareDependencies, publishTaskWorktree, taskHead } from './task-worktree.ts';
 import { canonicalizeCwd, getProcessIdentityAsync, isPidAlive, type GitHelper } from './git-utils.ts';
 import { createIdleProcessState, type BridgeStore } from './store.ts';
 import { desktopDelivery, signalDesktopResult } from './desktop-wake.ts';
@@ -1112,7 +1112,6 @@ export class BridgeScheduler {
     const isolated = task.isolatedRun === true;
     if (task.worktree && task.sandbox !== 'workspace-write') throw new Error('保留的工作树需要写任务才能继续集成。');
     let executionCwd = task.cwd;
-    let dependencyFingerprint: string | undefined;
     const previousSummary = task.lastMessage?.trim() || '';
     const previousFiles = task.files.map((f) => f.path).slice(0, 12);
 
@@ -1267,7 +1266,7 @@ export class BridgeScheduler {
         await checkTaskWorktree(w);
         setupAbort.signal.throwIfAborted();
         executionCwd = w.cwd;
-        dependencyFingerprint = await prepareDependencies(w, setupAbort.signal);
+        await prepareDependencies(w, setupAbort.signal);
         setupAbort.signal.throwIfAborted();
         handle = spawnRunner(retained ? resumeSessionId : undefined);
         runnerHandle = handle;
@@ -1466,7 +1465,7 @@ export class BridgeScheduler {
               const targetHead = integration.targetHead;
               const verifiedHead = await taskHead(w.dir);
               current.files = await this.git.collectDiffs(executionCwd, targetHead);
-              dependencyFingerprint = await prepareDependencies(w, setupAbort.signal, dependencyFingerprint);
+              await prepareDependencies(w, setupAbort.signal);
               setupAbort.signal.throwIfAborted();
               await verify();
               if (cancelRequested || this.shuttingDown) break;
@@ -1481,7 +1480,12 @@ export class BridgeScheduler {
                 await publishTaskWorktree(w, targetHead, verifiedHead, setupAbort.signal);
                 for (const file of current.files) file.absPath = path.join(w.root, file.path);
                 delete current.worktree;
-                this.appendLog(current, run, '[worktree] 已合入 ' + w.target + ' 并清理工作树');
+                this.appendLog(current, run, '[worktree] 已合入 ' + w.target);
+                try {
+                  await cleanupTaskWorktree(w);
+                } catch (err) {
+                  this.appendLog(current, run, `[worktree] 清理失败（${w.dir}，${w.branch}）：${err}`);
+                }
               }
               break;
             }

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, existsSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync, existsSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
@@ -24,6 +24,10 @@ it('prepares dependencies offline, skips install scripts and refuses a cache mis
   writeFileSync(path.join(dir, 'package-lock.json'), JSON.stringify({ lockfileVersion: 3, packages: { '': pkg } }));
   await prepareDependencies(w, signal);
   assert.equal(existsSync(path.join(dir, 'script-ran')), false);
+  const stray = path.join(dir, 'node_modules', 'stray');
+  mkdirSync(stray, { recursive: true });
+  await prepareDependencies(w, signal);
+  assert.equal(existsSync(stray), false);
   const changed = { ...pkg, dependencies: { 'cache-miss': '1.0.0' } };
   writeFileSync(path.join(dir, 'package.json'), JSON.stringify(changed));
   writeFileSync(path.join(dir, 'package-lock.json'), JSON.stringify({ lockfileVersion: 3, packages: {

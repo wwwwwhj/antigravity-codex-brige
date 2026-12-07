@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 
 import type { TaskWorktree } from '../shared/types.ts';
 
@@ -45,7 +45,7 @@ export async function checkTaskWorktree(w: TaskWorktree): Promise<void> {
       await git(w.dir, 'symbolic-ref', '--short', 'HEAD') !== w.branch) throw new Error('任务工作树路径或分支已改变。');
 }
 
-export async function prepareDependencies(w: TaskWorktree, signal: AbortSignal, previous?: string): Promise<string | undefined> {
+export async function prepareDependencies(w: TaskWorktree, signal: AbortSignal): Promise<void> {
   let dir = path.resolve(w.cwd);
   let hasPackage = false;
   while (!existsSync(path.join(dir, 'package-lock.json'))) {
@@ -57,9 +57,6 @@ export async function prepareDependencies(w: TaskWorktree, signal: AbortSignal, 
     dir = path.dirname(dir);
   }
   const contents = readFileSync(path.join(dir, 'package-lock.json'));
-  const fingerprint = createHash('sha256').update(dir).update(contents)
-    .update(readFileSync(path.join(dir, 'package.json'))).digest('hex');
-  if (fingerprint === previous) return previous;
   const lock = JSON.parse(contents.toString('utf8'));
   if (!lock.packages || Object.values(lock.packages).some(entry => {
     const pkg = entry as { resolved?: string; link?: boolean };
@@ -75,7 +72,6 @@ export async function prepareDependencies(w: TaskWorktree, signal: AbortSignal, 
   if (existsSync(modules) && !existsSync(path.join(modules, '.gitignore'))) {
     writeFileSync(path.join(modules, '.gitignore'), '*\n', { flag: 'wx' });
   }
-  return fingerprint;
 }
 
 export async function integrateTaskWorktree(w: TaskWorktree): Promise<{ targetHead: string; conflicts: string }> {
@@ -106,6 +102,9 @@ export async function publishTaskWorktree(w: TaskWorktree, targetHead: string, v
   signal.throwIfAborted();
   await git(w.root, 'merge', '--ff-only', '--no-overwrite-ignore', verifiedHead);
   if (await git(w.root, 'rev-parse', 'HEAD') !== verifiedHead) throw new Error('目标分支已改变，已保留工作树。');
+}
+
+export async function cleanupTaskWorktree(w: TaskWorktree): Promise<void> {
   await git(w.root, 'worktree', 'remove', w.dir);
   await git(w.root, 'branch', '-d', w.branch);
 }

@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import { createHash } from 'node:crypto';
@@ -26,6 +27,21 @@ async function probeSocketAlive(endpoint: string): Promise<boolean> {
 export async function acquireDataDirLock(dataDir: string, scope: 'server' | 'sessions' = 'server'): Promise<{ release: () => void }> {
   fs.mkdirSync(dataDir, { recursive: true });
   const canonicalDir = fs.realpathSync.native(dataDir);
+  if (scope === 'sessions' && process.platform === 'darwin') {
+    // macOS ships Perl. The kernel releases flock on exit, including when the parent pipe closes.
+    const helper = spawn('/usr/bin/perl', ['-e', [
+      'use Fcntl qw(:flock);',
+      'open(my $lock, ">>", $ARGV[0]) or die $!;',
+      'alarm 4; flock($lock, LOCK_EX) or die $!; alarm 0;',
+      '$| = 1; print "ready"; <STDIN>;',
+    ].join(' '), path.join(canonicalDir, 'sessions.lock')], { stdio: ['pipe', 'pipe', 'ignore'] });
+    await new Promise<void>((resolve, reject) => {
+      helper.once('error', reject);
+      helper.once('exit', () => reject(new Error(`无法获取会话锁: ${dataDir}`)));
+      helper.stdout.once('data', () => resolve());
+    });
+    return { release: () => helper.stdin.end() };
+  }
   const dirId = createHash('sha256')
     .update(process.platform === 'win32' ? canonicalDir.toLowerCase() : canonicalDir)
     .digest('hex')
