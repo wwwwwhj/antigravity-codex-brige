@@ -11,6 +11,19 @@ export function hasResumableSession(task: BridgeTask): boolean {
     (!meta || (!meta.ephemeral && meta.cwd === (task.worktree?.cwd ?? task.cwd) && meta.sandbox === task.sandbox)));
 }
 
+export function isReusableConversationId(conversationId?: string): boolean {
+  const id = conversationId?.trim();
+  return Boolean(id && id !== 'autonomous' && id !== 'manual');
+}
+
+export function getEffectiveRole(task: Pick<BridgeTask, 'cliRole' | 'templateId'>): 'execute' | 'review' {
+  return task.cliRole ?? (task.templateId === 'codex-review' ? 'review' : 'execute');
+}
+
+export function conversationSessionQueueReason(title: string): string {
+  return `同对话会话复用串行保护：等待「${title}」完成后自动续跑同一 Codex 会话。`;
+}
+
 export function getWaitStopReason(
   tasks: BridgeTask[], now = Date.now(), activityTasks: BridgeTask[] = tasks,
 ): string | null {

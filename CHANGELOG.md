@@ -4,6 +4,18 @@
 
 **每次功能升级或修复发版，需同步更新 `CHANGELOG.md` 以及 `plugin/plugin.json`、`package.json`、`src/server/index.ts`、`README.md` 中的版本号。**
 
+## [0.6.0] - 2026-12-07
+
+### 新增功能
+
+- **同对话复用 Codex 会话**。开启后，同一 AGY 对话中目录、沙箱权限、角色和模型一致的新任务可以续跑最近完成的会话。运行中的同上下文任务按并发溢出策略串行排队或阻止，排队任务启动时重新选取会话。切换主题时可传 `resume_session: false` 单次开启新会话。
+- **空闲换新**。`conversationSessionReuse` 默认 `false`。`conversationSessionIdleMinutes` 默认 `60`，支持 `0..1440` 的整数。达到空闲阈值后自动开启新会话，设为 `0` 则不限空闲时长。可在面板「设置 → 编排与闭环」中配置。
+
+### 升级说明
+
+- 更新到 v0.6.0 后运行 `npm run install-plugin`，然后在 Antigravity 的 **MCP Servers** 中重启或刷新 `codex-bridge_codex_bridge`。
+- 可直接沿用旧版 `settings.json`。缺少的新字段会按默认值补齐，需要时可在设置页启用同对话复用。
+
 ## [0.5.0] - 2026-12-07
 
 ### 新增功能

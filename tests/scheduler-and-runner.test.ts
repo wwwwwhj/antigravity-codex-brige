@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, it } from 'node:test';
+import { describe, it, type TestContext } from 'node:test';
 import {
   buildCodexArgs,
   createCodexLineReader,
@@ -17,7 +17,7 @@ import type {
   RunningHandle,
 } from '../src/server/codex-runner.ts';
 import { canonicalizeCwd, getProcessIdentityAsync, LocalGitHelper, type GitHelper, type ProcessIdentity } from '../src/server/git-utils.ts';
-import { BridgeScheduler, shouldFallbackAfterResumeFailure } from '../src/server/scheduler.ts';
+import { BridgeScheduler, shouldFallbackAfterResumeFailure, type AutonomousDispatchInput } from '../src/server/scheduler.ts';
 import { BridgeStore } from '../src/server/store.ts';
 import type { CodexBinaryInfo, VerifyResult } from '../src/shared/types.ts';
 
@@ -247,6 +247,210 @@ describe('Codex JSONL parser and CLI arg builder', () => {
     } finally {
       fs.rmSync(binDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('Conversation session reuse', () => {
+  function setup(t: TestContext, reuse = true) {
+    const { dataDir, repoA, repoB } = makeTempDirs();
+    t.after(() => fs.rmSync(path.dirname(dataDir), { recursive: true, force: true }));
+    const store = new BridgeStore(dataDir);
+    const runner = new ControllableRunner();
+    const scheduler = new BridgeScheduler(store, runner, new FakeGitHelper());
+    scheduler.saveSettings({ maxConcurrent: 2, overflowPolicy: 'queue', ...(reuse ? { conversationSessionReuse: true } : {}) });
+    const draft = {
+      title: 'Conversation task', prompt: 'Inspect project', cwd: repoA,
+      conversationId: 'agy-conversation', conversationTitle: 'Project conversation',
+      sandbox: 'read-only' as const, model: 'test-model',
+    };
+    const dispatch = async (overrides: AutonomousDispatchInput = {}) => {
+      const response = await scheduler.dispatchAutonomousTask({ ...draft, ...overrides });
+      assert.ok(response.task, response.message);
+      return { ...response, task: response.task };
+    };
+    const finish = async (index: number, taskId: string, sessionId: string) => {
+      runner.runs[index].finish({ sessionId });
+      const result = await scheduler.waitForTasks([taskId], { timeoutMs: 2000 });
+      assert.equal(result.tasks[0]?.status, 'done');
+      await new Promise<void>(resolve => setImmediate(resolve));
+    };
+    return { store, runner, scheduler, repoB, draft, dispatch, finish };
+  }
+
+  it('defaults to disabled and starts a fresh session for each new task', async (t) => {
+    const { store, dispatch, runner, finish } = setup(t, false);
+    assert.equal(store.getSettings().conversationSessionReuse, false);
+    assert.equal(store.getSettings().conversationSessionIdleMinutes, 60);
+    const first = await dispatch();
+    await finish(0, first.task.id, 'default-first');
+    const second = await dispatch();
+    assert.equal(second.status, 'started');
+    assert.equal(second.resumedSessionId, null);
+    assert.equal(runner.runs[1].options.resumeSessionId, undefined);
+    await finish(1, second.task.id, 'default-second');
+  });
+
+  it('resumes the matching session for new tasks and prefers the reworked task’s own session', async (t) => {
+    const { scheduler, draft, dispatch, runner, finish } = setup(t);
+    const first = await dispatch({ conversationId: ' agy-conversation ' });
+    await finish(0, first.task.id, 'original-session');
+    const second = await dispatch();
+    assert.equal(second.status, 'started');
+    assert.equal(second.resumedSessionId, 'original-session');
+    assert.match(second.message, /续跑会话 original-session/);
+    const run = second.task.events.at(-1);
+    assert.equal(run?.launch?.resumed, true);
+    assert.equal(run?.text, '[resume] 续跑同对话 Codex 会话: original-session');
+    assert.equal(runner.runs[1].options.resumeSessionId, 'original-session');
+    await finish(1, second.task.id, 'original-session');
+
+    const fresh = await dispatch({ resumeSession: false });
+    await finish(2, fresh.task.id, 'separate-session');
+    const rework = await dispatch({ taskId: first.task.id });
+    assert.equal(rework.resumedSessionId, 'original-session');
+    assert.match(rework.task.events.at(-1)?.text ?? '', /续跑已有 Codex 会话/);
+    await finish(3, rework.task.id, 'original-session');
+
+    const approvedDraft = await scheduler.pushDraft(draft);
+    assert.ok(scheduler.dispatchTask(approvedDraft.id).resumedSessionId);
+    await finish(4, approvedDraft.id, 'approved-session');
+    assert.equal(scheduler.dispatchTask(approvedDraft.id).resumedSessionId, null);
+    await finish(5, approvedDraft.id, 'manual-fresh-session');
+  });
+
+  it('queues a same-context task and resolves the latest session when the predecessor finishes', async (t) => {
+    const { store, dispatch, runner, scheduler, finish } = setup(t);
+    const seed = await dispatch();
+    await finish(0, seed.task.id, 'old-session');
+    seed.task.finishedAt = new Date(Date.now() - 60_000).toISOString();
+    store.upsertTask(seed.task);
+
+    const first = await dispatch({ title: 'Predecessor', prompt: 'Continue work' });
+    assert.equal(runner.runs[1].options.resumeSessionId, 'old-session');
+    const second = await dispatch({ title: 'Successor' });
+    assert.equal(second.status, 'queued');
+    assert.equal(second.resumedSessionId, 'old-session');
+    assert.match(second.message, /等待「Predecessor」.*当前预计续跑会话 old-session，启动时重新确认/);
+    assert.equal(runner.runs.length, 2);
+
+    scheduler.saveSettings({ overflowPolicy: 'block' });
+    const blocked = await dispatch();
+    assert.equal(blocked.status, 'blocked');
+    assert.match(blocked.message, /同对话会话复用串行保护/);
+
+    runner.runs[1].finish({ success: false, exitCode: 1, errorMessage: 'session not found' });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(runner.runs[2].options.resumeSessionId, undefined);
+    assert.equal(runner.runs[2].options.prompt, 'Continue work');
+    await finish(2, first.task.id, 'recovered-session');
+    assert.equal(runner.runs[3].options.resumeSessionId, 'recovered-session');
+    assert.match(second.task.events.at(-1)?.text ?? '', /续跑同对话 Codex 会话: recovered-session/);
+    await finish(3, second.task.id, 'recovered-session');
+  });
+
+  it('isolates directories, roles, permissions, models, conversations and ephemeral tasks', async (t) => {
+    const cases = [
+      ['directory', (repoB: string) => ({ cwd: repoB })],
+      ['role', () => ({ cliRole: 'review' as const })],
+      ['sandbox', () => ({ sandbox: 'workspace-write' as const })],
+      ['model', () => ({ model: 'another-model' })],
+      ['conversation', () => ({ conversationId: 'another-conversation' })],
+      ['ephemeral', () => ({ ephemeral: true })],
+    ] as const;
+    for (const [label, overrides] of cases) {
+      await t.test(label, async (subtest) => {
+        const { repoB, dispatch, runner, finish } = setup(subtest);
+        const seed = await dispatch();
+        await finish(0, seed.task.id, 'baseline-session');
+        const working = await dispatch();
+        const independent = await dispatch(overrides(repoB));
+        assert.equal(independent.status, 'started');
+        assert.equal(runner.runs[2].options.resumeSessionId, undefined);
+        await finish(1, working.task.id, 'baseline-session');
+        const follower = await dispatch();
+        assert.equal(follower.status, 'started');
+        assert.equal(runner.runs[3].options.resumeSessionId, 'baseline-session');
+        await finish(2, independent.task.id, 'independent-session');
+        await finish(3, follower.task.id, 'baseline-session');
+      });
+    }
+  });
+
+  it('keeps anonymous and manual conversation IDs out of both reuse and its queue', async (t) => {
+    for (const conversationId of ['autonomous', 'manual', '   ']) {
+      await t.test(JSON.stringify(conversationId), async (subtest) => {
+        const { dispatch, runner, finish } = setup(subtest);
+        const first = await dispatch({ conversationId });
+        const second = await dispatch({ conversationId });
+        assert.equal(second.status, 'started');
+        await finish(0, first.task.id, 'anonymous-first');
+        await finish(1, second.task.id, 'anonymous-second');
+        const third = await dispatch({ conversationId });
+        assert.equal(third.status, 'started');
+        assert.equal(runner.runs[2].options.resumeSessionId, undefined);
+        await finish(2, third.task.id, 'anonymous-third');
+      });
+    }
+  });
+
+  it('starts fresh after the idle threshold and can reuse old sessions with an unlimited threshold', async (t) => {
+    const { store, dispatch, runner, scheduler, finish } = setup(t);
+    scheduler.saveSettings({ conversationSessionIdleMinutes: 15 });
+    const first = await dispatch();
+    await finish(0, first.task.id, 'aged-session');
+    first.task.finishedAt = new Date(Date.now() - 16 * 60_000).toISOString();
+    store.upsertTask(first.task);
+
+    const expired = await dispatch();
+    assert.equal(expired.resumedSessionId, null);
+    assert.equal(runner.runs[1].options.resumeSessionId, undefined);
+    scheduler.cancelTask(expired.task.id);
+    await scheduler.waitForTasks([expired.task.id], { timeoutMs: 2000 });
+
+    scheduler.saveSettings({ conversationSessionIdleMinutes: 0 });
+    const unlimited = await dispatch();
+    assert.equal(unlimited.resumedSessionId, 'aged-session');
+    assert.equal(runner.runs[2].options.resumeSessionId, 'aged-session');
+    await finish(2, unlimited.task.id, 'aged-session');
+  });
+
+  it('starts a fresh session on explicit opt-out, bypasses the reuse lock, and rebinds follow-up tasks', async (t) => {
+    const { store, dispatch, runner, finish } = setup(t);
+    const first = await dispatch();
+    const fresh = await dispatch({ resumeSession: false });
+    assert.equal(fresh.status, 'started');
+    assert.equal(fresh.resumedSessionId, null);
+    assert.equal(runner.runs[1].options.resumeSessionId, undefined);
+    await finish(0, first.task.id, 'original-session');
+    first.task.finishedAt = new Date(Date.now() - 60_000).toISOString();
+    store.upsertTask(first.task);
+    await finish(1, fresh.task.id, 'opt-out-session');
+    const next = await dispatch();
+    assert.equal(next.resumedSessionId, 'opt-out-session');
+    assert.equal(runner.runs[2].options.resumeSessionId, 'opt-out-session');
+    await finish(2, next.task.id, 'opt-out-session');
+  });
+
+  it('loads legacy defaults and persists normalized settings across store reloads', (t) => {
+    const { dataDir } = makeTempDirs();
+    t.after(() => fs.rmSync(path.dirname(dataDir), { recursive: true, force: true }));
+    const settingsPath = path.join(dataDir, 'settings.json');
+    fs.writeFileSync(settingsPath, JSON.stringify({ maxConcurrent: 2 }), 'utf8');
+    const store = new BridgeStore(dataDir);
+    assert.equal(store.getSettings().maxConcurrent, 2);
+    assert.equal(store.getSettings().conversationSessionReuse, false);
+    assert.equal(store.getSettings().conversationSessionIdleMinutes, 60);
+
+    store.saveSettings({ conversationSessionReuse: true, conversationSessionIdleMinutes: 30.6 });
+    const reloaded = new BridgeStore(dataDir);
+    assert.equal(reloaded.getSettings().conversationSessionReuse, true);
+    assert.equal(reloaded.getSettings().conversationSessionIdleMinutes, 31);
+    assert.equal(reloaded.saveSettings({ conversationSessionIdleMinutes: 5000 }).conversationSessionIdleMinutes, 1440);
+    assert.equal(reloaded.saveSettings({ conversationSessionIdleMinutes: -1 }).conversationSessionIdleMinutes, 0);
+    fs.writeFileSync(settingsPath, JSON.stringify({ conversationSessionReuse: 'true', conversationSessionIdleMinutes: 1500.5 }), 'utf8');
+    const normalized = new BridgeStore(dataDir).getSettings();
+    assert.equal(normalized.conversationSessionReuse, false);
+    assert.equal(normalized.conversationSessionIdleMinutes, 1440);
   });
 });
 
@@ -781,7 +985,7 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
       assert.ok(runner.runs[index], 'expected runner invocation ' + index);
       return runner.runs[index];
     };
-    scheduler.saveSettings({ worktreeMode: true, maxConcurrent: 2 });
+    scheduler.saveSettings({ worktreeMode: true, maxConcurrent: 2, conversationSessionReuse: true });
     const draft = { title: 'Edit', prompt: 'Edit result', cwd: repoA, sandbox: 'workspace-write' as const,
       conversationId: 'worktrees', conversationTitle: 'Integration' };
     const a = await scheduler.pushDraft(draft);
@@ -792,6 +996,8 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     const runFor = (id: string) => runner.runs.find(r => r.options.cwd === scheduler.getTask(id)?.worktree?.cwd)!;
     const first = runFor(a.id);
     const second = runFor(b.id);
+    assert.equal(first.options.resumeSessionId, undefined);
+    assert.equal(second.options.resumeSessionId, undefined);
     assert.notEqual(first.options.cwd, second.options.cwd);
     fs.writeFileSync(path.join(first.options.cwd, 'result'), 'first');
     fs.writeFileSync(path.join(second.options.cwd, 'result'), 'second');

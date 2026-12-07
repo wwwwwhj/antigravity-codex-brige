@@ -1,6 +1,11 @@
 import MarkdownIt from 'markdown-it';
 import type { SessionEntry } from '../shared/types.ts';
-import { hasResumableSession } from '../shared/task-guards.ts';
+import {
+  conversationSessionQueueReason,
+  getEffectiveRole,
+  hasResumableSession,
+  isReusableConversationId,
+} from '../shared/task-guards.ts';
 import {
   App,
   applyDocumentTheme,
@@ -31,6 +36,7 @@ import {
   isWindowExpired,
 } from '../shared/rate-limit.ts';
 import {
+  DEFAULT_SETTINGS,
   MODEL_PRESETS,
   REASONING_EFFORT_OPTIONS,
   normalizeReasoningEffort,
@@ -634,7 +640,7 @@ function openInspector(tab: 'diff' | 'templates' | 'settings', toggleIfSame = fa
 }
 
 // ==================== CLIENT-SIDE GUARD PREVIEW ====================
-function computeGuard(task: BridgeTask): { blocked: boolean; canQueue: boolean; reason: string } {
+function computeGuard(task: BridgeTask, useConversationSession = true): { blocked: boolean; canQueue: boolean; reason: string } {
   const snap = uiState.snapshot;
   if (!snap) return { blocked: false, canQueue: false, reason: '' };
   const { settings, hourlyCounter, tasks } = snap;
@@ -654,12 +660,32 @@ function computeGuard(task: BridgeTask): { blocked: boolean; canQueue: boolean; 
     };
   }
   const working = tasks.filter((t) => t.status === 'working');
+  const isolate = task.status === 'queued'
+    ? task.isolatedRun
+    : task.worktree || (settings.worktreeMode && task.sandbox === 'workspace-write');
+  if (settings.conversationSessionReuse && useConversationSession && !task.ephemeral &&
+      !isolate && isReusableConversationId(task.conversationId)) {
+    const cwdKey = (cwd: string) => /^[a-z]:[\\/]|^\\\\/i.test(cwd) ? cwd.toLowerCase() : cwd;
+    const conflict = working.find((w) =>
+      w.id !== task.id && !w.ephemeral && !w.isolatedRun &&
+      w.conversationId.trim() === task.conversationId.trim() && cwdKey(w.cwd) === cwdKey(task.cwd) &&
+      w.sandbox === task.sandbox && getEffectiveRole(w) === getEffectiveRole(task) &&
+      (w.model || '') === (task.model || ''),
+    );
+    if (conflict) {
+      return {
+        blocked: true,
+        canQueue: settings.overflowPolicy === 'queue',
+        reason: conversationSessionQueueReason(conflict.title),
+      };
+    }
+  }
   if (settings.workspaceWriteLock && (task.sandbox === 'workspace-write' || Boolean(task.verifyCommand))) {
     const conflict = working.find(
       (w) =>
         w.id !== task.id &&
         (w.sandbox === 'workspace-write' || Boolean(w.verifyCommand)) &&
-        !((task.worktree || (settings.worktreeMode && task.sandbox === 'workspace-write')) && w.isolatedRun) &&
+        !(isolate && w.isolatedRun) &&
         w.cwd.toLowerCase() === task.cwd.toLowerCase(),
     );
     if (conflict) {
@@ -1245,19 +1271,21 @@ function renderComposer(): void {
     ta.dataset.taskId = task.id;
     ta.value = desired;
   }
-  ta.placeholder = '填写完整任务指令；每次派发都启动新的 Codex 会话。';
+  ta.placeholder = '填写完整任务指令。';
 
   const modelFlag = curModel ? ` -m ${curModel}` : '';
   const effortFlag = curEffort ? ` -c model_reasoning_effort=${curEffort}` : '';
   document.getElementById('composer-cli-hint')!.textContent =
     `codex exec --sandbox ${task.sandbox}${modelFlag}${effortFlag}${task.ephemeral ? ' --ephemeral' : ''} -C ${task.cwd}`;
 
-  const guard = computeGuard(task);
+  const guard = computeGuard(task, !task.startedAt);
   const guardEl = document.getElementById('composer-guard')!;
   const btn = document.getElementById('btn-primary-action') as HTMLButtonElement;
   const continueBtn = document.getElementById('btn-continue') as HTMLButtonElement;
   continueBtn.classList.toggle('hidden', locked || editing || !hasResumableSession(task));
-  continueBtn.disabled = guard.blocked && !guard.canQueue;
+  const continueGuard = continueBtn.classList.contains('hidden') ? guard : computeGuard(task);
+  continueBtn.disabled = continueGuard.blocked && !continueGuard.canQueue;
+  continueBtn.title = continueGuard.reason;
   const handoffBtn = document.getElementById('btn-handoff')!;
   const copyReviewBtn = document.getElementById('btn-copy-review')!;
   handoffBtn.classList.toggle('hidden', task.status !== 'done' || !uiState.canSendMessage);
@@ -1471,6 +1499,10 @@ function renderInspector(): void {
       `<button class="switch-btn" role="switch" aria-label="${label}" aria-checked="${checked}" data-${action}="1"></button>`;
     const loopMode = s.delegationLoopMode ?? 'strict';
     const modelOptions = Array.isArray(s.modelOptions) ? s.modelOptions : MODEL_PRESETS;
+    const conversationIdleMinutes = Number.isInteger(s.conversationSessionIdleMinutes)
+      ? s.conversationSessionIdleMinutes
+      : DEFAULT_SETTINGS.conversationSessionIdleMinutes;
+    const conversationIdleOptions = [...new Set([0, 15, 30, 60, 120, conversationIdleMinutes])];
     formHtml = `
       <div class="settings-container">
         <section class="settings-group" aria-labelledby="settings-orchestration">
@@ -1495,6 +1527,18 @@ function renderInspector(): void {
             <div class="setting-row">
               <div><div class="setting-label">返工自动续跑原会话</div><div class="setting-hint">原会话不可用时启动新会话</div></div>
               ${switchButton('toggle-autoresume', '返工自动续跑原会话', s.autoResumeRework !== false)}
+            </div>
+            <div class="setting-row">
+              <div><div class="setting-label">同对话复用 Codex 会话</div><div class="setting-hint">默认关闭。开启后，同一 AGY 对话内同目录、同权限、同角色且同模型的新任务会自动串行排队并续跑同一 Codex 会话以提高缓存命中率；传 resume_session=false 可单次新开会话</div></div>
+              ${switchButton('toggle-conv-reuse', '同对话复用 Codex 会话', Boolean(s.conversationSessionReuse))}
+            </div>
+            <div class="setting-row">
+              <div><label class="setting-label" for="set-conv-idle-min">会话空闲换新阈值</label><div class="setting-hint">距上次任务完成超过该空闲时间后自动开启全新 Codex 会话，避免续跑已过热缓存期的长上下文</div></div>
+              <select id="set-conv-idle-min" class="select mono">
+                ${conversationIdleOptions.map((minutes) => `
+                  <option value="${minutes}" ${minutes === conversationIdleMinutes ? 'selected' : ''}>${minutes === 0 ? '不限' : `${minutes} 分钟`}</option>
+                `).join('')}
+              </select>
             </div>
           </div>
         </section>
@@ -2234,6 +2278,17 @@ function wireEvents(): void {
       if (res && res.snapshot?.settings.autoResumeRework !== nextResume) {
         showToast('后台 MCP 服务仍为旧版本，请在 MCP Servers 设置中重启 codex_bridge');
       }
+    } else if (target.dataset.toggleConvReuse) {
+      const nextReuse = !Boolean(curSettings.conversationSessionReuse);
+      const res = await callAppTool('app_save_settings', {
+        settings: { conversationSessionReuse: nextReuse },
+      });
+      if (!res) return;
+      if (res.snapshot?.settings.conversationSessionReuse !== nextReuse) {
+        showToast('后台 MCP 服务仍为旧版本，请在 MCP Servers 设置中重启 codex_bridge');
+      } else {
+        showToast(nextReuse ? '已开启同对话会话复用' : '已关闭同对话会话复用');
+      }
     } else if (target.dataset.toggleAutoverify) {
       await callAppTool('app_save_settings', {
         settings: { allowAutoVerify: !curSettings.allowAutoVerify },
@@ -2332,6 +2387,15 @@ function wireEvents(): void {
       await callAppTool('app_save_settings', {
         settings: { timeoutMinutes: Number(el.value) },
       });
+    } else if (el.id === 'set-conv-idle-min') {
+      const minutes = Number(el.value);
+      const res = await callAppTool('app_save_settings', {
+        settings: { conversationSessionIdleMinutes: minutes },
+      });
+      if (!res) return;
+      showToast(res.snapshot?.settings.conversationSessionIdleMinutes === minutes
+        ? '已保存会话空闲换新阈值'
+        : '后台 MCP 服务仍为旧版本，请在 MCP Servers 设置中重启 codex_bridge');
     } else if (el.id === 'set-hourly-cap') {
       await callAppTool('app_save_settings', {
         settings: { hourlyCap: Number(el.value) },

@@ -191,6 +191,8 @@ export interface BridgeSettings {
   defaultEphemeral: boolean;
   delegationLoopMode: DelegationLoopMode;
   autoResumeRework: boolean;
+  conversationSessionReuse: boolean;
+  conversationSessionIdleMinutes: number;
   modelOptions: string[];
   reviewDefaultModel: string;
   reviewDefaultReasoningEffort: ReasoningEffort;

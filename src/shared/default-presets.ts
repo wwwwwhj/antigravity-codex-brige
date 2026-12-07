@@ -67,6 +67,8 @@ export const DEFAULT_SETTINGS: BridgeSettings = {
   defaultEphemeral: false,
   delegationLoopMode: 'strict',
   autoResumeRework: true,
+  conversationSessionReuse: false,
+  conversationSessionIdleMinutes: 60,
   modelOptions: [...MODEL_PRESETS],
   reviewDefaultModel: '',
   reviewDefaultReasoningEffort: '',

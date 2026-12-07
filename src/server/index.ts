@@ -255,7 +255,7 @@ let scheduler!: BridgeScheduler;
 const server = new Server(
   {
     name: 'codex-bridge',
-    version: '0.5.0',
+    version: '0.6.0',
   },
   {
     capabilities: {
@@ -367,7 +367,7 @@ const TOOLS = [
         resume_session: {
           type: 'boolean',
           description:
-            'Optional: when re-dispatching an existing task_id for review fixes, resume its previous Codex session via `codex exec resume` (defaults to panel autoResumeRework preset when cwd/sandbox are unchanged and ephemeral is false). Set false to force a fresh session.',
+            'Optional: when re-dispatching an existing task_id for review fixes, resume its previous Codex session via `codex exec resume` (defaults to panel autoResumeRework preset when cwd/sandbox are unchanged and ephemeral is false). New tasks can reuse a session when conversationSessionReuse is enabled. Set false to force a fresh session and bypass the conversation reuse lock.',
         },
         wait_seconds: {
           type: 'number',
@@ -846,7 +846,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             text: [
               `已自动派发任务「${task.title}」(task_id=${task.id})`,
               `调度状态: ${dispatch.status} (${dispatch.message}) | 当前槽位: ${snap.runningCount}/${snap.settings.maxConcurrent} 运行中, ${snap.queuedCount} 排队中`,
-              `项目: ${task.project} (${task.branch}) | 规格: ${modelMeta}${dispatch.resumedSessionId ? ` | 续跑会话: ${dispatch.resumedSessionId}` : ''}${task.verifyCommand ? ` | 验收: ${task.verifyCommand}` : ''}`,
+              `项目: ${task.project} (${task.branch}) | 规格: ${modelMeta}${task.verifyCommand ? ` | 验收: ${task.verifyCommand}` : ''}`,
               task.desktopWake
                 ? 'nextAction=end_turn。完成本批派发后结束当前回合。Codex 执行和验收结束后，桌面会话将收到本轮审查通知。'
                 : `nextAction=wait。请使用 wait_codex_task(task_id="${task.id}") 等待完成。`,
@@ -1085,6 +1085,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         `- 可选模型列表: ${s.modelOptions.length ? s.modelOptions.join(', ') : '(空)'}`,
         `- 默认权限: ${s.defaultSandbox} | 默认 --ephemeral: ${s.defaultEphemeral} | 允许自动验收命令: ${s.allowAutoVerify}`,
         `- 委派闭环模式: ${s.delegationLoopMode} | 返工自动续跑原会话: ${s.autoResumeRework}`,
+          `- 同对话复用 Codex 会话: ${s.conversationSessionReuse ? (s.conversationSessionIdleMinutes > 0 ? `开启（空闲 ${s.conversationSessionIdleMinutes} 分钟换新）` : '开启（不限空闲时长）') : '关闭'}`,
         `- 并发槽位: ${snap.runningCount}/${s.maxConcurrent} 运行中, ${snap.queuedCount} 排队中 | 超限策略: ${s.overflowPolicy} | 同目录写锁: ${s.workspaceWriteLock}`,
         `- 单次超时上限: ${s.timeoutMinutes === 0 ? '不限' : `${s.timeoutMinutes} 分钟`} | 每小时软上限: ${snap.hourlyCounter.count}/${s.hourlyCap === 0 ? '不限' : s.hourlyCap}`,
         `- 自动扫描本机 Codex 额度: ${s.observeLocalQuota ? '开启' : '关闭'}`,

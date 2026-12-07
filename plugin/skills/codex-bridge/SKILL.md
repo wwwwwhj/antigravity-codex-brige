@@ -36,6 +36,7 @@ After every two completed tool calls, give the user a one- or two-sentence progr
    - Keep the `nextAction` for each dispatch. A desktop run returning `end_turn` will notify this conversation. Use `wait_codex_task(mode="any")` only for tasks returning `wait`.
 5. **Fast review-fix loop with automatic session resume**:
    - When re-dispatching an existing `task_id` after review (`dispatch_codex_task(task_id="<id>", prompt="...")`), Codex Bridge automatically uses `codex exec resume <session_id>` (when `autoResumeRework` is enabled, `cwd`/`sandbox` are unchanged, and `ephemeral` is false, falling back cleanly to fresh `codex exec` if resume fails).
+- When same-conversation reuse is enabled, new tasks with the same conversation, directory, sandbox, role, and model queue serially to reuse a warm session. Pass `resume_session: false` to start a fresh session when switching to an unrelated topic.
    - Because Codex keeps its prior session context, your rework prompt can be tight and surgical: cite exact file/symbol, defect or failing test output, required behavior, and re-verification command.
 6. **Account safety & zero credential access (Hard Red Line)**:
    - Pass the target project's absolute `cwd` and a short `conversation_title`. The desktop App supplies the conversation ID. Other clients can pass `conversation_id` for attribution.

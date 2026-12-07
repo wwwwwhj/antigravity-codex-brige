@@ -1,6 +1,6 @@
 # Antigravity Codex Bridge
 
-An **Antigravity MCP App Plugin**（v0.5.0）——用于将 **Antigravity** 与本地官方 **Codex CLI**（含 **Codex Desktop** 内置 CLI）安全桥接，实现**无人值守的长任务自主编排、审查与自动返工闭环**。
+An **Antigravity MCP App Plugin**（v0.6.0）——用于将 **Antigravity** 与本地官方 **Codex CLI**（含 **Codex Desktop** 内置 CLI）安全桥接，实现**无人值守的长任务自主编排、审查与自动返工闭环**。
 
 在启用 Codex Bridge 的会话中，职责被清晰隔离：
 - **Antigravity = 架构师、任务拆解者、代码审查者与验收门禁**
@@ -59,6 +59,8 @@ flowchart LR
 
 ### 6. 自动续跑原会话（Session Resume on Rework）
 - 在代码审查发现缺陷并向同一 `task_id` 派发返工时，若面板开启了 `autoResumeRework` 且 `cwd`、`sandbox` 未变更且非 `ephemeral` 模式，Bridge 会自动使用 `codex exec resume <session_id>` 延续原有 Codex 上下文，实现精准、低开销的局部修复；若续跑失败则自动回退至全新 `codex exec` 会话，工作区改动保留。
+- 在「设置 → 编排与闭环」开启「同对话复用 Codex 会话」（`conversationSessionReuse`，默认关闭）后，同一 AGY 对话中目录、沙箱权限、执行角色、模型均相同的新任务会复用最近完成的 Codex 会话。前一个同上下文任务仍在执行时，后续任务按并发溢出策略排队或阻止。排队任务在实际启动时选取最新会话。临时会话（`ephemeral`）、隔离工作树以及匿名或手动对话不参与复用。
+- 「会话空闲换新阈值」（`conversationSessionIdleMinutes`，默认 `60` 分钟，范围 `0..1440`）从上次任务完成时开始计时，达到阈值后下次任务会启动新会话。`0` 表示不限空闲时长。切换无关主题时可传 `resume_session: false` 单次开启新会话并跳过复用串行锁。该任务成功完成后，其会话也可供后续同上下文任务复用。
 
 ### 7. 响应式 MCP App 工作台界面
 - 基于 `@modelcontextprotocol/ext-apps` 构建，单文件自包含打包为 `dist/app.html`，兼容严格 CSP。

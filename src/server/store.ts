@@ -28,6 +28,12 @@ const TRANSIENT_LOCK_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
 const sleepSignal = new Int32Array(new SharedArrayBuffer(4));
 let atomicWriteSeq = 0;
 
+function normalizeConversationSessionIdleMinutes(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value)
+    ? Math.max(0, Math.min(1440, Math.round(value)))
+    : DEFAULT_SETTINGS.conversationSessionIdleMinutes;
+}
+
 function sleepSync(ms: number): void {
   if (ms <= 0) return;
   Atomics.wait(sleepSignal, 0, 0, ms);
@@ -172,6 +178,8 @@ export class BridgeStore {
         typeof loadedSettings.autoResumeRework === 'boolean'
           ? loadedSettings.autoResumeRework
           : DEFAULT_SETTINGS.autoResumeRework,
+      conversationSessionReuse: loadedSettings.conversationSessionReuse === true,
+      conversationSessionIdleMinutes: normalizeConversationSessionIdleMinutes(loadedSettings.conversationSessionIdleMinutes),
       modelOptions: normalizeModelOptions(loadedSettings.modelOptions),
       reviewDefaultModel: typeof (loadedSettings.reviewDefaultModel ?? loadedSettings.defaultModel) === 'string'
         ? (loadedSettings.reviewDefaultModel ?? loadedSettings.defaultModel ?? '').trim() : '',
@@ -404,6 +412,8 @@ export class BridgeStore {
       typeof next.autoResumeRework === 'boolean'
         ? next.autoResumeRework
         : DEFAULT_SETTINGS.autoResumeRework;
+    next.conversationSessionReuse = next.conversationSessionReuse === true;
+    next.conversationSessionIdleMinutes = normalizeConversationSessionIdleMinutes(next.conversationSessionIdleMinutes);
     next.modelOptions = normalizeModelOptions(next.modelOptions, this.settings.modelOptions);
     next.reviewDefaultModel = typeof next.reviewDefaultModel === 'string' ? next.reviewDefaultModel.trim() : '';
     next.reviewDefaultReasoningEffort = normalizeReasoningEffort(next.reviewDefaultReasoningEffort);
