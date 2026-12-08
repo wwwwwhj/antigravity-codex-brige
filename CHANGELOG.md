@@ -4,6 +4,25 @@
 
 **发版按 [AGENTS.md 的发版流程](AGENTS.md#发版流程) 执行。正式发版时，将对应版本的正文用作 GitHub Release 的中文说明。**
 
+## [0.8.1] - 2026-12-08
+
+### 新增功能
+
+- **对话内联任务卡片（MCP App）**。`get_codex_task` 新增内联任务卡片视图（`dist/task-card.html`）与 `app_get_task_card` 内部刷新接口，可在对话内直接查看单任务摘要、状态与按需加载的改动文件 diff，并同步纳入构建与插件安装校验。
+- **同对话复用上下文阈值换新**。新增 `conversationSessionContextLimitPercent`（默认 `80%`，范围 `0..100`，`0` 表示不限）：上一轮同对话任务上下文占用达到阈值后，下一个新任务自动开启全新 Codex 会话；开启独立工作树时仍复用同步到最新目标分支的干净工作树；同任务返工与「继续执行」不受影响。设置页、`list_codex_presets` 与使用指南同步更新。
+
+### 修复与优化
+
+- **工作树发布与清理 `stdout maxBuffer` 加固**。重构 `checkLocalFiles` 为基于 Git NUL 分隔变更记录的定向逐级文件系统检查，移除全仓 `git ls-files --others` 枚举，彻底解决包含大型 `node_modules` 等忽略目录时发布阶段触发 `stdout maxBuffer length exceeded` 的问题，并补齐空目录、符号链接/Junction 与大小写别名的碰撞保护。工作树清理、洁净检查与写操作统一改为流式排空输出；集成冲突清单上限 50 条并提示查看其余冲突。
+- **Diff 预览流式截断**。`LocalGitHelper.collectDiffs` 改为流式读取变更路径至前 40 条后即停，再按字面路径分批查询 `numstat`，避免超大改动清单触发 4 MiB 限制导致预览整页为空。
+- **精简新会话提示词输入**。移除 `CodexCliRunner` 启动新会话时隐式注入 `stdin` 的 `【执行进度】` 前缀，保持派发指令所见即所得。
+- **文档与护栏更新**。在 `README.md` 前置核心特性与本地官方 CLI 零凭证安全说明，并在 `LESSONS.md` 新增 Git 大输出与工作树本地路径保护经验。
+
+### 升级说明
+
+- 更新到 v0.8.1 后运行 `npm run install-plugin`，并在 Antigravity 的 **MCP Servers** 设置中重启或刷新 `codex-bridge_codex_bridge`。
+- 兼容旧版 `settings.json` 与历史任务记录；缺少 `conversationSessionContextLimitPercent` 字段时默认按 `80%` 生效，可在面板「设置 → 编排与闭环」中调整或设为「不限」。
+
 ## [0.8.0] - 2026-12-08
 
 ### 新增功能
