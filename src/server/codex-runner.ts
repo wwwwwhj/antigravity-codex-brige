@@ -560,6 +560,7 @@ export class CodexCliRunner implements AgentRunner {
     let stdioLeakReaped = false;
     let turnCompleted = false;
     let childPid: number | undefined;
+    let activeChild: ReturnType<typeof spawn> | undefined;
 
     const promise = new Promise<RunnerExecutionResult>((resolve) => {
       options.onLogLine?.(`spawn: ${path.basename(binary.path!)} ${args.join(' ')}`);
@@ -591,6 +592,7 @@ export class CodexCliRunner implements AgentRunner {
         return;
       }
 
+      activeChild = child;
       childPid = child.pid;
       const batchLauncher = process.platform === 'win32' && /\.(cmd|bat)$/i.test(binary.path!)
         ? path.basename(child.spawnfile).replace(/\.exe$/i, '').toLowerCase() : undefined;
@@ -740,7 +742,7 @@ export class CodexCliRunner implements AgentRunner {
               options.onLogLine?.(
                 `[watchdog] turn.completed 后超过 ${Math.round(postTurnGraceMs / 1000)}s 子进程未退出，正在回收进程树 (pid=${childPid ?? 'unknown'})`,
               );
-              terminateProcessTree(childPid, { force: true });
+              terminateProcessTree(child, { force: true });
               finalize(observedExitCode, observedExitSignal as NodeJS.Signals | null);
             }, postTurnGraceMs);
             postTurnTimer.unref();
@@ -774,7 +776,7 @@ export class CodexCliRunner implements AgentRunner {
               options.onLogLine?.(
                 `[timeout] 超过 ${Math.round(options.timeoutMs / 60000)} 分钟，正在中止进程树...`,
               );
-              terminateProcessTree(child.pid);
+              terminateProcessTree(child);
             }, options.timeoutMs)
           : null;
 
@@ -790,9 +792,10 @@ export class CodexCliRunner implements AgentRunner {
             if (settled) return;
             stdioLeakReaped = true;
             options.onLogLine?.(
-              `[watchdog] 主进程已退出 (code=${code ?? 'null'}) 但 stdio 未关闭，正在回收残留子进程树`,
+              `[watchdog] 主进程已退出 (code=${code ?? 'null'}) 但 stdio 未关闭，正在关闭 Bridge 的管道`,
             );
-            terminateProcessTree(childPid, { force: true });
+            child.stdout?.destroy();
+            child.stderr?.destroy();
             finalize(code, signal);
           }, exitCloseGraceMs);
           exitCloseTimer.unref();
@@ -825,7 +828,7 @@ export class CodexCliRunner implements AgentRunner {
       abort: (force = false) => {
         aborted = true;
         options.onLogLine?.('[abort] 收到中止请求，正在终止 Codex 进程树...');
-        terminateProcessTree(childPid, { force });
+        terminateProcessTree(activeChild, { force });
       },
     };
   }

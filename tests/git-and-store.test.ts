@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { it } from 'node:test';
-import { cleanupOrphanCodexPid, getProcessIdentity, getProcessIdentityAsync, LocalGitHelper } from '../src/server/git-utils.ts';
+import { cleanupOrphanCodexPid, getProcessIdentity, getProcessIdentityAsync, sameProcessIdentity, LocalGitHelper } from '../src/server/git-utils.ts';
 import { BridgeStore, writeJsonAtomic } from '../src/server/store.ts';
 
 for (const [scenario, expectedStartTime, name, alive, terminated, launcher] of [
@@ -38,6 +38,14 @@ for (const [scenario, expectedStartTime, name, alive, terminated, launcher] of [
     assert.deepEqual(calls, terminated ? [[pid, { force: true }]] : []);
   });
 }
+
+it('permits escalation only for the same live process identity', () => {
+  const original = { name: 'codex', startTime: '123' };
+  assert.equal(sameProcessIdentity(original, { ...original }), true);
+  assert.equal(sameProcessIdentity(original, { ...original, startTime: '456' }), false);
+  assert.equal(sameProcessIdentity(original, { ...original, name: 'other' }), false);
+  assert.equal(sameProcessIdentity(original, null), false);
+});
 
 it('reads the same identity synchronously and asynchronously for the current process', async () => {
   const identity = getProcessIdentity(process.pid);

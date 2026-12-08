@@ -1,4 +1,4 @@
-import { execFile, execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { isUtf8 } from 'node:buffer';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -263,7 +263,7 @@ export class LocalGitHelper implements GitHelper {
 
       const onAbort = () => {
         aborted = true;
-        terminateProcessTree(child.pid);
+        terminateProcessTree(child);
       };
       signal?.addEventListener('abort', onAbort, { once: true });
 
@@ -271,7 +271,7 @@ export class LocalGitHelper implements GitHelper {
         timeoutMs > 0
           ? setTimeout(() => {
               timedOut = true;
-              terminateProcessTree(child.pid);
+              terminateProcessTree(child);
             }, timeoutMs)
           : null;
 
@@ -318,59 +318,51 @@ export function isPidAlive(pid: number): boolean {
 }
 
 export function terminateProcessTree(
-  pid: number | undefined,
+  target: number | ChildProcess | undefined,
   options: { graceMs?: number; force?: boolean } = {},
 ): void {
-  if (!pid || !Number.isInteger(pid) || pid <= 0) return;
-  const graceMs = options.graceMs ?? 3000;
-  const force = Boolean(options.force);
+  const child = typeof target === 'object' ? target : undefined;
+  const pid = typeof target === 'number' ? target : child?.pid;
+  if (!pid || !Number.isInteger(pid) || pid <= 0 || (child && (child.exitCode !== null || child.signalCode !== null))) return;
 
-  const killPosix = (sig: NodeJS.Signals) => {
-    try {
-      process.kill(-pid, sig);
-    } catch {
+  const send = (force: boolean) => {
+    if (process.platform === 'win32') {
+      const args = ['/pid', String(pid), '/T'];
+      if (force) args.push('/F');
+      const killer = spawn('taskkill', args, { windowsHide: true, stdio: 'ignore' });
+      killer.on('error', () => {});
+      killer.unref();
+    } else {
+      const signal = force ? 'SIGKILL' : 'SIGTERM';
       try {
-        process.kill(pid, sig);
+        process.kill(-pid, signal);
       } catch {
-        // already exited
+        try { process.kill(pid, signal); } catch { /* Already exited. */ }
       }
     }
   };
 
-  try {
-    if (process.platform === 'win32') {
-      const firstArgs = force ? ['/pid', String(pid), '/T', '/F'] : ['/pid', String(pid), '/T'];
-      spawn('taskkill', firstArgs, {
-        windowsHide: true,
-        stdio: 'ignore',
-      }).unref();
-      if (!force && graceMs > 0) {
-        const t = setTimeout(() => {
-          if (!isPidAlive(pid)) return;
-          try {
-            spawn('taskkill', ['/pid', String(pid), '/T', '/F'], {
-              windowsHide: true,
-              stdio: 'ignore',
-            }).unref();
-          } catch {
-            // ignore
-          }
-        }, graceMs);
-        t.unref();
-      }
-    } else {
-      killPosix(force ? 'SIGKILL' : 'SIGTERM');
-      if (!force && graceMs > 0) {
-        const t = setTimeout(() => {
-          if (!isPidAlive(pid)) return;
-          killPosix('SIGKILL');
-        }, graceMs);
-        t.unref();
-      }
-    }
-  } catch {
-    // ignore already-exited process
+  const graceMs = options.graceMs ?? 3000;
+  if (options.force || graceMs <= 0) {
+    send(Boolean(options.force));
+    return;
   }
+  const original = getProcessIdentity(pid);
+  send(false);
+  if (!original) return;
+  const timer = setTimeout(() => {
+    child?.removeListener('exit', cancel);
+    if (child && (child.exitCode !== null || child.signalCode !== null)) return;
+    const live = getProcessIdentity(pid);
+    if (sameProcessIdentity(original, live)) send(true);
+  }, graceMs);
+  const cancel = () => clearTimeout(timer);
+  child?.once('exit', cancel);
+  timer.unref();
+}
+
+export function sameProcessIdentity(original: ProcessIdentity, current: ProcessIdentity | null): boolean {
+  return current !== null && current.name === original.name && current.startTime === original.startTime;
 }
 
 export function killProcessTree(pid: number | undefined): void {

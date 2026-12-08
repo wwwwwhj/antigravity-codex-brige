@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 import { randomUUID } from 'node:crypto';
 
@@ -93,6 +94,26 @@ export async function integrateTaskWorktree(w: TaskWorktree): Promise<{ targetHe
   return { targetHead, conflicts: '' };
 }
 
+async function checkLocalFiles(root: string, from: string, to: string): Promise<void> {
+  // read-tree can overwrite ignored files. Include them when checking file/directory collisions.
+  const additions = await git(root, 'diff', '--no-renames', '--name-only', '--diff-filter=AT', '-z', from, to);
+  if (!additions) return;
+  const ignoreCase = (await git(root, 'config', '--bool', '--get', 'core.ignoreCase').catch(() => 'false')) === 'true';
+  const paths = (output: string) => (ignoreCase ? output.toLowerCase() : output).split('\0').filter(Boolean);
+  const destinations = new Set(paths(additions));
+  const ancestors = (file: string) => {
+    const result: string[] = [];
+    for (let pos = file.indexOf('/'); pos >= 0; pos = file.indexOf('/', pos + 1)) result.push(file.slice(0, pos));
+    return result;
+  };
+  const directories = new Set([...destinations].flatMap(ancestors));
+  for (const local of paths(await git(root, 'ls-files', '--others', '-z'))) {
+    if (destinations.has(local) || directories.has(local) || ancestors(local).some(dir => destinations.has(dir))) {
+      throw new Error(`本地文件与发布路径冲突：${local}`);
+    }
+  }
+}
+
 export async function publishTaskWorktree(w: TaskWorktree, targetHead: string, verifiedHead: string, signal: AbortSignal, onMergeStart: () => void): Promise<void> {
   await checkTaskWorktree(w);
   await checkTarget(w);
@@ -101,8 +122,66 @@ export async function publishTaskWorktree(w: TaskWorktree, targetHead: string, v
   await git(w.dir, 'merge-base', '--is-ancestor', targetHead, verifiedHead);
   signal.throwIfAborted();
   onMergeStart();
-  await git(w.root, 'merge', '--ff-only', '--no-overwrite-ignore', verifiedHead);
-  if (await git(w.root, 'rev-parse', 'HEAD') !== verifiedHead) throw new Error('目标分支已改变，已保留工作树。');
+  const index = path.resolve(w.root, await git(w.root, 'rev-parse', '--git-path', 'index'));
+  const indexLock = index + '.lock';
+  const scratch = index + '.bridge-' + randomUUID();
+  // git switch also takes index.lock. Keep it until both the checkout and ref are published.
+  writeFileSync(indexLock, '', { flag: 'wx' });
+  try {
+    if (existsSync(index)) copyFileSync(index, scratch);
+    const updateCheckout = (from: string, to: string) => run('git', ['read-tree', '-u', '-m', from, to], {
+      cwd: w.root, env: { ...process.env, GIT_INDEX_FILE: scratch }, windowsHide: true, timeout: 60_000,
+    });
+    const transaction = run('git', ['update-ref', '-m', 'Codex task fast-forward', '--stdin'], {
+      cwd: w.root, windowsHide: true, encoding: 'utf8', timeout: 120_000,
+    });
+    const { stdin, stdout } = transaction.child;
+    // Git may reject prepare (including a changed old OID) before reading another command.
+    stdin!.on('error', () => {});
+    void transaction.catch(() => {});
+    const replies = createInterface({ input: stdout! });
+    const lines = replies[Symbol.asyncIterator]();
+    try {
+      stdin!.write(`start\nupdate HEAD ${verifiedHead} ${targetHead}\nprepare\n`);
+      for (const expected of ['start: ok', 'prepare: ok']) {
+        if ((await lines.next()).value !== expected) throw new Error('Git 无法锁定发布目标。');
+      }
+      // Prepared update HEAD holds both HEAD and its referent; check the branch under those locks.
+      await checkTarget(w);
+      await checkLocalFiles(w.root, targetHead, verifiedHead);
+      await git(w.root, 'update-ref', 'ORIG_HEAD', targetHead);
+      await updateCheckout(targetHead, verifiedHead);
+      try {
+        renameSync(scratch, index);
+      } catch (err) {
+        await updateCheckout(verifiedHead, targetHead);
+        throw err;
+      }
+      try {
+        stdin!.end('commit\n');
+        await transaction;
+      } catch (err) {
+        if (await git(w.root, 'rev-parse', 'refs/heads/' + w.target) !== verifiedHead) {
+          copyFileSync(index, scratch);
+          await updateCheckout(verifiedHead, targetHead);
+          renameSync(scratch, index);
+          throw err;
+        }
+      }
+    } finally {
+      stdin!.end();
+      replies.close();
+      await transaction.catch(() => {});
+    }
+  } finally {
+    rmSync(indexLock, { force: true });
+    rmSync(scratch, { force: true });
+  }
+  if (await git(w.root, 'rev-parse', 'refs/heads/' + w.target) !== verifiedHead) throw new Error('目标分支已改变，已保留工作树。');
+  if (targetHead !== verifiedHead) {
+    // As with git merge, a post-merge hook cannot veto an already completed fast-forward.
+    await git(w.root, 'hook', 'run', '--ignore-missing', 'post-merge', '--', '0').catch(() => {});
+  }
 }
 
 export async function cleanupTaskWorktree(w: TaskWorktree): Promise<void> {
