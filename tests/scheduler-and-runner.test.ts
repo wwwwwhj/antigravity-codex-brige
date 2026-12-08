@@ -1340,7 +1340,12 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     git(repoA, 'config', 'user.email', 'test@example.com');
     git(repoA, 'config', 'commit.gpgsign', 'false');
     fs.writeFileSync(path.join(repoA, 'result'), 'base');
-    git(repoA, 'add', 'result');
+    fs.writeFileSync(path.join(repoA, 'package.json'), '{"name":"bridge-worktree-test"}');
+    fs.writeFileSync(path.join(repoA, '.gitignore'), 'node_modules/\n');
+    const sharedModule = path.join(repoA, 'node_modules', 'bridge-shared-dep');
+    fs.mkdirSync(sharedModule, { recursive: true });
+    fs.writeFileSync(path.join(sharedModule, 'index.js'), 'module.exports = "main checkout"');
+    git(repoA, 'add', 'result', 'package.json', '.gitignore');
     git(repoA, 'commit', '-qm', 'base');
     const runner = new ControllableRunner();
     const scheduler = new BridgeScheduler(new BridgeStore(dataDir), runner, new LocalGitHelper());
@@ -1364,6 +1369,8 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     assert.equal(first.options.resumeSessionId, undefined);
     assert.equal(second.options.resumeSessionId, undefined);
     assert.notEqual(first.options.cwd, second.options.cwd);
+    assert.match(first.options.prompt, /使用项目已安装的依赖/);
+    assert.equal(fs.existsSync(path.join(first.options.cwd, 'node_modules')), false);
     fs.writeFileSync(path.join(first.options.cwd, 'result'), 'first');
     fs.writeFileSync(path.join(second.options.cwd, 'result'), 'second');
     first.finish({ sessionId: null });
@@ -1422,10 +1429,10 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     assert.equal(c.verifyResult?.passed, false);
     assert.ok(fs.existsSync(failed.options.cwd));
     assert.equal(fs.readFileSync(path.join(repoA, 'result'), 'utf8'), 'both');
-    const d = await scheduler.pushDraft(draft);
-    scheduler.dispatchTask(d.id);
+    const sharedVerify = `"${process.execPath}" -e "if (require('bridge-shared-dep') !== 'main checkout' || require('node:fs').existsSync('node_modules')) process.exit(1)"`;
+    const d = await scheduler.pushDraft({ ...draft, verifyCommand: sharedVerify });
+    scheduler.dispatchTask(d.id, { approvedCommand: sharedVerify, approvedCwd: repoA });
     const last = await waitForRun(4);
-    // A project created by the task needs no offline install when verification is disabled.
     fs.writeFileSync(path.join(last.options.cwd, 'package.json'), '{}');
     const hooks = path.join(repoA, '.git', 'hooks');
     git(repoA, 'config', 'core.hooksPath', hooks);
@@ -1453,6 +1460,7 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     await shutdown;
     assert.equal(new BridgeStore(dataDir).getTask(d.id)?.status, 'done');
     assert.equal(d.status, 'done', d.errorMessage ?? '');
+    assert.equal(d.verifyResult?.passed, true);
     assert.equal(git(repoA, 'show', 'HEAD:package.json'), '{}');
   });
 

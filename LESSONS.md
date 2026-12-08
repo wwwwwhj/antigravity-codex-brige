@@ -35,12 +35,12 @@
 - **规则**：`writeJsonAtomic` 先在同目录写 UTF-8 临时文件，对上述重命名错误做有限退避。耗尽后清理临时文件并抛出错误，保留原目标文件。见 [store.ts](src/server/store.ts)。
 - **回归检查**：注入短时锁和持续锁，检查退避、成功替换以及耗尽后的临时文件清理和原数据保留。见 [git-and-store.test.ts](tests/git-and-store.test.ts)。
 
-## 6. 重叠路径的写锁与工作树离线准备
+## 6. 重叠路径的写锁与工作树依赖
 
-- **症状**：父子目录、嵌套仓库或子模块并发写入同一目录范围。独立工作树也可能因缺少依赖而无法执行或验收。
-- **根因**：单凭 cwd 或分支名称无法识别路径重叠。新建工作树不会继承原目录中未纳入版本控制的 `node_modules`。
-- **规则**：按解析后的工作区路径及目录边界判断重叠，独立 linked worktree 按各自的工作区路径判断。在任务工作树内用 `npm ci --offline --ignore-scripts` 从缓存准备支持的锁文件依赖，缓存缺失时报告错误。见 [scheduler.ts](src/server/scheduler.ts) 和 [task-worktree.ts](src/server/task-worktree.ts)。
-- **回归检查**：覆盖父子目录、嵌套 Git 仓库、子模块、独立工作树和同前缀兄弟目录。离线用例验证安装脚本不运行，缓存缺失时无 registry 请求。见 [scheduler-and-runner.test.ts](tests/scheduler-and-runner.test.ts) 和 [worktree-offline.test.ts](tests/worktree-offline.test.ts)。
+- **症状**：父子目录、嵌套仓库或子模块并发写入同一目录范围。自动准备依赖会给每个写任务增加重复安装，并可能因锁文件或缓存缺失而挡住任务。
+- **根因**：单凭 cwd 或分支名称无法识别路径重叠。工作树的用途是隔离源码修改，项目内工作树可通过 Node.js 的正常模块解析访问上级依赖。
+- **规则**：按解析后的工作区路径及目录边界判断重叠，独立 linked worktree 按各自的工作区路径判断。Bridge 派发和验收时不自动安装依赖，共享依赖目录只供任务使用。见 [scheduler.ts](src/server/scheduler.ts) 和 [task-worktree.ts](src/server/task-worktree.ts)。
+- **回归检查**：覆盖父子目录、嵌套 Git 仓库、子模块、独立工作树和同前缀兄弟目录。验证无锁文件的 Node.js 项目可并发派发，并用主工作区依赖通过验收。见 [scheduler-and-runner.test.ts](tests/scheduler-and-runner.test.ts)。
 
 ## 7. MCP App 排序、布局与 CSP
 

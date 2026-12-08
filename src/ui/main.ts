@@ -1843,7 +1843,7 @@ function renderInspector(): void {
               ${switchButton('toggle-wslock', '同目录写保护锁', s.workspaceWriteLock)}
             </div>
             <div class="setting-row">
-              <div><div class="setting-label">独立工作树</div><div class="setting-hint">写任务在项目的 .worktree 目录中执行，验收后合入本地目标分支。失败保留工作树；npm 仅离线安装并跳过安装脚本。</div></div>
+              <div><div class="setting-label">独立工作树</div><div class="setting-hint">写任务在项目的 .worktree 目录中执行，验收后合入本地目标分支。失败保留工作树，Bridge 不自动安装依赖。</div></div>
               ${switchButton('toggle-worktree', '独立工作树', s.worktreeMode)}
             </div>
             <div class="setting-row">

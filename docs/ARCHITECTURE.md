@@ -60,7 +60,7 @@ flowchart LR
 │   ├── server/
 │   │   ├── index.ts                # MCP Server 入口、工具注册与 App Resource 服务
 │   │   ├── scheduler.ts            # 并发调度、FIFO 队列、工作区写锁、验收与返工上限控制
-│   │   ├── task-worktree.ts        # 独立工作树、离线依赖准备、集成与清理
+│   │   ├── task-worktree.ts        # 独立工作树、集成与清理
 │   │   ├── codex-runner.ts         # CodexCliRunner（Binary 自动探测、JSONL 解析、进程树管理）
 │   │   ├── git-utils.ts            # 本地 git status / git diff 采集与宿主验收命令执行
 │   │   ├── store.ts                # ${PLUGIN_DATA} 原子 JSON 持久化与防损坏校验

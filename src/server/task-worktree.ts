@@ -63,35 +63,6 @@ export async function checkTaskWorktree(w: TaskWorktree): Promise<void> {
       await git(w.dir, 'symbolic-ref', '--short', 'HEAD') !== w.branch) throw new Error('任务工作树路径或分支已改变。');
 }
 
-export async function prepareDependencies(w: TaskWorktree, signal: AbortSignal): Promise<void> {
-  let dir = path.resolve(w.cwd);
-  let hasPackage = false;
-  while (!existsSync(path.join(dir, 'package-lock.json'))) {
-    hasPackage ||= existsSync(path.join(dir, 'package.json'));
-    if (dir === w.dir || path.dirname(dir) === dir) {
-      if (hasPackage) throw new Error('自动离线安装需要 package-lock.json。');
-      return;
-    }
-    dir = path.dirname(dir);
-  }
-  const contents = readFileSync(path.join(dir, 'package-lock.json'));
-  const lock = JSON.parse(contents.toString('utf8'));
-  if (!lock.packages || Object.values(lock.packages).some(entry => {
-    const pkg = entry as { resolved?: string; link?: boolean };
-    return pkg.resolved && !pkg.link && !/^https?:\/\//i.test(pkg.resolved);
-  })) throw new Error('离线准备仅支持 npm v2/v3 锁文件和缓存的 registry 包。');
-  const win = process.platform === 'win32';
-  const npmCli = path.join(path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js');
-  const args = ['ci', '--offline', '--ignore-scripts', '--no-audit', '--no-fund', '--no-update-notifier'];
-  // Lifecycle scripts can start independent downloaders even when npm is offline.
-  await run(win ? process.execPath : 'npm', win ? [npmCli, ...args] : args, { cwd: dir, signal, windowsHide: true });
-  // Keep generated dependencies out of the task commit even in a repository without .gitignore.
-  const modules = path.join(dir, 'node_modules');
-  if (existsSync(modules) && !existsSync(path.join(modules, '.gitignore'))) {
-    writeFileSync(path.join(modules, '.gitignore'), '*\n', { flag: 'wx' });
-  }
-}
-
 export async function integrateTaskWorktree(w: TaskWorktree): Promise<{ targetHead: string; conflicts: string }> {
   await checkTaskWorktree(w);
   await checkTarget(w);

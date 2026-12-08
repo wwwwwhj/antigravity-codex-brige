@@ -32,7 +32,7 @@ import {
   isReusableConversationId,
 } from '../shared/task-guards.ts';
 import type { AgentRunner, RunningHandle } from './codex-runner.ts';
-import { cleanupTaskWorktree, checkTaskWorktree, createTaskWorktree, integrateTaskWorktree, prepareDependencies, publishTaskWorktree, taskHead } from './task-worktree.ts';
+import { cleanupTaskWorktree, checkTaskWorktree, createTaskWorktree, integrateTaskWorktree, publishTaskWorktree, taskHead } from './task-worktree.ts';
 import { canonicalizeCwd, getProcessIdentityAsync, isPidAlive, type GitHelper } from './git-utils.ts';
 import { createIdleProcessState, type BridgeStore } from './store.ts';
 import { desktopDelivery, signalDesktopResult } from './desktop-wake.ts';
@@ -1267,7 +1267,9 @@ export class BridgeScheduler {
       let observedSessionId = targetResumeId;
       const spawned = this.runner.run({
         cwd: executionCwd,
-        prompt: runPrompt,
+        prompt: isolated
+          ? `使用项目已安装的依赖，保持共享依赖目录不变。仅在任务明确要求时安装、更新或下载依赖。缺少依赖时报告具体缺项。\n\n${runPrompt}`
+          : runPrompt,
         sandbox: task.sandbox,
         model: task.model || undefined,
         reasoningEffort: task.reasoningEffort || undefined,
@@ -1376,8 +1378,6 @@ export class BridgeScheduler {
         await checkTaskWorktree(w);
         setupAbort.signal.throwIfAborted();
         executionCwd = w.cwd;
-        await prepareDependencies(w, setupAbort.signal);
-        setupAbort.signal.throwIfAborted();
         handle = spawnRunner(retained ? resumeSessionId : undefined);
         runnerHandle = handle;
       }
@@ -1573,7 +1573,6 @@ export class BridgeScheduler {
               const targetHead = integration.targetHead;
               const verifiedHead = await taskHead(w.dir);
               current.files = await this.git.collectDiffs(executionCwd, targetHead);
-              if (current.verifyCommand) await prepareDependencies(w, setupAbort.signal);
               setupAbort.signal.throwIfAborted();
               await verify();
               if (cancelRequested || this.shuttingDown) break;
