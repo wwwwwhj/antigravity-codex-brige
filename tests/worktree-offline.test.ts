@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
-import { mkdirSync, readFileSync, mkdtempSync, writeFileSync, existsSync, rmSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, mkdtempSync, writeFileSync, existsSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
@@ -51,6 +51,8 @@ it('rejects a branch switch at publication and preserves untracked or ignored ta
   git('commit', '--allow-empty', '-qm', 'base');
   git('branch', 'other');
   const w = await createTaskWorktree(root);
+  assert.equal(path.dirname(w.dir), path.join(root, '.worktree'));
+  assert.equal(git('status', '--porcelain'), '');
   writeFileSync(path.join(w.dir, 'result'), 'verified');
   const { targetHead } = await integrateTaskWorktree(w);
   const verified = await taskHead(w.dir);
@@ -60,7 +62,7 @@ it('rejects a branch switch at publication and preserves untracked or ignored ta
   assert.equal(git('rev-parse', 'main'), targetHead);
   assert.equal(existsSync(path.join(root, 'result')), false);
   git('switch', 'main');
-  writeFileSync(path.join(root, '.git', 'info', 'exclude'), 'result\n');
+  appendFileSync(path.join(root, '.git', 'info', 'exclude'), 'result\n');
   await assert.rejects(publish(() => writeFileSync(path.join(root, 'result'), 'mine')));
   assert.equal(readFileSync(path.join(root, 'result'), 'utf8'), 'mine');
   assert.equal(git('rev-parse', 'main'), targetHead);

@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { copyFileSync, existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
@@ -8,6 +8,7 @@ import { randomUUID } from 'node:crypto';
 import type { TaskWorktree } from '../shared/types.ts';
 
 const run = promisify(execFile);
+const WORKTREE_EXCLUDE = '/.worktree/bridge-*/';
 
 async function git(cwd: string, ...args: string[]): Promise<string> {
   const { stdout } = await run('git', args, {
@@ -30,13 +31,29 @@ async function checkTarget(w: TaskWorktree): Promise<void> {
 export async function createTaskWorktree(cwd: string): Promise<TaskWorktree> {
   const root = path.resolve(await git(cwd, 'rev-parse', '--show-toplevel'));
   const id = randomUUID();
-  const dir = path.join(path.dirname(root), path.basename(root) + '-bridge-' + id);
+  const parent = path.join(root, '.worktree');
+  const dir = path.join(parent, 'bridge-' + id);
   const w = {
     root, dir, branch: 'codex/bridge-' + id,
     target: await git(root, 'symbolic-ref', '--short', 'HEAD'),
     cwd: path.join(dir, await git(cwd, 'rev-parse', '--show-prefix')),
   };
   await checkTarget(w);
+  const parentStat = lstatSync(parent, { throwIfNoEntry: false });
+  if (parentStat && !parentStat.isDirectory()) throw new Error('项目的 .worktree 必须是普通目录。');
+
+  // A nested worktree must stay out of the target checkout's status without editing tracked files.
+  const exclude = await git(root, 'rev-parse', '--path-format=absolute', '--git-path', 'info/exclude');
+  mkdirSync(path.dirname(exclude), { recursive: true });
+  if (!existsSync(exclude) || !readFileSync(exclude, 'utf8').split(/\r?\n/).includes(WORKTREE_EXCLUDE)) {
+    appendFileSync(exclude, `\n${WORKTREE_EXCLUDE}\n`, 'utf8');
+  }
+  try {
+    await git(root, 'check-ignore', '-q', '--', `.worktree/${path.basename(dir)}/`);
+  } catch (err) {
+    if ((err as { code?: number }).code !== 1) throw err;
+    throw new Error('Git 未忽略任务工作树目录，请检查 .worktree 下的忽略规则。');
+  }
   await git(root, 'worktree', 'add', '-b', w.branch, dir, 'refs/heads/' + w.target);
   return w;
 }
