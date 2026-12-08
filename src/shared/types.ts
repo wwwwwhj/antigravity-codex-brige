@@ -236,6 +236,7 @@ export interface BridgeSettings {
   autoResumeRework: boolean;
   conversationSessionReuse: boolean;
   conversationSessionIdleMinutes: number;
+  conversationSessionContextLimitPercent: number;
   modelOptions: string[];
   reviewDefaultModel: string;
   reviewDefaultReasoningEffort: ReasoningEffort;

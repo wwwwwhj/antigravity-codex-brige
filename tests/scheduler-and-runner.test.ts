@@ -28,7 +28,7 @@ import type {
 import { canonicalizeCwd, getProcessIdentityAsync, LocalGitHelper, type GitHelper, type ProcessIdentity } from '../src/server/git-utils.ts';
 import { BridgeScheduler, shouldFallbackAfterResumeFailure, type AutonomousDispatchInput } from '../src/server/scheduler.ts';
 import { BridgeStore } from '../src/server/store.ts';
-import type { CodexBinaryInfo, VerifyResult } from '../src/shared/types.ts';
+import type { BridgeTask, CodexBinaryInfo, VerifyResult } from '../src/shared/types.ts';
 import { aggregateTaskUsage } from '../src/shared/usage.ts';
 
 class FakeGitHelper implements GitHelper {
@@ -151,6 +151,19 @@ async function waitForRun(runner: ControllableRunner, index: number) {
   while (!runner.runs[index] && Date.now() < end) await new Promise(resolve => setTimeout(resolve, 15));
   assert.ok(runner.runs[index], 'expected runner invocation ' + index);
   return runner.runs[index];
+}
+
+function latestRun(task: BridgeTask) {
+  const run = task.events.filter(event => event.kind === 'run').at(-1);
+  assert.ok(run);
+  return run;
+}
+
+function recordContextUsage(task: BridgeTask, contextTokens?: number, contextWindow?: number) {
+  latestRun(task).usage = {
+    source: 'rollout', inputTokens: 900, cachedInputTokens: 0, outputTokens: 10, totalTokens: 910,
+    contextTokens, contextWindow,
+  };
 }
 
 function conversationWorktreeSetup(t: TestContext) {
@@ -678,6 +691,69 @@ describe('Conversation session reuse', () => {
     assert.equal(unlimited.resumedSessionId, 'aged-session');
     assert.equal(runner.runs[2].options.resumeSessionId, 'aged-session');
     await finish(2, unlimited.task.id, 'aged-session');
+  });
+
+  it('starts fresh at the context threshold without falling back to an older task in the same session', async (t) => {
+    const { store, dispatch, runner, finish } = setup(t);
+    const a = await dispatch({ title: 'Task A' });
+    await finish(0, a.task.id, 'context-session');
+    recordContextUsage(a.task, 300, 1000);
+    a.task.finishedAt = new Date(Date.now() - 60_000).toISOString();
+    store.upsertTask(a.task);
+
+    const b = await dispatch({ title: 'Task B' });
+    assert.equal(runner.runs[1].options.resumeSessionId, 'context-session');
+    await finish(1, b.task.id, 'context-session');
+    recordContextUsage(b.task, 800, 1000);
+    store.upsertTask(b.task);
+
+    const c = await dispatch({ title: 'Task C' });
+    assert.equal(c.resumedSessionId, null);
+    assert.equal(runner.runs[2].options.resumeSessionId, undefined);
+    assert.equal(latestRun(c.task).launch?.resumed, false);
+    assert.match(latestRun(c.task).text, /\[session-reset\] 上一轮上下文已达 80%（阈值 80%），开启新 Codex 会话/);
+    await finish(2, c.task.id, 'fresh-context-session');
+  });
+
+  it('reuses a session below the exact context threshold, with incomplete metrics, or with an unlimited threshold', async (t) => {
+    const { dispatch, runner, scheduler, finish } = setup(t);
+    const cases = [
+      [799, 1000, 80], [undefined, 1000, 80], [800, undefined, 80], [800, 0, 80], [950, 1000, 0],
+    ] as const;
+    for (const [index, [tokens, window, limit]] of cases.entries()) {
+      const conversationId = `context-case-${index}`;
+      scheduler.saveSettings({ conversationSessionContextLimitPercent: limit });
+      const a = await dispatch({ conversationId });
+      const sessionId = `context-session-${index}`;
+      await finish(index * 2, a.task.id, sessionId);
+      recordContextUsage(a.task, tokens, window);
+      const b = await dispatch({ conversationId });
+      assert.equal(runner.runs[index * 2 + 1].options.resumeSessionId, sessionId, conversationId);
+      assert.doesNotMatch(latestRun(b.task).text, /\[session-reset\]/);
+      await finish(index * 2 + 1, b.task.id, sessionId);
+    }
+  });
+
+  it('resumes full sessions for explicit rework and continue, and checks only the last run for a new task', async (t) => {
+    const { dispatch, runner, scheduler, finish } = setup(t);
+    const { task } = await dispatch();
+    const sessionId = 'full-rework-session';
+    await finish(0, task.id, sessionId);
+    recordContextUsage(task, 950, 1000);
+    const rework = await dispatch({ taskId: task.id, resumeSession: true });
+    assert.equal(rework.resumedSessionId, sessionId);
+    assert.equal(runner.runs[1].options.resumeSessionId, sessionId);
+    await finish(1, task.id, sessionId);
+    recordContextUsage(task, 960, 1000);
+    assert.equal(scheduler.dispatchTask(task.id, { continueOnly: true }).status, 'started');
+    assert.equal(runner.runs[2].options.resumeSessionId, sessionId);
+    assert.equal(runner.runs[2].options.prompt, '继续');
+    await finish(2, task.id, sessionId);
+    assert.equal(latestRun(task).usage, undefined);
+
+    const next = await dispatch();
+    assert.equal(runner.runs[3].options.resumeSessionId, sessionId);
+    await finish(3, next.task.id, sessionId);
   });
 
   it('starts a fresh session on explicit opt-out, bypasses the reuse lock, and rebinds follow-up tasks', async (t) => {
@@ -1402,7 +1478,8 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     git(repoA, 'commit', '--amend', '-qm', 'amend target');
     const target = git(repoA, 'rev-parse', 'HEAD');
     assert.notEqual(git(cwd, 'rev-parse', 'HEAD'), target);
-    const rework = await dispatch({ taskId: b.task!.id, prompt: 'Fix the review finding' });
+    recordContextUsage(b.task!, 950, 1000);
+    const rework = await dispatch({ taskId: b.task!.id, prompt: 'Fix the review finding', resumeSession: true });
     assert.equal(rework.status, 'started');
     const third = await waitForRun(runner, 2);
     assert.equal(third.options.cwd, cwd);
@@ -1420,6 +1497,43 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     const malformed = { ...b.task!, id: 'malformed', reusableWorktree: { ...b.task!.reusableWorktree!, cwd: repoA } };
     fs.writeFileSync(path.join(dataDir, 'tasks.json'), JSON.stringify([...store.getTasks(), malformed]), 'utf8');
     assert.equal(new BridgeStore(dataDir).getTask(malformed.id)?.reusableWorktree, undefined);
+  });
+
+  it('starts a new session in the same synchronized clean worktree at the context threshold', async t => {
+    const { repoA, git, runner, scheduler, dispatch, waitForTask } = conversationWorktreeSetup(t);
+    const a = await dispatch();
+    const first = await waitForRun(runner, 0);
+    const cwd = first.options.cwd;
+    assert.equal(path.dirname(cwd), path.join(canonicalizeCwd(repoA), '.worktree'));
+    assert.match(path.basename(cwd), /^bridge-/);
+    first.finish({ sessionId: 'full-worktree-session' });
+    await waitForTask(a.task!.id);
+    assert.equal(a.task!.reusableWorktree?.cwd, cwd);
+    recordContextUsage(a.task!, 850, 1000);
+    assert.equal(scheduler.dispatchTask(a.task!.id, { continueOnly: true }).status, 'started');
+    const continued = await waitForRun(runner, 1);
+    assert.equal(continued.options.resumeSessionId, 'full-worktree-session');
+    assert.equal(continued.options.cwd, cwd);
+    continued.finish({ sessionId: 'full-worktree-session' });
+    await waitForTask(a.task!.id);
+    recordContextUsage(a.task!, 860, 1000);
+
+    fs.writeFileSync(path.join(repoA, 'result'), 'latest target\n', 'utf8');
+    git(repoA, 'commit', '-qam', 'advance target');
+    const b = await dispatch();
+    const second = await waitForRun(runner, 2);
+    assert.equal(second.options.cwd, cwd);
+    assert.equal(git(cwd, 'rev-parse', 'HEAD'), git(repoA, 'rev-parse', 'HEAD'));
+    assert.equal(second.options.resumeSessionId, undefined);
+    assert.match(second.options.prompt, /^使用项目已安装的依赖.*\n\nEdit result$/);
+    assert.equal(latestRun(b.task!).launch?.resumed, false);
+    assert.match(latestRun(b.task!).text, /\[session-reset\] 上一轮上下文已达 86%（阈值 80%），开启新 Codex 会话并复用干净工作树/);
+    second.finish({ sessionId: 'fresh-worktree-session' });
+    await waitForTask(b.task!.id);
+    assert.equal(b.task!.status, 'done');
+    assert.equal(b.task!.codexSessionId, 'fresh-worktree-session');
+    assert.equal(b.task!.reusableWorktree?.cwd, cwd);
+    assert.equal(a.task!.reusableWorktree, undefined);
   });
 
   it('runs opt-outs, ephemeral writes, and other conversations concurrently in distinct worktrees', async t => {
@@ -1446,6 +1560,7 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     const first = await dispatch();
     (await waitForRun(runner, 0)).finish({ sessionId: 'initial-session' });
     await waitForTask(first.task!.id);
+    recordContextUsage(first.task!, 900, 1000);
     const dirty = first.task!.reusableWorktree!.dir;
     fs.writeFileSync(path.join(dirty, 'local'), 'user edits');
     const failed = await dispatch({ verifyCommand: `"${process.execPath}" -e "process.exit(1)"` });
@@ -1453,6 +1568,8 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     assert.notEqual(second.options.cwd, dirty);
     assert.equal(second.options.resumeSessionId, undefined);
     assert.match(second.options.prompt, /使用项目已安装的依赖/);
+    assert.match(latestRun(failed.task!).text, /\[session-reset\]/);
+    assert.doesNotMatch(latestRun(failed.task!).text, /并复用干净工作树/);
     fs.writeFileSync(path.join(second.options.cwd, 'result'), 'failed verification\n');
     second.finish({ sessionId: 'failed-session' });
     await waitForTask(failed.task!.id);

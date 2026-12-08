@@ -7,6 +7,23 @@ import { it } from 'node:test';
 import { cleanupOrphanCodexPid, getProcessIdentity, getProcessIdentityAsync, sameProcessIdentity, LocalGitHelper } from '../src/server/git-utils.ts';
 import { BridgeStore, writeJsonAtomic } from '../src/server/store.ts';
 
+it('defaults and normalizes the conversation context limit on load and save', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-context-settings-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const key = 'conversationSessionContextLimitPercent';
+  assert.equal(new BridgeStore(dir).getSettings()[key], 80);
+  const settingsPath = path.join(dir, 'settings.json');
+  fs.writeFileSync(settingsPath, JSON.stringify({ conversationSessionReuse: true }), 'utf8');
+  const store = new BridgeStore(dir);
+  assert.equal(store.getSettings()[key], 80);
+  for (const [value, expected] of [[0, 0], [-1, 0], [120, 100], [74.6, 75], ['90', 80], [NaN, 80], [Infinity, 80]] as const) {
+    fs.writeFileSync(settingsPath, JSON.stringify({ [key]: value }), 'utf8');
+    assert.equal(new BridgeStore(dir).getSettings()[key], expected);
+    assert.equal(store.saveSettings({ [key]: value as number })[key], expected);
+    assert.equal(JSON.parse(fs.readFileSync(settingsPath, 'utf8'))[key], expected);
+  }
+});
+
 for (const [scenario, expectedStartTime, name, alive, terminated, launcher] of [
   ['matching Codex identity', '12345', 'codex.exe', true, true],
   ['PID reused by another Codex session', '67890', 'codex.exe', true, false],

@@ -1777,6 +1777,10 @@ function renderInspector(): void {
       ? s.conversationSessionIdleMinutes
       : DEFAULT_SETTINGS.conversationSessionIdleMinutes;
     const conversationIdleOptions = [...new Set([0, 15, 30, 60, 120, conversationIdleMinutes])];
+    const conversationContextLimit = Number.isInteger(s.conversationSessionContextLimitPercent)
+      ? s.conversationSessionContextLimitPercent
+      : DEFAULT_SETTINGS.conversationSessionContextLimitPercent;
+    const conversationContextOptions = [...new Set([0, 60, 70, 75, 80, 85, 90, conversationContextLimit])].sort((a, b) => a - b);
     formHtml = `
       <div class="settings-container">
         <section class="settings-group" aria-labelledby="settings-orchestration">
@@ -1811,6 +1815,14 @@ function renderInspector(): void {
               <select id="set-conv-idle-min" class="select mono">
                 ${conversationIdleOptions.map((minutes) => `
                   <option value="${minutes}" ${minutes === conversationIdleMinutes ? 'selected' : ''}>${minutes === 0 ? '不限' : `${minutes} 分钟`}</option>
+                `).join('')}
+              </select>
+            </div>
+            <div class="setting-row">
+              <div><label class="setting-label" for="set-conv-context-limit">会话上下文换新阈值</label><div class="setting-hint">上一轮同对话任务的上下文占用达到该比例后，下一个新任务开启全新 Codex 会话。开启独立工作树时，仍可复用同步后的干净工作树。同任务返工与继续执行不受影响。</div></div>
+              <select id="set-conv-context-limit" class="select mono">
+                ${conversationContextOptions.map((pct) => `
+                  <option value="${pct}" ${pct === conversationContextLimit ? 'selected' : ''}>${pct === 0 ? '不限' : `${pct}%`}</option>
                 `).join('')}
               </select>
             </div>
@@ -2759,6 +2771,15 @@ function wireEvents(): void {
       if (!res) return;
       showToast(res.snapshot?.settings.conversationSessionIdleMinutes === minutes
         ? '已保存会话空闲换新阈值'
+        : '后台 MCP 服务仍为旧版本，请在 MCP Servers 设置中重启 codex_bridge');
+    } else if (el.id === 'set-conv-context-limit') {
+      const percent = Number(el.value);
+      const res = await callAppTool('app_save_settings', {
+        settings: { conversationSessionContextLimitPercent: percent },
+      });
+      if (!res) return;
+      showToast(res.snapshot?.settings.conversationSessionContextLimitPercent === percent
+        ? '已保存会话上下文换新阈值'
         : '后台 MCP 服务仍为旧版本，请在 MCP Servers 设置中重启 codex_bridge');
     } else if (el.id === 'set-hourly-cap') {
       await callAppTool('app_save_settings', {

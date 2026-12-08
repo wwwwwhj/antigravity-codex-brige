@@ -99,10 +99,11 @@ interface DispatchOptions {
 type SessionOptions = Pick<DispatchOptions, 'continueOnly' | 'resumeSession' | 'useConversationSession'>;
 
 interface ResumeSession {
-  id: string;
+  id?: string;
   conversation?: boolean;
   worktree?: TaskWorktree;
   ownerTaskId?: string;
+  contextReset?: { percent: number; limitPercent: number; previousSessionId: string };
 }
 
 export interface PushDraftInput {
@@ -231,6 +232,16 @@ function isWithinConversationIdleLimit(task: BridgeTask, settings: BridgeSetting
   const finished = Date.parse(task.finishedAt || task.updatedAt || task.createdAt);
   return Number.isFinite(finished) &&
     (settings.conversationSessionIdleMinutes === 0 || Date.now() - finished < settings.conversationSessionIdleMinutes * 60_000);
+}
+
+function getContextResetPercent(task: BridgeTask, limitPercent: number): number | undefined {
+  if (limitPercent <= 0) return;
+  const usage = task.events.filter(event => event.kind === 'run').at(-1)?.usage;
+  const { contextTokens, contextWindow } = usage ?? {};
+  if (contextTokens !== undefined && contextWindow !== undefined && contextWindow > 0 &&
+      contextTokens * 100 >= contextWindow * limitPercent) {
+    return Math.round((contextTokens / contextWindow) * 100);
+  }
 }
 
 export class BridgeScheduler {
@@ -1237,7 +1248,7 @@ export class BridgeScheduler {
     if (continueOnly && !isolated) return;
 
     const key = getConversationSessionKey(task);
-    let candidate: ResumeSession | undefined;
+    let candidate: { task: BridgeTask; session: ResumeSession & { id: string } } | undefined;
     let candidateTime = -Infinity;
     for (const t of this.store.getTasks()) {
       const own = t.id === task.id;
@@ -1253,11 +1264,19 @@ export class BridgeScheduler {
       const session = w ? { id, conversation: true, worktree: w, ownerTaskId: t.id } : { id, conversation: true };
       if (own && (continueOnly || resumeSession === true)) return session;
       if (finished > candidateTime) {
-        candidate = session;
+        candidate = { task: t, session };
         candidateTime = finished;
       }
     }
-    return candidate;
+    if (!candidate) return;
+    const limitPercent = settings.conversationSessionContextLimitPercent;
+    // Check only the newest match so a full session cannot fall back to an older task.
+    const percent = getContextResetPercent(candidate.task, limitPercent);
+    return percent === undefined ? candidate.session : {
+      ...candidate.session,
+      id: undefined,
+      contextReset: { percent, limitPercent, previousSessionId: candidate.session.id },
+    };
   }
 
   private startExecution(task: BridgeTask, prompt: string, sessionOptions: SessionOptions): string | null {
@@ -1265,10 +1284,14 @@ export class BridgeScheduler {
     const now = new Date().toISOString();
     const { continueOnly } = sessionOptions;
     const resume = this.resolveResumeSession(task, sessionOptions);
-    if (continueOnly && !resume) throw new Error('当前任务没有可继续的原会话。');
+    if (continueOnly && !resume?.id) throw new Error('当前任务没有可继续的原会话。');
     let resumeSessionId = resume?.worktree ? undefined : resume?.id;
 
     const isolated = task.isolatedRun === true;
+    const contextReset = resume?.contextReset;
+    const contextResetLog = contextReset
+      ? `[session-reset] 上一轮上下文已达 ${contextReset.percent}%（阈值 ${contextReset.limitPercent}%），开启新 Codex 会话`
+      : '';
     if (task.worktree && task.sandbox !== 'workspace-write') throw new Error('保留的工作树需要写任务才能继续集成。');
     let executionCwd = task.cwd;
     const previousSummary = task.lastMessage?.trim() || '';
@@ -1305,7 +1328,7 @@ export class BridgeScheduler {
       kind: 'run',
       timestamp: now,
       launch,
-      text: resumeSessionId ? `[resume] 续跑${resume?.conversation ? '同对话' : '已有'} Codex 会话: ${resumeSessionId}` : '',
+      text: resumeSessionId ? `[resume] 续跑${resume?.conversation ? '同对话' : '已有'} Codex 会话: ${resumeSessionId}` : isolated ? '' : contextResetLog,
       ...(resumeSessionId ? { sessionId: resumeSessionId } : {}),
     };
     task.events = [...task.events, run];
@@ -1482,11 +1505,13 @@ export class BridgeScheduler {
           this.flushTaskUpsertSafe(owner, 'claim idle worktree');
           if (await syncReusableWorktree(reusable)) {
             w = reusable;
-            resumeSessionId = resume.id;
-            task.codexSessionId = resume.id;
-            run.sessionId = resume.id;
-            launch.resumed = true;
-            this.appendLog(task, run, `[resume] 续跑同对话 Codex 会话: ${resume.id}`);
+            if (resume.id) {
+              resumeSessionId = resume.id;
+              task.codexSessionId = resume.id;
+              run.sessionId = resume.id;
+              launch.resumed = true;
+              this.appendLog(task, run, `[resume] 续跑同对话 Codex 会话: ${resume.id}`);
+            }
           } else {
             this.removeIdleWorktree(reusable);
           }
@@ -1498,6 +1523,7 @@ export class BridgeScheduler {
           if (canUseConversationWorktree(task, this.store.getSettings(), sessionOptions)) this.retireReplacedWorktrees(task, w);
         }
         task.worktree = w;
+        if (contextResetLog) this.appendLog(task, run, contextResetLog + (w === reusable ? '并复用干净工作树' : ''));
         this.appendLog(task, run, `[worktree] ${w.branch} → ${w.target} · ${w.dir}`);
         this.flushTaskUpsert(task);
         await checkTaskWorktree(w);

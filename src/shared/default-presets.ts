@@ -69,6 +69,7 @@ export const DEFAULT_SETTINGS: BridgeSettings = {
   autoResumeRework: true,
   conversationSessionReuse: false,
   conversationSessionIdleMinutes: 60,
+  conversationSessionContextLimitPercent: 80,
   modelOptions: [...MODEL_PRESETS],
   reviewDefaultModel: '',
   reviewDefaultReasoningEffort: '',

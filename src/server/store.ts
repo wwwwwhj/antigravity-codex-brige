@@ -37,6 +37,12 @@ function normalizeConversationSessionIdleMinutes(value: unknown): number {
     : DEFAULT_SETTINGS.conversationSessionIdleMinutes;
 }
 
+function normalizeConversationSessionContextLimitPercent(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value)
+    ? Math.max(0, Math.min(100, Math.round(value)))
+    : DEFAULT_SETTINGS.conversationSessionContextLimitPercent;
+}
+
 function normalizeReusableWorktree(value: unknown): TaskWorktree | undefined {
   if (!value || typeof value !== 'object') return;
   const { root, dir, cwd, branch, target } = value as Partial<TaskWorktree>;
@@ -223,6 +229,7 @@ export class BridgeStore {
           : DEFAULT_SETTINGS.autoResumeRework,
       conversationSessionReuse: loadedSettings.conversationSessionReuse === true,
       conversationSessionIdleMinutes: normalizeConversationSessionIdleMinutes(loadedSettings.conversationSessionIdleMinutes),
+      conversationSessionContextLimitPercent: normalizeConversationSessionContextLimitPercent(loadedSettings.conversationSessionContextLimitPercent),
       modelOptions: normalizeModelOptions(loadedSettings.modelOptions),
       reviewDefaultModel: typeof (loadedSettings.reviewDefaultModel ?? loadedSettings.defaultModel) === 'string'
         ? (loadedSettings.reviewDefaultModel ?? loadedSettings.defaultModel ?? '').trim() : '',
@@ -479,6 +486,7 @@ export class BridgeStore {
         : DEFAULT_SETTINGS.autoResumeRework;
     next.conversationSessionReuse = next.conversationSessionReuse === true;
     next.conversationSessionIdleMinutes = normalizeConversationSessionIdleMinutes(next.conversationSessionIdleMinutes);
+    next.conversationSessionContextLimitPercent = normalizeConversationSessionContextLimitPercent(next.conversationSessionContextLimitPercent);
     next.modelOptions = normalizeModelOptions(next.modelOptions, this.settings.modelOptions);
     next.reviewDefaultModel = typeof next.reviewDefaultModel === 'string' ? next.reviewDefaultModel.trim() : '';
     next.reviewDefaultReasoningEffort = normalizeReasoningEffort(next.reviewDefaultReasoningEffort);

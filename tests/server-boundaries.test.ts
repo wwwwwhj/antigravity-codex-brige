@@ -88,12 +88,19 @@ it('isolates panel data and admits one server per data directory', async (t) => 
   assert.match(presetsStr, /delegationLoopMode/);
   assert.match(presetsStr, /autoResumeRework/);
   assert.match(presetsStr, /编排与审核闭环协议/);
+  assert.match(presetsStr, /同对话复用 Codex 会话: 关闭/);
   assert.match(presetsStr, /独立工作树: 关闭/);
   await next.callTool({ name: 'app_save_settings', arguments: { settings: {
     worktreeMode: true, conversationSessionReuse: true,
   } } });
   const worktreePresets = await next.callTool({ name: 'list_codex_presets', arguments: {} });
+  assert.match(JSON.stringify(worktreePresets.content), /同对话复用 Codex 会话: 开启（空闲 60 分钟换新，上下文 ≥ 80% 换新）/);
   assert.match(JSON.stringify(worktreePresets.content), /独立工作树: 开启（同对话写任务串行复用同一工作树，不同对话并发隔离）/);
+  await next.callTool({ name: 'app_save_settings', arguments: { settings: {
+    conversationSessionIdleMinutes: 0, conversationSessionContextLimitPercent: 0,
+  } } });
+  const unlimitedPresets = await next.callTool({ name: 'list_codex_presets', arguments: {} });
+  assert.match(JSON.stringify(unlimitedPresets.content), /同对话复用 Codex 会话: 开启（不限空闲时长，不限上下文占用）/);
 
   const listed = await next.callTool({ name: 'list_codex_tasks', arguments: {} });
   const listedStr = JSON.stringify(listed);

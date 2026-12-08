@@ -1163,6 +1163,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       const snap = scheduler.getSnapshot();
       const s = snap.settings;
       const quotaSummary = formatRateLimitsInline(snap.codexRateLimits);
+      const idleLimit = s.conversationSessionIdleMinutes > 0 ? `空闲 ${s.conversationSessionIdleMinutes} 分钟换新` : '不限空闲时长';
+      const contextLimit = s.conversationSessionContextLimitPercent > 0 ? `上下文 ≥ ${s.conversationSessionContextLimitPercent}% 换新` : '不限上下文占用';
       const presetHeader = [
         '## 面板当前预设与护栏配置',
         `- Codex CLI: ${snap.codexBinary.found ? `${snap.codexBinary.version || 'ready'} (${snap.codexBinary.source})` : '未检测到'}`,
@@ -1171,7 +1173,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         `- 可选模型列表: ${s.modelOptions.length ? s.modelOptions.join(', ') : '(空)'}`,
         `- 默认权限: ${s.defaultSandbox} | 默认 --ephemeral: ${s.defaultEphemeral} | 允许自动验收命令: ${s.allowAutoVerify}`,
         `- 委派闭环模式: ${s.delegationLoopMode} | 返工自动续跑原会话: ${s.autoResumeRework}`,
-        `- 同对话复用 Codex 会话: ${s.conversationSessionReuse ? (s.conversationSessionIdleMinutes > 0 ? `开启（空闲 ${s.conversationSessionIdleMinutes} 分钟换新）` : '开启（不限空闲时长）') : '关闭'}`,
+        `- 同对话复用 Codex 会话: ${s.conversationSessionReuse ? `开启（${idleLimit}，${contextLimit}）` : '关闭'}`,
         `- 独立工作树: ${s.worktreeMode ? '开启' : '关闭'}${s.worktreeMode && s.conversationSessionReuse ? '（同对话写任务串行复用同一工作树，不同对话并发隔离）' : ''}`,
         `- 并发槽位: ${snap.runningCount}/${s.maxConcurrent} 运行中, ${snap.queuedCount} 排队中 | 超限策略: ${s.overflowPolicy} | 同目录写锁: ${s.workspaceWriteLock}`,
         `- 单次超时上限: ${s.timeoutMinutes === 0 ? '不限' : `${s.timeoutMinutes} 分钟`} | 每小时软上限: ${snap.hourlyCounter.count}/${s.hourlyCap === 0 ? '不限' : s.hourlyCap}`,
