@@ -12,6 +12,9 @@ const MAX_TOTAL_DIFF_CHARS = 120_000;
 const MAX_FILES = 40;
 const MAX_PREVIEW_BYTES = 64 * 1024;
 const MAX_VERIFY_OUTPUT_CHARS = 8_000;
+const MAX_GIT_DIAGNOSTIC_BYTES = 8 * 1024;
+const MAX_GIT_PATH_BYTES = 256 * 1024;
+const NUMSTAT_PATH_ARG_BUDGET = 16_000;
 
 export interface RepoMeta {
   project: string;
@@ -43,6 +46,176 @@ async function runGit(cwd: string, args: string[]): Promise<{ ok: true; stdout: 
     const overflow = (err as NodeJS.ErrnoException).code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
     return { ok: false, stdout: '', error: overflow ? '(diff exceeds 4 MiB; preview omitted)' : '(git diff failed; preview unavailable)' };
   }
+}
+
+interface StreamingGitOptions {
+  timeoutMs?: number;
+  env?: NodeJS.ProcessEnv;
+  stdin?: boolean;
+  onStdout?: (chunk: Buffer) => void;
+}
+
+export function startStreamingGit(cwd: string, args: string[], options: StreamingGitOptions = {}) {
+  const child = spawn('git', args, {
+    cwd, windowsHide: true, detached: process.platform !== 'win32',
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_MERGE_AUTOEDIT: 'no', ...options.env },
+    stdio: [options.stdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+  });
+  const stdout = child.stdout!;
+  const stderr = child.stderr!;
+  const done = new Promise<{ hasStdout: boolean; hasStderr: boolean }>((resolve, reject) => {
+    let hasStdout = false;
+    let hasStderr = false;
+    const diagnostic = Buffer.alloc(MAX_GIT_DIAGNOSTIC_BYTES);
+    let diagnosticBytes = 0;
+    let error: unknown;
+    let timedOut = false;
+    stdout.on('data', (chunk: Buffer) => {
+      hasStdout = true;
+      if (error) return;
+      try {
+        options.onStdout?.(chunk);
+      } catch (err) {
+        error = err;
+      }
+    });
+    stderr.on('data', (chunk: Buffer) => {
+      hasStderr = true;
+      diagnosticBytes += chunk.copy(diagnostic, diagnosticBytes);
+    });
+    child.on('error', err => { error = err; });
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      terminateProcessTree(child, { force: true });
+      child.stdin?.destroy();
+      stdout.destroy();
+      stderr.destroy();
+    }, options.timeoutMs ?? 10_000);
+    child.on('close', (code, signal) => {
+      clearTimeout(timeout);
+      if (error) {
+        reject(error);
+      } else if (timedOut || code !== 0) {
+        const reason = timedOut ? 'timed out' : `exit ${code ?? signal}`;
+        const details = diagnostic.subarray(0, diagnosticBytes).toString('utf8').trimEnd();
+        reject(Object.assign(new Error(`git ${args[0]} (${reason})${details ? `: ${details}` : ''}`), { code: timedOut ? null : code }));
+      } else {
+        resolve({ hasStdout, hasStderr });
+      }
+    });
+  });
+  return { child, done };
+}
+
+export async function readGitNul(
+  cwd: string, args: string[], onField: (field: string) => void | false, timeoutMs?: number,
+): Promise<void> {
+  let pending: Buffer = Buffer.alloc(0);
+  let collecting = true;
+  await startStreamingGit(cwd, args, {
+    timeoutMs,
+    onStdout(chunk) {
+      if (!collecting) return;
+      const data = pending.length ? Buffer.concat([pending, chunk]) : chunk;
+      let start = 0;
+      for (let end = data.indexOf(0); end !== -1; end = data.indexOf(0, start)) {
+        const field = data.subarray(start, end);
+        if (field.length > MAX_GIT_PATH_BYTES || !isUtf8(field)) throw new Error('Git 返回了无法读取的路径。');
+        if (onField(field.toString('utf8')) === false) {
+          collecting = false;
+          pending = Buffer.alloc(0);
+          return;
+        }
+        start = end + 1;
+      }
+      pending = data.subarray(start);
+      if (pending.length > MAX_GIT_PATH_BYTES) throw new Error('Git 返回的路径过长。');
+    },
+  }).done;
+  if (pending.length) throw new Error('Git 路径输出不完整。');
+}
+
+interface DiffPath {
+  code: string;
+  relPath: string;
+  oldPath?: string;
+}
+
+async function readDiffPaths(root: string, baseCommit?: string): Promise<DiffPath[]> {
+  const selected: DiffPath[] = [];
+  let code = '';
+  let relPath = '';
+  await readGitNul(root, baseCommit
+    ? ['diff', '--name-status', '--no-renames', '-z', baseCommit, 'HEAD', '--']
+    : ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '-uall'], field => {
+    if (baseCommit && !code) {
+      code = field;
+      return;
+    }
+    if (relPath) {
+      selected.push({ code, relPath, oldPath: field });
+    } else {
+      if (!baseCommit) code = field.slice(0, 2).trim() || 'M';
+      const file = baseCommit ? field : field.slice(3);
+      if (/[RC]/.test(code)) {
+        relPath = file;
+        return;
+      }
+      selected.push({ code, relPath: file });
+    }
+    code = relPath = '';
+    if (selected.length === MAX_FILES) return false;
+  });
+  if (code || relPath) throw new Error('Git 差异路径输出不完整。');
+  return selected;
+}
+
+async function readDiffStats(root: string, selected: DiffPath[], baseCommit?: string) {
+  const stats = new Map<string, { additions: number; deletions: number }>();
+  const paths = new Set(selected.filter(file => file.code !== '??').map(file => file.relPath));
+  const revisions = baseCommit ? ['--no-renames', baseCommit, 'HEAD'] : ['HEAD'];
+  const readBatch = async (batch: string[]) => {
+    let renameStats: { additions: number; deletions: number } | undefined;
+    let skipOldPath = false;
+    await readGitNul(root, ['--literal-pathspecs', 'diff', '--numstat', '-z', ...revisions, '--', ...batch], field => {
+      if (skipOldPath) {
+        skipOldPath = false;
+        return;
+      }
+      if (renameStats) {
+        if (paths.has(field)) stats.set(field, renameStats);
+        renameStats = undefined;
+        return;
+      }
+      const match = /^(\d+|-)\t(\d+|-)\t([\s\S]*)$/.exec(field);
+      if (!match) return;
+      const [, added, deleted, file] = match;
+      const counts = { additions: Number(added) || 0, deletions: Number(deleted) || 0 };
+      if (!file) {
+        renameStats = counts;
+        skipOldPath = true;
+      } else if (paths.has(file)) {
+        stats.set(file, counts);
+      }
+    }).catch(() => {});
+  };
+  let batch: string[] = [];
+  let length = 0;
+  for (const { code, relPath, oldPath } of selected) {
+    if (code === '??') continue;
+    const files = oldPath ? [relPath, oldPath] : [relPath];
+    // Leave room for Windows argument quoting and keep both sides of a rename together.
+    const cost = files.reduce((sum, file) => sum + 2 * file.length + 4, 0);
+    if (batch.length && length + cost > NUMSTAT_PATH_ARG_BUDGET) {
+      await readBatch(batch);
+      batch = [];
+      length = 0;
+    }
+    batch.push(...files);
+    length += cost;
+  }
+  if (batch.length) await readBatch(batch);
+  return stats;
 }
 
 function truncateText(text: string, maxChars: number): string {
@@ -95,39 +268,13 @@ export class LocalGitHelper implements GitHelper {
     if (!rootRes.ok) return [];
     const root = rootRes.stdout.replace(/\r?\n$/, '');
     // Integrated task commits have a clean index; compare them to the target before fast-forward.
-    const statusRes = await runGit(root, baseCommit
-      ? ['diff', '--name-status', '--no-renames', '-z', baseCommit, 'HEAD']
-      : ['status', '--porcelain=v1', '-z', '-uall']);
-    if (!statusRes.ok || !statusRes.stdout) return [];
-
-    const numstatRes = await runGit(root, ['diff', '--numstat', '-z', ...(baseCommit ? ['--no-renames', baseCommit, 'HEAD'] : ['HEAD'])]);
-    const statMap = new Map<string, { additions: number; deletions: number }>();
-    if (numstatRes.ok) {
-      const fields = numstatRes.stdout.split('\0').values();
-      for (const field of fields) {
-        const match = /^(\d+|-)\t(\d+|-)\t([\s\S]*)$/.exec(field);
-        if (!match) continue;
-        const [, added, deleted, ordinaryPath] = match;
-        if (!ordinaryPath) fields.next();
-        const filePath = ordinaryPath || fields.next().value;
-        if (filePath) statMap.set(filePath, {
-          additions: Number(added) || 0,
-          deletions: Number(deleted) || 0,
-        });
-      }
-    }
+    const selected = await readDiffPaths(root, baseCommit).catch(() => []);
+    const statMap = await readDiffStats(root, selected, baseCommit);
 
     const results: DiffFileEntry[] = [];
     let totalChars = 0;
 
-    const records = statusRes.stdout.split('\0').values();
-    for (const record of records) {
-      if (!record || results.length >= MAX_FILES) break;
-      const code = baseCommit ? record : record.slice(0, 2).trim() || 'M';
-      const relPath = baseCommit ? records.next().value : record.slice(3);
-      if (!relPath) break;
-      const oldPath = /[RC]/.test(code) ? records.next().value : undefined;
-
+    for (const { code, relPath, oldPath } of selected) {
       const absPath = path.resolve(root, relPath);
       let additions = statMap.get(relPath)?.additions ?? 0;
       let deletions = statMap.get(relPath)?.deletions ?? 0;

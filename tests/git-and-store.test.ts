@@ -126,6 +126,43 @@ it('reviews literal Unicode paths and renames from a repository subdirectory', a
   assert.match(oversized!.diff, /exceeds 4 MiB/);
 });
 
+it('keeps the first 40 diff previews and statistics when the path lists exceed 4 MiB', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-large-diff-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const git = (args: string[], input?: string) => execFileSync('git', args, {
+    cwd: root, input, stdio: 'pipe', maxBuffer: 8 * 1024 * 1024,
+  });
+  const commit = (...args: string[]) => git([
+    '-c', 'user.name=Bridge Test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false', 'commit', ...args,
+  ]);
+  git(['init', '--quiet']);
+  git(['config', 'core.longpaths', 'true']);
+  commit('--allow-empty', '-qm', 'base');
+  const base = git(['rev-parse', 'HEAD']).toString('utf8').trim();
+  const contents = 'first line\nsecond line\n';
+  const blob = git(['hash-object', '-w', '--stdin'], contents).toString('utf8').trim();
+  const dir = `src with spaces/${'folder'.repeat(12)}`;
+  const prefix = '[id] 汉';
+  const names = Array.from({ length: 18_000 }, (_, i) => `${dir}/${String(i).padStart(5, '0')} ${prefix}${'x'.repeat(170)}.txt`);
+  const selected = names.slice(0, 40);
+  git(['update-index', '-z', '--index-info'], names.map(file => `100644 ${blob}\t${file}\0`).join(''));
+  fs.mkdirSync(path.join(root, dir), { recursive: true });
+  for (const file of selected) fs.writeFileSync(path.join(root, file), contents, 'utf8');
+  const helper = new LocalGitHelper();
+  const assertPreviews = (files: Awaited<ReturnType<LocalGitHelper['collectDiffs']>>) => {
+    assert.deepEqual(files.map(file => file.path), selected);
+    for (const file of files) {
+      assert.deepEqual([file.status, file.additions, file.deletions], ['A', 2, 0]);
+      assert.match(file.diff, /\+second line/);
+    }
+  };
+  assert.ok(git(['status', '--porcelain=v1', '-z', '-uall']).length > 4 * 1024 * 1024);
+  assertPreviews(await helper.collectDiffs(root));
+  commit('-qm', 'large indexed change');
+  assert.ok(git(['diff', '--name-status', '--no-renames', '-z', base, 'HEAD']).length > 4 * 1024 * 1024);
+  assertPreviews(await helper.collectDiffs(root, base));
+});
+
 it('preserves persisted files when startup encounters corrupt JSON', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-corrupt-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

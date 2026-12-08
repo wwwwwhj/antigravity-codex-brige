@@ -55,3 +55,10 @@
 - **根因**：Windows 上运行中的进程可能持有目录或其子项的句柄，阻止目录重命名。单个目标文件仍可能允许原子替换。
 - **规则**：在 `plugins/` 旁暂存并校验完整产物，优先交换目录。仅在 Windows 上移走原目录遇到上述错误时，使用同目录临时文件逐文件原子替换。短时文件锁做有限重试，失败时清理临时文件。先替换构建产物和嵌套资源，再更新根清单，最后替换 `plugin.json`。
 - **回归检查**：覆盖首次安装、目录交换与回滚、Windows 文件级回退的顺序、重试与清理，以及缺少产物时保留原安装。见 [install-plugin.test.ts](tests/install-plugin.test.ts)。
+
+## 9. Git 大输出与工作树本地路径保护
+
+- **症状**：大型 ignored 目录让工作树发布或空闲清理触发 `stdout maxBuffer`，大批路径也可能让 Diff 预览整页为空。Git 写操作若在输出过程中被强制中断，可能只更新了部分检出文件。
+- **根因**：把 Git 输出全部缓存在内存，且为判断碰撞枚举了整个工作区。仅凭忽略规则或路径折叠也无法判定空目录、链接和独立硬链接是否会被覆盖。
+- **规则**：发布和工作树复用按 Git 的 NUL 分隔变更记录检查实际目的路径，只有旧跟踪项能解释的占位才放行。清理用流式洁净检查保留含有本地内容或读取异常的工作树。Git 写操作持续排空输出并限制诊断及执行时间。Diff 路径流式收集到上限，再以字面路径分批查统计。见 [task-worktree.ts](src/server/task-worktree.ts) 和 [git-utils.ts](src/server/git-utils.ts)。
+- **回归检查**：用真实仓库覆盖超大 ignored 清单、写操作大量输出、路径碰撞与合法类型转换、清理保留规则、批量冲突和超过 4 MiB 的 Diff 清单。检查拒绝操作后的引用、索引和本地内容。见 [task-worktree.test.ts](tests/task-worktree.test.ts) 和 [git-and-store.test.ts](tests/git-and-store.test.ts)。
