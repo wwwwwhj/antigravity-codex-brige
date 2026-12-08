@@ -17,7 +17,7 @@ Use this skill whenever the user invokes Codex Bridge or asks Antigravity to del
 
 ## High-Efficiency Delegation Rules
 
-After every two completed tool calls, give the user a one- or two-sentence progress update naming the remaining acceptance criterion and the next check that could resolve it. Once all criteria are satisfied, deliver the result. Use the final answer if finished. If two consecutive pairs add no evidence, stop repeating the same investigation and report the blocker. Follow an outstanding wait or desktop handoff as directed; never poll just to produce an update.
+Give a brief progress update only when new evidence changes the acceptance assessment, a blocker arises, or the user needs to make a decision. Deliver the result once the acceptance criteria are met. If a check stops yielding new evidence, try another viable method or report the specific blocker and what information is missing. Follow an outstanding wait or desktop handoff as directed. Never poll just to produce an update.
 
 1. **Light reconnaissance only — do NOT over-read the codebase before dispatching**:
    - Read only what you need to design the plan and write unambiguous task contracts (directory layout, key types/interfaces, entrypoints).
