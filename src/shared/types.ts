@@ -113,12 +113,34 @@ export interface SessionEntry {
   text: string;
 }
 
+export interface TokenUsageCounts {
+  inputTokens: number;
+  cachedInputTokens: number;
+  cacheWriteInputTokens?: number;
+  outputTokens: number;
+  reasoningOutputTokens?: number;
+  totalTokens: number;
+}
+
+export interface RunUsage extends TokenUsageCounts {
+  source: 'rollout' | 'stdout';
+  steps?: number;
+  firstStepInputTokens?: number;
+  firstStepCachedInputTokens?: number;
+  contextTokens?: number;
+  contextWindow?: number;
+  resolvedModel?: string;
+  resolvedEffort?: string;
+  sessionTotal?: TokenUsageCounts;
+}
+
 export interface TaskEvent {
   id: string;
   kind: 'spec' | 'followup' | 'run' | 'codex' | 'error' | 'system';
   timestamp: string;
   text: string;
   sessionId?: string;
+  usage?: RunUsage;
   launch?: {
     role: 'execute' | 'review';
     model: string;

@@ -9,6 +9,119 @@ import {
   readLatestLocalRateLimits,
   readSessionTelemetry,
 } from '../src/server/session-snapshot.ts';
+import { computeCacheHitRate } from '../src/shared/usage.ts';
+
+const rolloutTime = (seconds: number) => new Date(Date.UTC(2026, 11, 7, 18, 0, seconds)).toISOString();
+function rolloutEvent(seconds: number, type: string, payload: object): string {
+  return JSON.stringify({ timestamp: rolloutTime(seconds), type, payload });
+}
+function rolloutUsage(input: number, cached: number, output: number, reasoning = 0, cacheWrite = 0) {
+  return {
+    input_tokens: input, cached_input_tokens: cached, output_tokens: output,
+    total_tokens: input + output, reasoning_output_tokens: reasoning, cache_write_input_tokens: cacheWrite,
+  };
+}
+function tokenEvent(seconds: number, total: ReturnType<typeof rolloutUsage>, last = total): string {
+  return rolloutEvent(seconds, 'event_msg', {
+    type: 'token_count', info: { total_token_usage: total, last_token_usage: last, model_context_window: 875_900 },
+  });
+}
+
+it('attributes only the selected rollout turn and subtracts the cumulative baseline on resume', () => {
+  const base = rolloutUsage(1_000, 100, 100, 40, 5);
+  const firstRun = [
+    rolloutEvent(0, 'event_msg', { type: 'task_started' }),
+    rolloutEvent(1, 'turn_context', { model: 'initial-model', effort: 'medium' }),
+    tokenEvent(2, base),
+  ].join('\n');
+  const initial = parseRolloutTelemetry(firstRun).usage;
+  assert.equal(initial?.totalTokens, 1_100);
+  assert.equal(initial.resolvedModel, 'initial-model');
+  assert.equal(initial.resolvedEffort, 'medium');
+
+  const finalTotal = rolloutUsage(1_700, 670, 146, 60, 16);
+  const resumed = [
+    firstRun,
+    rolloutEvent(20, 'event_msg', { type: 'task_started' }),
+    rolloutEvent(21, 'turn_context', { model: 'resolved-model', effort: 'high' }),
+    tokenEvent(22, rolloutUsage(1_200, 270, 114, 47, 9), rolloutUsage(200, 170, 14, 7, 4)),
+    tokenEvent(23, finalTotal, rolloutUsage(500, 400, 32, 13, 7)),
+    rolloutEvent(24, 'event_msg', { type: 'token_count', info: null, rate_limits: { primary: { used_percent: 23 } } }),
+    tokenEvent(25, finalTotal),
+  ].join('\n');
+  const result = parseRolloutTelemetry(resumed, undefined, { sinceIso: rolloutTime(20) });
+  assert.deepEqual(result.usage, {
+    inputTokens: 700, cachedInputTokens: 570, outputTokens: 46, totalTokens: 746,
+    reasoningOutputTokens: 20, cacheWriteInputTokens: 11,
+    source: 'rollout', steps: 2, firstStepInputTokens: 200, firstStepCachedInputTokens: 170,
+    contextTokens: 500, contextWindow: 875_900, resolvedModel: 'resolved-model', resolvedEffort: 'high',
+    sessionTotal: {
+      inputTokens: 1_700, cachedInputTokens: 670, outputTokens: 146, totalTokens: 1_846,
+      reasoningOutputTokens: 60, cacheWriteInputTokens: 16,
+    },
+  });
+  assert.equal(computeCacheHitRate(result.usage.firstStepInputTokens!, result.usage.firstStepCachedInputTokens!), 0.85);
+  assert.equal(result.rateLimits?.primary?.usedPercent, 23);
+  assert.equal(result.sawRunStart, true);
+  assert.deepEqual(parseRolloutTelemetry(resumed).usage, result.usage);
+
+  const stopped = parseRolloutTelemetry([
+    resumed,
+    rolloutEvent(35, 'event_msg', { type: 'task_started' }),
+    rolloutEvent(36, 'event_msg', { type: 'token_count', info: null }),
+  ].join('\n'), undefined, { sinceIso: rolloutTime(35) });
+  assert.equal(stopped.usage, null);
+  assert.equal(stopped.sawRunStart, true);
+  const stoppedBeforeStart = parseRolloutTelemetry(resumed, undefined, { sinceIso: rolloutTime(35) });
+  assert.equal(stoppedBeforeStart.usage, null);
+  assert.equal(stoppedBeforeStart.sawRunStart, true);
+  const quickResume = parseRolloutTelemetry([
+    resumed,
+    rolloutEvent(26, 'event_msg', { type: 'task_complete' }),
+    rolloutEvent(27, 'event_msg', { type: 'task_started' }),
+    rolloutEvent(28, 'event_msg', { type: 'token_count', info: null }),
+  ].join('\n'), undefined, { sinceIso: rolloutTime(27) });
+  assert.equal(quickResume.usage, null);
+  assert.equal(quickResume.sawRunStart, true);
+});
+
+it('uses per-request usage when the cumulative counter resets and detects a truncated start', () => {
+  const text = [
+    tokenEvent(9, rolloutUsage(5_000, 3_000, 200), rolloutUsage(100, 80, 20)),
+    tokenEvent(10, rolloutUsage(200, 80, 12), rolloutUsage(200, 80, 12)),
+  ].join('\n');
+  const telemetry = parseRolloutTelemetry(text, undefined, { sinceIso: rolloutTime(14) });
+  assert.equal(telemetry.sawRunStart, false);
+  assert.equal(telemetry.usage?.inputTokens, 300);
+  assert.equal(telemetry.usage?.cachedInputTokens, 160);
+  assert.equal(telemetry.usage?.totalTokens, 332);
+  assert.equal(parseRolloutTelemetry(text, undefined, { sinceIso: rolloutTime(14), fromStart: true }).sawRunStart, true);
+});
+
+it('expands a 256 KB tail to recover the run boundary and first request', async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-usage-tail-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const id = '01a25003-ef83-7242-8408-3411c7ab1f04';
+  const sessions = path.join(home, 'sessions');
+  fs.mkdirSync(sessions);
+  const padding = rolloutEvent(3, 'event_msg', { type: 'agent_message', message: 'x'.repeat(8_000) });
+  const lines = [
+    rolloutEvent(0, 'event_msg', { type: 'task_started' }),
+    rolloutEvent(1, 'turn_context', { model: 'tail-model', effort: 'low' }),
+    tokenEvent(2, rolloutUsage(200, 160, 10)),
+    ...Array.from({ length: 40 }, () => padding),
+    tokenEvent(4, rolloutUsage(500, 400, 25), rolloutUsage(300, 240, 15)),
+  ];
+  const file = path.join(sessions, `rollout-fixture-${id}.jsonl`);
+  fs.writeFileSync(file, lines.join('\n'), 'utf8');
+  assert.ok(fs.statSync(file).size > 256 * 1024);
+  const telemetry = await readSessionTelemetry(id, home, { sinceIso: rolloutTime(0) });
+  assert.equal(telemetry?.sawRunStart, true);
+  assert.equal(telemetry.usage?.inputTokens, 500);
+  assert.equal(telemetry.usage?.firstStepInputTokens, 200);
+  assert.equal(telemetry.usage?.resolvedModel, 'tail-model');
+  assert.equal(telemetry.usage?.resolvedEffort, 'low');
+});
 
 it('renders visible turns and their shell output in order, ignoring incomplete and internal events', () => {
   const records = [

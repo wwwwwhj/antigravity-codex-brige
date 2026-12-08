@@ -8,11 +8,14 @@ import type {
   CodexBinaryInfo,
   CodexRateLimitsSnapshot,
   ReasoningEffort,
+  RunUsage,
   SandboxMode,
   TaskEvent,
   TaskProgress,
   TemplateSuite,
+  TokenUsageCounts,
 } from '../shared/types.ts';
+import { mergeRunUsages, sumTokenUsage } from '../shared/usage.ts';
 import { normalizeReasoningEffort } from '../shared/default-presets.ts';
 import {
   classifyFailureKind,
@@ -38,6 +41,26 @@ import { readLatestLocalRateLimits, readSessionTelemetry } from './session-snaps
 
 const MAX_LOG_CHARS = 24_000;
 const LOG_FLUSH_INTERVAL_MS = 400;
+
+function selectRunUsage(
+  telemetry: Awaited<ReturnType<typeof readSessionTelemetry>>,
+  stdout: TokenUsageCounts | undefined,
+): RunUsage | null {
+  const rollout = telemetry?.usage;
+  if (rollout && (telemetry.sawRunStart || !stdout)) return rollout;
+  if (!stdout) return null;
+  if (!rollout) return { source: 'stdout', ...stdout };
+  const { contextTokens, contextWindow, resolvedModel, resolvedEffort, sessionTotal } = rollout;
+  return {
+    source: 'stdout',
+    ...stdout,
+    ...(contextTokens !== undefined ? { contextTokens } : {}),
+    ...(contextWindow !== undefined ? { contextWindow } : {}),
+    ...(resolvedModel !== undefined ? { resolvedModel } : {}),
+    ...(resolvedEffort !== undefined ? { resolvedEffort } : {}),
+    ...(sessionTotal !== undefined ? { sessionTotal } : {}),
+  };
+}
 
 const RESUME_INCOMPATIBLE_ERROR_RE =
   /(?:session|thread|resume|not found|no such|unknown (?:subcommand|argument|option)|unrecognized|cannot find|missing.*rollout|expired|invalid.*id)/i;
@@ -1195,6 +1218,35 @@ export class BridgeScheduler {
     let verifyAbort: AbortController | null = null;
     let runnerHandle: RunningHandle | null = null;
     let spawnSeq = 0;
+    const attemptsBySession = new Map<string | undefined, {
+      stdout?: TokenUsageCounts;
+      firstExit: string;
+      attempts: number;
+    }>();
+    const telemetryReads = new Map<string, ReturnType<typeof readSessionTelemetry>>();
+    const getRunTelemetry = (sessionId?: string | null) => {
+      if (!sessionId) return Promise.resolve(null);
+      let telemetryRead = telemetryReads.get(sessionId);
+      if (!telemetryRead) {
+        const entry = attemptsBySession.get(sessionId);
+        telemetryRead = readSessionTelemetry(sessionId, undefined, {
+          sinceIso: run.timestamp,
+          // 修复进程的启动标记无法证明尾部分片包含此前的主执行。
+          startAtOrBeforeIso: entry && entry.attempts > 1 ? entry.firstExit : undefined,
+        }).catch(() => null);
+        telemetryReads.set(sessionId, telemetryRead);
+      }
+      return telemetryRead;
+    };
+    const collectRunUsage = async () => {
+      const usages = await Promise.all(Array.from(attemptsBySession, async ([sessionId, { stdout }]) =>
+        selectRunUsage(await getRunTelemetry(sessionId), stdout),
+      ));
+      const usage = mergeRunUsages(usages.filter((value): value is RunUsage =>
+        value !== null && (value.inputTokens > 0 || value.outputTokens > 0 || value.totalTokens > 0),
+      ));
+      if (usage) run.usage = usage;
+    };
 
     const control: ActiveExecutionControl = {
       runId: run.id,
@@ -1211,8 +1263,9 @@ export class BridgeScheduler {
     };
     if (run.text) control.terminal.write(run.text);
 
-    const spawnRunner = (targetResumeId?: string, runPrompt = prompt) =>
-      this.runner.run({
+    const spawnRunner = (targetResumeId?: string, runPrompt = prompt): RunningHandle => {
+      let observedSessionId = targetResumeId;
+      const spawned = this.runner.run({
         cwd: executionCwd,
         prompt: runPrompt,
         sandbox: task.sandbox,
@@ -1247,6 +1300,7 @@ export class BridgeScheduler {
           });
         },
         onSessionId: (sid) => {
+          observedSessionId = sid;
           const current = this.store.getTask(task.id);
           if (!current) return;
           run.sessionId = sid;
@@ -1285,6 +1339,22 @@ export class BridgeScheduler {
           };
         },
       });
+      return {
+        abort: (force) => spawned.abort(force),
+        promise: spawned.promise.then((result) => {
+          const sessionId = result.sessionId || observedSessionId;
+          const entry = attemptsBySession.get(sessionId) ?? { firstExit: new Date().toISOString(), attempts: 0 };
+          entry.attempts++;
+          if (result.usage) {
+            entry.stdout = entry.stdout ? sumTokenUsage(entry.stdout, result.usage) : result.usage;
+          }
+          attemptsBySession.set(sessionId, entry);
+          // 同一会话的冲突修复会继续追加 rollout，轮末需要重新读取。
+          if (sessionId) telemetryReads.delete(sessionId);
+          return result;
+        }),
+      };
+    };
 
     this.activeHandles.set(task.id, control);
     let handle: RunningHandle | undefined;
@@ -1372,9 +1442,7 @@ export class BridgeScheduler {
         }
         current.lastMessage = res.lastMessage || current.lastMessage;
         current.errorMessage = res.errorMessage;
-        const telemetry = current.codexSessionId
-          ? await readSessionTelemetry(current.codexSessionId).catch(() => null)
-          : null;
+        const telemetry = await getRunTelemetry(current.codexSessionId);
         const taskRateLimits: CodexRateLimitsSnapshot | null = telemetry?.rateLimits
           ? {
               ...telemetry.rateLimits,
@@ -1574,6 +1642,7 @@ export class BridgeScheduler {
           }
         }
 
+        await collectRunUsage();
         current.status = cancelRequested ? 'aborted' : status;
         if (current.status !== 'aborted') {
           current.consecutiveFailures = status === 'failed' || current.verifyResult?.passed === false
@@ -1586,9 +1655,10 @@ export class BridgeScheduler {
           : 0;
         this.publishResult(current);
       })
-      .catch((err) => {
+      .catch(async (err) => {
         const current = this.store.getTask(task.id);
         if (!current) return;
+        await collectRunUsage();
         const errTime = new Date().toISOString();
         const msg = err instanceof Error ? err.message : String(err);
         current.status = cancelRequested ? 'aborted' : 'failed';

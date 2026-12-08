@@ -29,6 +29,7 @@ import { canonicalizeCwd, getProcessIdentityAsync, LocalGitHelper, type GitHelpe
 import { BridgeScheduler, shouldFallbackAfterResumeFailure, type AutonomousDispatchInput } from '../src/server/scheduler.ts';
 import { BridgeStore } from '../src/server/store.ts';
 import type { CodexBinaryInfo, VerifyResult } from '../src/shared/types.ts';
+import { aggregateTaskUsage } from '../src/shared/usage.ts';
 
 class FakeGitHelper implements GitHelper {
   async inspectRepoMeta(cwd: string) {
@@ -155,6 +156,52 @@ describe('Codex JSONL parser and CLI arg builder', () => {
       '{"type":"turn.failed","error":{"message":"sandbox denied"}}',
     );
     assert.equal(fail.failedMessage, 'sandbox denied');
+  });
+
+  it('parses optional turn.completed counts without changing its log line', () => {
+    const type = 'turn.completed';
+    assert.deepEqual(parseCodexJsonlLine(JSON.stringify({ type })), { completed: true, logLine: '[turn.completed] ok' });
+    assert.deepEqual(parseCodexJsonlLine(JSON.stringify({
+      type, usage: {
+        input_tokens: 100, cached_input_tokens: 130, cache_write_input_tokens: 8,
+        output_tokens: 20, reasoning_output_tokens: 6,
+      },
+    })), {
+      completed: true, logLine: '[turn.completed] ok',
+      usage: {
+        inputTokens: 100, cachedInputTokens: 100, cacheWriteInputTokens: 8,
+        outputTokens: 20, reasoningOutputTokens: 6, totalTokens: 120,
+      },
+    });
+  });
+
+  it('accumulates multiple turn.completed events from the same CLI process', async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-usage-cli-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const windows = process.platform === 'win32';
+    const wrapper = path.join(dir, windows ? 'codex.cmd' : 'codex');
+    fs.writeFileSync(wrapper, windows
+      ? `@"${process.execPath}" "%~dp0fake-cli.cjs" %*\r\n`
+      : `#!/bin/sh\nexec '${process.execPath}' "$(dirname "$0")/fake-cli.cjs" "$@"\n`, { encoding: 'utf8', mode: 0o755 });
+    fs.writeFileSync(path.join(dir, 'fake-cli.cjs'), `
+      if (process.argv.includes('--version')) console.log('codex-cli usage-fixture');
+      else if (process.argv.includes('--help')) console.log('Usage: codex');
+      else {
+        console.log(JSON.stringify({ type: 'turn.completed', usage: {
+          input_tokens: 100, cached_input_tokens: 80, output_tokens: 20, reasoning_output_tokens: 5,
+        } }));
+        console.log(JSON.stringify({ type: 'turn.completed', usage: {
+          input_tokens: 50, cached_input_tokens: 10, output_tokens: 10,
+        } }));
+      }
+    `, 'utf8');
+    const result = await new CodexCliRunner().run({
+      customCodexPath: wrapper, cwd: dir, prompt: 'fixture', sandbox: 'read-only', ephemeral: true, timeoutMs: 5_000,
+    }).promise;
+    assert.equal(result.success, true, result.errorMessage ?? '');
+    assert.deepEqual(result.usage, {
+      inputTokens: 150, cachedInputTokens: 90, outputTokens: 30, reasoningOutputTokens: 5, totalTokens: 180,
+    });
   });
 
   it('shows the command result and bounds verbose output while retaining the error at the end', () => {
@@ -632,6 +679,114 @@ describe('Conversation session reuse', () => {
 });
 
 describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
+  it('records ephemeral stdout and rollout usage on failed runs, aggregates history, and reloads it', async (t) => {
+    const { dataDir, repoA } = makeTempDirs();
+    const home = path.join(path.dirname(dataDir), 'codex');
+    const sessions = path.join(home, 'sessions');
+    fs.mkdirSync(sessions, { recursive: true });
+    const previousHome = process.env.CODEX_HOME;
+    process.env.CODEX_HOME = home;
+    t.after(() => {
+      if (previousHome === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = previousHome;
+      fs.rmSync(path.dirname(dataDir), { recursive: true, force: true });
+    });
+    const runner = new ControllableRunner();
+    const store = new BridgeStore(dataDir);
+    const scheduler = new BridgeScheduler(store, runner, new FakeGitHelper());
+    const draft = { title: 'Usage', cwd: repoA, prompt: 'initial', sandbox: 'read-only' as const };
+    const stdout = { inputTokens: 50, cachedInputTokens: 10, outputTokens: 5, totalTokens: 55 };
+    const ephemeral = await scheduler.dispatchAutonomousTask({ ...draft, ephemeral: true });
+    assert.ok(ephemeral.task);
+    runner.runs[0].finish({ usage: stdout });
+    await scheduler.waitForTasks([ephemeral.task.id], { timeoutMs: 2_000 });
+    assert.deepEqual(ephemeral.task.events.find(event => event.kind === 'run')?.usage, { source: 'stdout', ...stdout });
+
+    const dispatched = await scheduler.dispatchAutonomousTask({ ...draft, ephemeral: false });
+    assert.ok(dispatched.task);
+    const task = dispatched.task;
+    const sessionId = '01a25003-ef83-7242-8408-3411c7ab1f60';
+    const rollout = path.join(sessions, `rollout-usage-${sessionId}.jsonl`);
+    const appendUsage = (input: number, cached: number, output: number, previous = { input: 0, cached: 0, output: 0 }) => {
+      const counts = (input_tokens: number, cached_input_tokens: number, output_tokens: number) =>
+        ({ input_tokens, cached_input_tokens, output_tokens });
+      const lines = [
+        { type: 'turn_context', payload: { model: 'actual-model', effort: 'high' } },
+        { type: 'event_msg', payload: { type: 'token_count', info: {
+          total_token_usage: counts(input, cached, output),
+          last_token_usage: counts(input - previous.input, cached - previous.cached, output - previous.output),
+          model_context_window: 875_900,
+        } } },
+      ];
+      fs.appendFileSync(rollout, lines.map(event => JSON.stringify({ timestamp: task.startedAt, ...event })).join('\n') + '\n', 'utf8');
+    };
+    appendUsage(200, 120, 20);
+    runner.runs[1].finish({ sessionId, usage: stdout });
+    await scheduler.waitForTasks([task.id], { timeoutMs: 2_000 });
+    assert.equal(task.events.find(event => event.kind === 'run')?.usage?.inputTokens, 200);
+
+    // Separate the previous fixture's timestamps from the resume tolerance.
+    const earlier = new Date(Date.parse(task.startedAt!) - 10_000).toISOString();
+    fs.writeFileSync(rollout, fs.readFileSync(rollout, 'utf8').replaceAll(task.startedAt!, earlier), 'utf8');
+    const rework = await scheduler.dispatchAutonomousTask({ taskId: task.id, prompt: 'continue', resumeSession: true });
+    assert.equal(rework.status, 'started');
+    assert.equal(runner.runs[2].options.resumeSessionId, sessionId);
+    appendUsage(320, 216, 31, { input: 200, cached: 120, output: 20 });
+    runner.runs[2].finish({ sessionId, success: false, exitCode: 1, errorMessage: 'execution failed' });
+    await scheduler.waitForTasks([task.id], { timeoutMs: 2_000 });
+    assert.equal(task.status, 'failed');
+    const summary = aggregateTaskUsage(task);
+    assert.equal(summary?.inputTokens, 320);
+    assert.equal(summary.cachedInputTokens, 216);
+    assert.equal(summary.totalTokens, 351);
+    assert.equal(summary.firstStepInputTokens, 120);
+    assert.equal(summary.runCount, 2);
+    assert.equal(summary.steps, 2);
+    assert.equal(summary.sessionTotal?.totalTokens, 351);
+    const reload = new BridgeStore(dataDir);
+    assert.deepEqual(aggregateTaskUsage(reload.getTask(task.id)!), summary);
+  });
+
+  it('uses stdout counts when rollout remains truncated, keeping its last context on abort', async (t) => {
+    const { dataDir, repoA } = makeTempDirs();
+    const home = path.join(path.dirname(dataDir), 'codex');
+    const sessions = path.join(home, 'sessions');
+    fs.mkdirSync(sessions, { recursive: true });
+    const previousHome = process.env.CODEX_HOME;
+    process.env.CODEX_HOME = home;
+    t.after(() => {
+      if (previousHome === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = previousHome;
+      fs.rmSync(path.dirname(dataDir), { recursive: true, force: true });
+    });
+    const runner = new ControllableRunner();
+    const scheduler = new BridgeScheduler(new BridgeStore(dataDir), runner, new FakeGitHelper());
+    const dispatch = await scheduler.dispatchAutonomousTask({ title: 'Large usage', cwd: repoA, prompt: 'run', ephemeral: false });
+    assert.ok(dispatch.task);
+    const task = dispatch.task;
+    const sessionId = '01a25003-ef83-7242-8408-3411c7ab1f61';
+    const line = (type: string, payload: object) => JSON.stringify({ timestamp: task.startedAt, type, payload });
+    const padding = line('event_msg', { type: 'agent_message', message: 'x'.repeat(8_000) });
+    fs.writeFileSync(path.join(sessions, `rollout-large-${sessionId}.jsonl`), [
+      line('turn_context', { model: 'truncated-away', effort: 'high' }),
+      ...Array.from({ length: 270 }, () => padding),
+      line('event_msg', { type: 'token_count', info: {
+        total_token_usage: { input_tokens: 1_200, cached_input_tokens: 800, output_tokens: 50 },
+        last_token_usage: { input_tokens: 200, cached_input_tokens: 100, output_tokens: 10 },
+        model_context_window: 900_000,
+      } }),
+    ].join('\n'), 'utf8');
+    const usage = { inputTokens: 500, cachedInputTokens: 300, outputTokens: 20, totalTokens: 520 };
+    runner.runs[0].finish({ sessionId, success: false, aborted: true, usage });
+    await scheduler.waitForTasks([task.id], { timeoutMs: 2_000 });
+    assert.equal(task.status, 'aborted');
+    const saved = task.events.find(event => event.kind === 'run')?.usage;
+    assert.deepEqual(saved, {
+      source: 'stdout', ...usage, contextTokens: 200, contextWindow: 900_000,
+      sessionTotal: { inputTokens: 1_200, cachedInputTokens: 800, outputTokens: 50, totalTokens: 1_250 },
+    });
+  });
+
   it('dispatches only the winning rework and signals its durable result after an unrelated save', async (t) => {
     const { dataDir, repoA } = makeTempDirs();
     const store = new BridgeStore(dataDir);
@@ -1170,6 +1325,15 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
   it('integrates concurrent worktrees locally, repairs a conflict and preserves a failed verification', async (t) => {
     const { dataDir, repoA } = makeTempDirs();
     t.after(() => fs.rmSync(path.dirname(dataDir), { recursive: true, force: true }));
+    const home = path.join(path.dirname(dataDir), 'codex');
+    const sessions = path.join(home, 'sessions');
+    fs.mkdirSync(sessions, { recursive: true });
+    const previousHome = process.env.CODEX_HOME;
+    process.env.CODEX_HOME = home;
+    t.after(() => {
+      if (previousHome === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = previousHome;
+    });
     const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: 'pipe' }).trim();
     git(repoA, 'init', '-q');
     git(repoA, 'config', 'user.name', 'Bridge Test');
@@ -1187,7 +1351,7 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
       return runner.runs[index];
     };
     scheduler.saveSettings({ worktreeMode: true, maxConcurrent: 2, conversationSessionReuse: true });
-    const draft = { title: 'Edit', prompt: 'Edit result', cwd: repoA, sandbox: 'workspace-write' as const,
+    const draft = { title: 'Edit', prompt: 'Edit result', cwd: repoA, sandbox: 'workspace-write' as const, ephemeral: false,
       conversationId: 'worktrees', conversationTitle: 'Integration' };
     const a = await scheduler.pushDraft(draft);
     const b = await scheduler.pushDraft(draft);
@@ -1206,16 +1370,43 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     await scheduler.waitForTasks([a.id], { timeoutMs: 30_000 });
     assert.equal(a.status, 'done', a.errorMessage ?? '');
     assert.equal(fs.existsSync(first.options.cwd), false);
-    second.finish({ sessionId: null });
+    const sessionId = '01a25003-ef83-7242-8408-3411c7ab1f62';
+    const rollout = path.join(sessions, `rollout-worktree-${sessionId}.jsonl`);
+    const line = (timestamp: string, type: string, payload: object) => JSON.stringify({ timestamp, type, payload });
+    const original = { input_tokens: 200, cached_input_tokens: 150, output_tokens: 20 };
+    const repairCounts = { input_tokens: 100, cached_input_tokens: 80, output_tokens: 10 };
+    const total = { input_tokens: 300, cached_input_tokens: 230, output_tokens: 30 };
+    const tokenLine = (timestamp: string, cumulative: typeof original, last: typeof original) =>
+      line(timestamp, 'event_msg', { type: 'token_count', info: { total_token_usage: cumulative, last_token_usage: last } });
+    fs.writeFileSync(rollout, [
+      line(b.startedAt!, 'turn_context', { model: 'executor' }),
+      tokenLine(b.startedAt!, original, original),
+    ].join('\n') + '\n', 'utf8');
+    second.finish({ sessionId });
     const repair = await waitForRun(2);
     assert.equal(repair.options.cwd, second.options.cwd);
     assert.match(repair.options.prompt, /冲突/);
+    assert.equal(repair.options.resumeSessionId, sessionId);
+    const repairTime = new Date().toISOString();
+    const padding = line(repairTime, 'event_msg', { type: 'agent_message', message: 'x'.repeat(8_000) });
+    fs.appendFileSync(rollout, [
+      ...Array.from({ length: 40 }, () => padding),
+      line(repairTime, 'turn_context', { model: 'repairer', effort: 'high' }),
+      tokenLine(repairTime, total, repairCounts),
+    ].join('\n') + '\n', 'utf8');
+    assert.ok(fs.statSync(rollout).size > 256 * 1024);
     fs.writeFileSync(path.join(repair.options.cwd, 'result'), 'both');
     git(repair.options.cwd, 'add', 'result');
     git(repoA, 'worktree', 'lock', second.options.cwd);
-    repair.finish({ sessionId: null });
+    repair.finish({ sessionId });
     await scheduler.waitForTasks([b.id], { timeoutMs: 30_000 });
     assert.equal(b.status, 'done', b.errorMessage ?? '');
+    assert.deepEqual(b.events.find(event => event.kind === 'run')?.usage, {
+      source: 'rollout', inputTokens: 300, cachedInputTokens: 230, outputTokens: 30, totalTokens: 330,
+      steps: 2, firstStepInputTokens: 200, firstStepCachedInputTokens: 150, contextTokens: 100,
+      resolvedModel: 'repairer', resolvedEffort: 'high',
+      sessionTotal: { inputTokens: 300, cachedInputTokens: 230, outputTokens: 30, totalTokens: 330 },
+    });
     assert.match(b.files[0].diff, /\+both/);
     assert.equal(fs.readFileSync(path.join(repoA, 'result'), 'utf8'), 'both');
     assert.equal(fs.existsSync(second.options.cwd), true);

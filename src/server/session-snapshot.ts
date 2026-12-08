@@ -1,7 +1,8 @@
 import { open, readdir, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import type { CodexRateLimitsSnapshot, RateLimitWindow, SessionEntry } from '../shared/types.ts';
+import type { CodexRateLimitsSnapshot, RateLimitWindow, RunUsage, SessionEntry, TokenUsageCounts } from '../shared/types.ts';
+import { parseCodexUsageCounts, sumTokenUsage, tokenCount } from '../shared/usage.ts';
 
 async function findRollout(dir: string, id: string, depth = 0): Promise<string | undefined> {
   let entries;
@@ -116,17 +117,62 @@ export function parseSessionMetaFromHead(
   return { originator: null, sourceClient: null };
 }
 
-/**
- * Extract the latest non-empty rate-limit snapshot and latest turn error code from rollout JSONL text.
- */
+interface RolloutUsageSample {
+  total: TokenUsageCounts;
+  last: TokenUsageCounts;
+  contextWindow?: number;
+}
+
+function sameTotal(a: TokenUsageCounts, b: TokenUsageCounts): boolean {
+  return a.inputTokens === b.inputTokens && a.cachedInputTokens === b.cachedInputTokens &&
+    a.outputTokens === b.outputTokens && a.totalTokens === b.totalTokens;
+}
+
+function rolloutDelta(first: RolloutUsageSample, last: RolloutUsageSample): TokenUsageCounts {
+  const delta = (key: keyof TokenUsageCounts) =>
+    Math.max(0, (last.total[key] ?? 0) - Math.max(0, (first.total[key] ?? 0) - (first.last[key] ?? 0)));
+  const inputTokens = delta('inputTokens');
+  const outputTokens = delta('outputTokens');
+  return {
+    inputTokens,
+    cachedInputTokens: Math.min(delta('cachedInputTokens'), inputTokens),
+    outputTokens,
+    totalTokens: inputTokens + outputTokens,
+    ...(last.total.reasoningOutputTokens !== undefined ? { reasoningOutputTokens: delta('reasoningOutputTokens') } : {}),
+    ...(last.total.cacheWriteInputTokens !== undefined ? { cacheWriteInputTokens: delta('cacheWriteInputTokens') } : {}),
+  };
+}
+
+interface RolloutTelemetry {
+  rateLimits: CodexRateLimitsSnapshot | null;
+  codexErrorInfo: string | null;
+  usage: RunUsage | null;
+  sawRunStart: boolean;
+}
+
+interface RunTelemetryOptions {
+  sinceIso?: string;
+  startAtOrBeforeIso?: string;
+}
+
 export function parseRolloutTelemetry(
   text: string,
   sourceSessionId?: string,
-): { rateLimits: CodexRateLimitsSnapshot | null; codexErrorInfo: string | null } {
+  options?: RunTelemetryOptions & { fromStart?: boolean },
+): RolloutTelemetry {
   const lines = text.split('\n');
   let rateLimits: CodexRateLimitsSnapshot | null = null;
   let codexErrorInfo: string | null = null;
   let seenTaskComplete = false;
+  const startedAt = Date.parse(options?.sinceIso ?? '');
+  const sinceMs = startedAt - 5_000;
+  const hasSince = options?.sinceIso !== undefined;
+  const latestStart = options?.startAtOrBeforeIso ? Date.parse(options.startAtOrBeforeIso) : Infinity;
+  let earliestTimestamp = Infinity;
+  let sawBoundary = false;
+  let sawPreviousCompletion = false;
+  let context: { resolvedModel?: string; resolvedEffort?: string } | undefined;
+  const samples: RolloutUsageSample[] = [];
 
   for (let i = lines.length - 1; i >= 0; i--) {
     const raw = lines[i].trim();
@@ -137,8 +183,41 @@ export function parseRolloutTelemetry(
     } catch {
       continue;
     }
-    if (record.type !== 'event_msg' || !record.payload || typeof record.payload !== 'object') continue;
+    const timestamp = typeof record.timestamp === 'string' ? Date.parse(record.timestamp) : NaN;
+    if (Number.isFinite(timestamp)) earliestTimestamp = Math.min(earliestTimestamp, timestamp);
+    if (!record.payload || typeof record.payload !== 'object') continue;
     const p = record.payload as Record<string, unknown>;
+    const isEvent = record.type === 'event_msg';
+    const isContext = record.type === 'turn_context';
+    // 快速续跑时，上一轮的完成记录仍可能落在时间容差内。
+    if (hasSince && isEvent && p.type === 'task_complete' && timestamp < startedAt) sawPreviousCompletion = true;
+    if (hasSince ? timestamp >= sinceMs && !sawPreviousCompletion : !sawBoundary) {
+      if (isContext && !context) {
+        context = {
+          ...(typeof p.model === 'string' && p.model.trim() ? { resolvedModel: p.model.trim() } : {}),
+          ...(typeof p.effort === 'string' && p.effort.trim() ? { resolvedEffort: p.effort.trim() } : {}),
+        };
+      }
+      if ((isContext || (isEvent && p.type === 'task_started')) && (!hasSince || timestamp <= latestStart)) {
+        sawBoundary = true;
+      }
+      if (isEvent && p.type === 'token_count' && p.info && typeof p.info === 'object') {
+        const info = p.info as Record<string, unknown>;
+        const total = parseCodexUsageCounts(info.total_token_usage);
+        const lastStep = parseCodexUsageCounts(info.last_token_usage);
+        if (total && lastStep) {
+          const sample = { total, last: lastStep, contextWindow: tokenCount(info.model_context_window) };
+          const adjacent = samples.at(-1);
+          if (adjacent && sameTotal(adjacent.total, total)) {
+            // 保留同一累计值最初出现的请求以及它的上下文。
+            samples[samples.length - 1] = sample;
+          } else {
+            samples.push(sample);
+          }
+        }
+      }
+    }
+    if (!isEvent) continue;
 
     if (!seenTaskComplete) {
       if (p.type === 'task_complete') {
@@ -171,7 +250,6 @@ export function parseRolloutTelemetry(
       }
     }
 
-    if (rateLimits && seenTaskComplete) break;
   }
 
   if (rateLimits) {
@@ -180,7 +258,24 @@ export function parseRolloutTelemetry(
     if (headMeta.sourceClient) rateLimits.sourceClient = headMeta.sourceClient;
   }
 
-  return { rateLimits, codexErrorInfo };
+  const first = samples.at(-1);
+  const last = samples[0];
+  const usage: RunUsage | null = first && last
+    ? {
+      ...(last.total.inputTokens >= first.total.inputTokens && last.total.outputTokens >= first.total.outputTokens
+        ? rolloutDelta(first, last) : samples.map(sample => sample.last).reduce(sumTokenUsage)),
+      source: 'rollout',
+      steps: samples.length,
+      firstStepInputTokens: first.last.inputTokens,
+      firstStepCachedInputTokens: first.last.cachedInputTokens,
+      contextTokens: last.last.inputTokens,
+      ...(last.contextWindow !== undefined ? { contextWindow: last.contextWindow } : {}),
+      ...context,
+      sessionTotal: last.total,
+    }
+    : null;
+  const sawRunStart = options?.fromStart === true || sawBoundary || earliestTimestamp < sinceMs;
+  return { rateLimits, codexErrorInfo, usage, sawRunStart };
 }
 
 async function readTailChunk(
@@ -242,7 +337,8 @@ async function attachHeadMetaIfNeeded(
 export async function readSessionTelemetry(
   id?: string,
   codexHome?: string,
-): Promise<{ rateLimits: CodexRateLimitsSnapshot | null; codexErrorInfo: string | null } | null> {
+  options?: RunTelemetryOptions,
+): Promise<RolloutTelemetry | null> {
   if (!id || !/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(id)) return null;
   const root = codexHome || process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
   const file =
@@ -250,9 +346,17 @@ export async function readSessionTelemetry(
     (await findRollout(path.join(root, 'archived_sessions'), id));
   if (!file) return null;
   try {
-    const chunk = await readTailChunk(file);
-    if (!chunk?.text) return null;
-    const telemetry = parseRolloutTelemetry(chunk.text, id);
+    let chunk = await readTailChunk(file);
+    if (!chunk) return null;
+    let telemetry = parseRolloutTelemetry(chunk.text, id, { ...options, fromStart: chunk.fromStart });
+    if (!chunk.fromStart && !telemetry.sawRunStart) {
+      const expanded = await readTailChunk(file, 2 * 1024 * 1024);
+      if (expanded?.text) {
+        chunk = expanded;
+        telemetry = parseRolloutTelemetry(chunk.text, id, { ...options, fromStart: chunk.fromStart });
+      }
+    }
+    if (!chunk.text) return null;
     await attachHeadMetaIfNeeded(file, telemetry.rateLimits, chunk.fromStart);
     return telemetry;
   } catch {

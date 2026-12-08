@@ -7,7 +7,9 @@ import type {
   ProcessPhase,
   ReasoningEffort,
   SandboxMode,
+  TokenUsageCounts,
 } from '../shared/types.ts';
+import { parseCodexUsageCounts, sumTokenUsage } from '../shared/usage.ts';
 import { canonicalizeCwd, terminateProcessTree } from './git-utils.ts';
 
 const MAX_STDOUT_LINE_BUFFER = 256_000;
@@ -71,6 +73,7 @@ export interface ParsedCodexEvent {
   terminalLine?: string;
   failedMessage?: string;
   completed?: boolean;
+  usage?: TokenUsageCounts;
 }
 
 export interface RunnerExecutionOptions {
@@ -108,6 +111,7 @@ export interface RunnerExecutionResult {
   sessionId: string | null;
   lastMessage: string;
   errorMessage: string | null;
+  usage?: TokenUsageCounts | null;
 }
 
 export interface RunningHandle {
@@ -142,9 +146,11 @@ export function parseCodexJsonlLine(rawLine: string): ParsedCodexEvent {
     }
 
     if (type === 'turn.completed') {
+      const usage = parseCodexUsageCounts(obj.usage);
       return {
         completed: true,
         logLine: '[turn.completed] ok',
+        ...(usage ? { usage } : {}),
       };
     }
 
@@ -603,6 +609,7 @@ export class CodexCliRunner implements AgentRunner {
       let sessionId: string | null = options.resumeSessionId?.trim() || null;
       let lastAgentMessage = '';
       let failedMessage: string | null = null;
+      let usage: TokenUsageCounts | undefined;
       let stderrTail = '';
       let sandboxInitHint: string | null = null;
       let observedExitCode: number | null = null;
@@ -714,6 +721,7 @@ export class CodexCliRunner implements AgentRunner {
           sessionId,
           lastMessage: finalMessage,
           errorMessage: hint ? `${errMsg}\n${hint}` : errMsg,
+          ...(usage ? { usage } : {}),
         });
       };
 
@@ -728,6 +736,9 @@ export class CodexCliRunner implements AgentRunner {
         }
         if (parsed.failedMessage) {
           failedMessage = parsed.failedMessage;
+        }
+        if (parsed.usage) {
+          usage = usage ? sumTokenUsage(usage, parsed.usage) : parsed.usage;
         }
         if (parsed.logLine) {
           options.onLogLine?.(parsed.logLine, parsed.terminalLine);

@@ -6,6 +6,7 @@ import type {
   BridgeTask,
   HourlyCounterState,
   ProcessState,
+  RunUsage,
   TaskLimitInfo,
   TemplateSuite,
 } from '../shared/types.ts';
@@ -18,6 +19,7 @@ import {
   normalizeModelOptions,
   normalizeReasoningEffort,
 } from '../shared/default-presets.ts';
+import { normalizeTokenUsageCounts, tokenCount } from '../shared/usage.ts';
 import { canonicalizeCwd } from './git-utils.ts';
 import { desktopDelivery } from './desktop-wake.ts';
 
@@ -88,6 +90,33 @@ function normalizeLimitInfo(raw: unknown): TaskLimitInfo | null | undefined {
       ? { codexErrorInfo: obj.codexErrorInfo }
       : {}),
     ...(obj.rateLimits && typeof obj.rateLimits === 'object' ? { rateLimits: obj.rateLimits } : {}),
+  };
+}
+
+function normalizeRunUsage(raw: unknown): RunUsage | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as Partial<RunUsage>;
+  if (obj.source !== 'rollout' && obj.source !== 'stdout') return undefined;
+  const counts = normalizeTokenUsageCounts(raw);
+  if (!counts) return undefined;
+  const steps = tokenCount(obj.steps);
+  const firstStepInputTokens = tokenCount(obj.firstStepInputTokens);
+  const firstStepCachedInputTokens = tokenCount(obj.firstStepCachedInputTokens);
+  const contextTokens = tokenCount(obj.contextTokens);
+  const contextWindow = tokenCount(obj.contextWindow);
+  const sessionTotal = normalizeTokenUsageCounts(obj.sessionTotal);
+  return {
+    ...counts,
+    source: obj.source,
+    ...(steps !== undefined ? { steps } : {}),
+    ...(firstStepInputTokens !== undefined ? { firstStepInputTokens } : {}),
+    ...(firstStepInputTokens !== undefined && firstStepCachedInputTokens !== undefined
+      ? { firstStepCachedInputTokens: Math.min(firstStepCachedInputTokens, firstStepInputTokens) } : {}),
+    ...(contextTokens !== undefined ? { contextTokens } : {}),
+    ...(contextWindow !== undefined ? { contextWindow } : {}),
+    ...(typeof obj.resolvedModel === 'string' && obj.resolvedModel.trim() ? { resolvedModel: obj.resolvedModel.trim() } : {}),
+    ...(typeof obj.resolvedEffort === 'string' && obj.resolvedEffort.trim() ? { resolvedEffort: obj.resolvedEffort.trim() } : {}),
+    ...(sessionTotal ? { sessionTotal } : {}),
   };
 }
 
@@ -224,6 +253,10 @@ export class BridgeStore {
         cwd: typeof t.cwd === 'string' && t.cwd.trim() ? canonicalizeCwd(t.cwd) : '',
         model: typeof t.model === 'string' ? t.model.trim() : '',
         reasoningEffort: normalizeReasoningEffort(t.reasoningEffort),
+        events: (Array.isArray(t.events) ? t.events : []).map(({ usage, ...event }) => {
+          const normalizedUsage = normalizeRunUsage(usage);
+          return normalizedUsage ? { ...event, usage: normalizedUsage } : event;
+        }),
         process: proc,
         ...(normalizedLimitInfo ? { limitInfo: normalizedLimitInfo } : {}),
         consecutiveFailures: Number.isSafeInteger(t.consecutiveFailures) && t.consecutiveFailures! >= 0

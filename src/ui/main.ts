@@ -17,6 +17,7 @@ import type {
   DoctorReport,
   RateLimitWindow,
   ReasoningEffort,
+  RunUsage,
   SandboxMode,
   TaskEvent,
   TaskLimitInfo,
@@ -39,6 +40,15 @@ import {
   REASONING_EFFORT_OPTIONS,
   normalizeReasoningEffort,
 } from '../shared/default-presets.ts';
+import {
+  aggregateTaskUsage,
+  computeCacheHitRate,
+  formatHitRate,
+  formatTokenCount,
+  formatUsageInline,
+  uncachedInputTokens,
+  type TaskUsageSummary,
+} from '../shared/usage.ts';
 import { timelineWithLogs } from './timeline-logs.ts';
 
 const transcriptMarkdown = new MarkdownIt({ html: false }).disable(['image', 'link', 'autolink']);
@@ -976,6 +986,64 @@ function snapshotButton(event: TaskEvent): string {
   return `<button class="btn-ghost btn-sm" data-session-run="${esc(event.id)}">面板查看</button>`;
 }
 
+function firstStepHitRate(usage: RunUsage): string {
+  const { firstStepInputTokens, firstStepCachedInputTokens } = usage;
+  return firstStepInputTokens !== undefined && firstStepCachedInputTokens !== undefined
+    ? `首步 ${formatHitRate(computeCacheHitRate(firstStepInputTokens, firstStepCachedInputTokens))}` : '';
+}
+
+function contextUsage(usage: RunUsage): string {
+  const { contextTokens, contextWindow } = usage;
+  return contextTokens !== undefined && contextWindow !== undefined && contextWindow > 0
+    ? `${formatTokenCount(contextTokens)} / ${formatTokenCount(contextWindow)} (${formatHitRate(contextTokens / contextWindow)})`
+    : '';
+}
+
+function runUsageBadge(usage?: RunUsage): string {
+  if (!usage) return '';
+  const rate = computeCacheHitRate(usage.inputTokens, usage.cachedInputTokens);
+  const tone = rate === null ? '' : rate >= 0.7 ? ' is-ok' : rate < 0.3 ? ' is-warn' : '';
+  const title = [formatUsageInline(usage), firstStepHitRate(usage), usage.steps !== undefined ? `${usage.steps} 次请求` : '']
+    .filter(Boolean).join(' · ');
+  return `<span class="run-usage-badge tabular${tone}" title="${esc(title)}">缓存 ${formatHitRate(rate)} · ${formatTokenCount(usage.totalTokens)}</span>`;
+}
+
+function renderTaskUsage(usage: TaskUsageSummary): string {
+  const context = contextUsage(usage);
+  const items = [
+    `缓存命中 ${formatHitRate(computeCacheHitRate(usage.inputTokens, usage.cachedInputTokens))}`,
+    firstStepHitRate(usage),
+    `输入 ${formatTokenCount(usage.inputTokens)}（未命中 ${formatTokenCount(uncachedInputTokens(usage))}）`,
+    `输出 ${formatTokenCount(usage.outputTokens)}${usage.reasoningOutputTokens ? `（推理 ${formatTokenCount(usage.reasoningOutputTokens)}）` : ''}`,
+    context ? `上下文 ${context}` : '',
+    usage.runCount > 1 ? `累计 ${usage.runCount} 轮` : '',
+  ];
+  return `<div class="task-usage-strip tabular">${items.filter(Boolean).map(item => `<span>${esc(item)}</span>`).join('')}</div>`;
+}
+
+function runUsageDetails(usage: RunUsage): [string, string][] {
+  const { inputTokens, cachedInputTokens, outputTokens, totalTokens, reasoningOutputTokens,
+    cacheWriteInputTokens, resolvedModel, resolvedEffort, steps, sessionTotal } = usage;
+  const rows: [string, string][] = [];
+  if (resolvedModel) rows.push(['实际模型', [resolvedModel, resolvedEffort].filter(Boolean).join(' · ')]);
+  const rates = [formatHitRate(computeCacheHitRate(inputTokens, cachedInputTokens)), firstStepHitRate(usage)].filter(Boolean);
+  rows.push(['缓存命中', [
+    ...rates, `已缓存 ${formatTokenCount(cachedInputTokens)} / 未命中 ${formatTokenCount(uncachedInputTokens(usage))}`,
+  ].join(' · ')]);
+  const counts = [`总计 ${formatTokenCount(totalTokens)}`, `输入 ${formatTokenCount(inputTokens)}`, `输出 ${formatTokenCount(outputTokens)}`];
+  if (reasoningOutputTokens !== undefined) counts.push(`推理 ${formatTokenCount(reasoningOutputTokens)}`);
+  if (cacheWriteInputTokens !== undefined) counts.push(`缓存写入 ${formatTokenCount(cacheWriteInputTokens)}`);
+  if (steps !== undefined) counts.push(`${steps} 次请求`);
+  rows.push(['Token 消耗', counts.join(' · ')]);
+  const context = contextUsage(usage);
+  if (context) rows.push(['上下文窗口', context]);
+  if (sessionTotal && sessionTotal.totalTokens !== totalTokens) {
+    rows.push(['会话累计', formatUsageInline(sessionTotal)]);
+  }
+  rows.push(['用量来源', usage.source === 'rollout' ? '本地 rollout' : 'CLI stdout']);
+  return rows;
+}
+
 function renderRunDetails(task: BridgeTask, run?: TaskEvent): string {
   if (!run) return '';
   const rows: [string, string][] = [
@@ -988,6 +1056,7 @@ function renderRunDetails(task: BridgeTask, run?: TaskEvent): string {
     rows.push(['启动', `${role === 'review' ? '审核' : '执行'} CLI · ${resumed ? '续跑' : '新会话'} · ${sandbox}`],
       ['派发配置', `${model || 'CLI 默认模型'} · ${reasoningEffort || 'CLI 默认思考强度'}`]);
   }
+  if (run.usage) rows.push(...runUsageDetails(run.usage));
   // 进程、验收和通知是任务上的最新状态，不能挪到早期轮次。
   if (run.timestamp === task.startedAt) {
     const proc = task.process;
@@ -1015,7 +1084,7 @@ function renderRunDetails(task: BridgeTask, run?: TaskEvent): string {
     } else if (!wake) rows.push(['完成通知', '本轮未登记自动回传目标']);
   }
   return `<dl class="run-facts">${rows.map(([label, value]) =>
-    `<div><dt>${esc(label)}</dt><dd>${esc(value)}</dd></div>`,
+    `<div><dt>${esc(label)}</dt><dd class="tabular">${esc(value)}</dd></div>`,
   ).join('')}</dl>`;
 }
 
@@ -1031,7 +1100,7 @@ function renderRunRecord(task: BridgeTask, run: TaskEvent, text: string, failed 
   return `<section class="run-step">
     <div class="run-step-head">
       <span class="run-step-label"><span class="dot ${failed ? 'dot-danger' : 'dot-muted'}"></span>${failed ? 'Codex CLI 执行失败' : 'Codex CLI 执行记录'}</span>
-      <div class="run-step-actions"><time class="muted mono tabular">${formatClock(run.timestamp)}</time>${snapshotButton(run)}</div>
+      <div class="run-step-actions">${runUsageBadge(run.usage)}<time class="muted mono tabular">${formatClock(run.timestamp)}</time>${snapshotButton(run)}</div>
     </div>
     ${text ? timelineCard(task.id, `run:${run.id}`, '运行结果', `<pre class="pre-block">${esc(text)}</pre>`, text) : ''}
     ${renderRunDisclosures(task, run)}
@@ -1111,6 +1180,7 @@ function renderStage(): void {
   const worktree = task.worktree ? `${task.worktree.cwd} → ${task.worktree.target}` : '-';
   const { events, unassignedLogs } = timelineWithLogs(task);
   const limitInfo = buildFallbackLimitInfo(task);
+  const usage = aggregateTaskUsage(task);
   let html = `<header class="thread-header">
     <div class="thread-title-row">
       <h1 class="thread-title truncate" title="${esc(task.title)}">${esc(task.title)}</h1>
@@ -1139,6 +1209,7 @@ function renderStage(): void {
         .map((value, i) => `<span class="micro-chip truncate ${i ? 'mono' : ''}" title="${esc(value)}">${esc(value)}</span>`).join('')}
     </div>
     ${renderPrompt(`${task.id}:spec`, task.draftPrompt || '请在下方输入任务指令')}
+    ${usage ? renderTaskUsage(usage) : ''}
     ${disclosure(task.id, 'spec:meta', '任务标识与目录', `
       <dl class="run-facts task-facts">
         <div><dt>cwd</dt><dd class="mono truncate" title="${esc(task.cwd)}">${esc(task.cwd)}</dd></div>
@@ -1146,6 +1217,7 @@ function renderStage(): void {
         <div><dt>Task ID</dt><dd class="row mono"><span class="truncate" title="${taskId}">${taskId}</span> <button class="link-btn shrink-0" data-copy-task-id="${taskId}" aria-label="复制 Task ID">复制</button></dd></div>
         <div><dt>来源会话 ID</dt><dd class="mono truncate" title="${esc(task.conversationId || '-')}">${esc(task.conversationId || '-')}</dd></div>
         <div><dt>Codex 会话 ID</dt><dd class="mono truncate" title="${esc(task.codexSessionId || '-')}">${esc(task.codexSessionId || '-')}</dd></div>
+        ${usage ? `<div><dt>累计用量</dt><dd class="tabular">${esc(formatUsageInline(usage))}</dd></div>` : ''}
       </dl>
       ${unassignedLogs ? renderExecutionLog(task.id, { id: 'legacy-unassigned', kind: 'run', text: unassignedLogs, timestamp: task.createdAt }, '无法关联轮次的旧日志') : ''}
     `, 'prompt-meta-disclosure')}
@@ -1175,6 +1247,7 @@ function renderStage(): void {
         <div class="run-step-head">
           <span class="run-step-label"><span class="diff-mini-add row">${ico('check', 'ico-sm')}</span>Codex 完成</span>
           <div class="run-step-actions">
+            ${runUsageBadge(run?.usage)}
             ${session ? `<span class="muted mono" title="${esc(session)}">${esc(session.slice(0, 8))}</span>` : ''}
             <time class="muted mono tabular">${formatClock(ev.timestamp)}</time>
             ${snapshotButton(run ?? ev)}

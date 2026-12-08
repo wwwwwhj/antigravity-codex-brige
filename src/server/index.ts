@@ -34,6 +34,7 @@ import {
   isWindowExpired,
 } from '../shared/rate-limit.ts';
 import { getReworkStopReason } from '../shared/task-guards.ts';
+import { aggregateTaskUsage, computeCacheHitRate, formatUsageInline } from '../shared/usage.ts';
 
 function getLatestLogTail(task: BridgeTask, maxChars = 3000): string {
   for (let i = task.events.length - 1; i >= 0; i--) {
@@ -118,11 +119,13 @@ function formatTaskDetail(
   const elapsedSec = (Math.max(0, task.elapsedMs) / 1000).toFixed(1);
   const limitSummary = formatLimitSummaryLine(task);
   const logTail = includeLogs ? getLatestLogTail(task, 3000) : '';
+  const usage = aggregateTaskUsage(task);
 
   return [
     `任务: ${task.title} (${task.id})`,
     `状态: ${task.status} | 耗时: ${elapsedSec}s | 规格: ${modelMeta} | 来源会话: ${task.conversationTitle} (#${task.conversationId})${procSummary}`,
     `目录: ${task.cwd} (分支: ${task.branch}) | Codex Session: ${task.codexSessionId || '无'}`,
+    usage ? `用量与缓存: ${formatUsageInline(usage)}${usage.runCount > 1 ? ` (累计 ${usage.runCount} 轮)` : ''}` : '',
     limitSummary,
     `\nCodex 摘要:\n${task.lastMessage || task.errorMessage || '(暂无)'}`,
     `\n改动文件:\n${filesSummary}`,
@@ -190,6 +193,7 @@ function buildReviewLoopFooter(tasks: BridgeTask[], settings: BridgeSettings): s
 }
 
 function summarizeTaskMeta(task: BridgeTask) {
+  const usage = aggregateTaskUsage(task);
   return {
     id: task.id,
     title: task.title,
@@ -209,6 +213,12 @@ function summarizeTaskMeta(task: BridgeTask) {
     phase: task.process?.phase ?? 'idle',
     lastEventAt: task.process?.lastEventAt ?? null,
     errorMessage: task.errorMessage,
+    ...(usage ? { usage: {
+      inputTokens: usage.inputTokens,
+      cachedInputTokens: usage.cachedInputTokens,
+      outputTokens: usage.outputTokens,
+      cacheHitRate: computeCacheHitRate(usage.inputTokens, usage.cachedInputTokens),
+    } } : {}),
     ...(task.limitInfo ? { limitInfo: task.limitInfo } : {}),
     updatedAt: task.updatedAt,
   };

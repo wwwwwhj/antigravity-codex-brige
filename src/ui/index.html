@@ -904,6 +904,28 @@
       align-items: center;
       gap: 6px;
       flex-shrink: 0;
+      flex-wrap: wrap;
+      max-width: 100%;
+    }
+    .run-usage-badge {
+      padding: 2px 7px;
+      border: 1px solid var(--border-secondary);
+      border-radius: 999px;
+      color: var(--text-secondary);
+      font-size: 11px;
+      white-space: nowrap;
+    }
+    .run-usage-badge.is-ok { color: var(--tone-ok); }
+    .run-usage-badge.is-warn { color: var(--tone-warn); }
+    .task-usage-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 3px 12px;
+      color: var(--text-secondary);
+      font-size: 12px;
+    }
+    .task-usage-strip > span {
+      white-space: nowrap;
     }
 
     /* Collapsible timeline card for long/older items */

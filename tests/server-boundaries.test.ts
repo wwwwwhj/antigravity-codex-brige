@@ -37,11 +37,29 @@ it('isolates panel data and admits one server per data directory', async (t) => 
   fixtureTasks[0].status = 'done';
   fixtureTasks[0].logs = 'PRIVATE_LOG_MARKER'.repeat(4000);
   fixtureTasks[0].events.push({ id: 'history', kind: 'spec', timestamp: new Date().toISOString(), text: 'PRIVATE_HISTORY_MARKER'.repeat(4000) });
+  const usageTime = new Date().toISOString();
+  fixtureTasks[0].events.push(
+    { id: 'used', kind: 'run', timestamp: usageTime, text: '', usage: {
+      source: 'rollout', inputTokens: 200, cachedInputTokens: 180, outputTokens: 20, totalTokens: 220,
+      steps: -1, contextWindow: 'invalid', sessionTotal: { inputTokens: 'invalid' },
+    } },
+    { id: 'used-again', kind: 'run', timestamp: usageTime, text: '', usage: {
+      source: 'stdout', inputTokens: 100, cachedInputTokens: 60, outputTokens: 10, totalTokens: 110,
+    } },
+    { id: 'invalid', kind: 'run', timestamp: usageTime, text: '', usage: { source: 'stdout', inputTokens: 'invalid' } },
+  );
   fixtureTasks[0].files = [{ path: 'test.ts', absPath: path.join(dir, 'test.ts'), status: 'M', additions: 1, deletions: 0, diff: 'PRIVATE_DIFF_MARKER'.repeat(4000) }];
   fs.writeFileSync(tasksPath, JSON.stringify(fixtureTasks), 'utf8');
   const next = await connect();
   const state = await next.callTool({ name: 'app_get_state', arguments: {} });
   assert.match(JSON.stringify(state), /private project instructions/);
+  const { snapshot } = state.structuredContent as {
+    snapshot: { tasks: { events: { id: string; usage?: object }[] }[] };
+  };
+  assert.deepEqual(snapshot.tasks[0].events.find(event => event.id === 'used')?.usage, {
+    source: 'rollout', inputTokens: 200, cachedInputTokens: 180, outputTokens: 20, totalTokens: 220,
+  });
+  assert.equal(snapshot.tasks[0].events.find(event => event.id === 'invalid')?.usage, undefined);
   type Versions = Record<string, string>;
   const known = (state.structuredContent as { taskVersions: Versions }).taskVersions;
   const poll = async (known_versions: Versions) => {
@@ -74,6 +92,8 @@ it('isolates panel data and admits one server per data directory', async (t) => 
   const listedStr = JSON.stringify(listed);
   assert.match(listedStr, /Test/);
   assert.doesNotMatch(listedStr, /private project instructions/);
+  const usage = { inputTokens: 300, cachedInputTokens: 240, outputTokens: 30, cacheHitRate: 0.8 };
+  assert.deepEqual((listed.structuredContent as { tasks: { usage: unknown }[] }).tasks[0].usage, usage);
 
   // Both text and structuredContent must respect the requested detail budget.
   const taskId = fixtureTasks[0].id;
@@ -81,6 +101,8 @@ it('isolates panel data and admits one server per data directory', async (t) => 
     task_id: taskId, include_logs: false, max_diff_chars: 0,
   } });
   assert.doesNotMatch(JSON.stringify(compact), /PRIVATE_(LOG|DIFF|HISTORY)_MARKER|private project instructions/);
+  assert.match(JSON.stringify(compact.content), /用量与缓存: 缓存命中 80% · 输入 300.*总计 330 \(累计 2 轮\)/);
+  assert.deepEqual((compact.structuredContent as { task: { usage?: unknown } }).task.usage, usage);
   const detail = await next.callTool({ name: 'get_codex_task', arguments: {
     task_id: taskId, include_logs: true, max_diff_chars: 100,
   } });
