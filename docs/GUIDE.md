@@ -38,7 +38,11 @@ npm run install-plugin
 3. 执行 `npm run install-plugin` 构建并安装插件。
 4. 在 Antigravity 的 **MCP Servers** 中重启或刷新 `codex-bridge_codex_bridge`。
 
-各版本的变更和升级说明见 [CHANGELOG.md](../CHANGELOG.md)。后续每次迭代发版时，需同步更新 `CHANGELOG.md` 以及 `plugin/plugin.json`、`package.json`、`src/server/index.ts`、`README.md` 中的版本号。
+各版本的变更和升级说明见 [CHANGELOG.md](../CHANGELOG.md)。
+
+### 让 Agent 发版
+
+在此仓库的会话中对 Agent 说「发版」，它会按仓库规则确定版本、验证项目、提交并打 tag、推送到 GitHub，再发布带中文说明的 GitHub Release。也可以说「发版 vX.Y.Z」指定版本，或说「仅本地发版」将流程执行到创建本地 tag。正式发版需要 Git 推送权限及已登录的 GitHub CLI。详见 [发版流程](../AGENTS.md#发版流程)。
 
 ## 面板入门与常用提示词
 

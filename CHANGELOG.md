@@ -2,7 +2,7 @@
 
 本文件按版本记录项目的重要变更，最新版本列在最前。
 
-**每次发版须按 [AGENTS.md](AGENTS.md) 同步更新 `CHANGELOG.md`、`package.json`、`plugin/plugin.json`、`src/server/index.ts` 和 `README.md` 中的版本号（依赖变更时同步更新 `package-lock.json`），在 `main` 的发版提交上创建带附注的 SemVer Git Tag `vX.Y.Z`，并在用户要求推送发版时将 `main` 和对应 tag 一并推送。**
+**发版按 [AGENTS.md 的发版流程](AGENTS.md#发版流程) 执行。正式发版时，将对应版本的正文用作 GitHub Release 的中文说明。**
 
 ## [0.7.1] - 2026-12-08
 
