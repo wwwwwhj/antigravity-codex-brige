@@ -4,6 +4,17 @@
 
 **每次发版须按 [AGENTS.md](AGENTS.md) 同步更新 `CHANGELOG.md`、`package.json`、`plugin/plugin.json`、`src/server/index.ts` 和 `README.md` 中的版本号（依赖变更时同步更新 `package-lock.json`），在 `main` 的发版提交上创建带附注的 SemVer Git Tag `vX.Y.Z`，并在用户要求推送发版时将 `main` 和对应 tag 一并推送。**
 
+## [0.7.1] - 2026-12-08
+
+### 修复与加固
+
+- **Windows 运行中升级**。Antigravity 占用插件目录、导致目录重命名返回 `EBUSY` 或 `EPERM` 时，`scripts/install-plugin.mjs` 会逐文件原子替换，先更新构建产物和嵌套资源，最后更新清单。Antigravity 可在升级期间继续运行。
+- **安装回归测试**。覆盖首次安装、目录交换和备份、Windows 文件级回退的更新顺序与清理，以及产物不完整时保留原安装。
+
+### 升级说明
+
+- 更新到 v0.7.1 后运行 `npm run install-plugin`，并在 Antigravity 的 **MCP Servers** 设置中重启或刷新 `codex-bridge_codex_bridge`。
+
 ## [0.7.0] - 2026-12-08
 
 ### 新增功能

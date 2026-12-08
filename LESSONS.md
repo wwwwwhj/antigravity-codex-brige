@@ -48,3 +48,10 @@
 - **根因**：以快照插入顺序渲染任务、按内容换行或条件插入横幅都会改变布局。构建产物在宿主 iframe 中运行，受资源加载策略约束。
 - **规则**：项目按 cwd 排序、分支按名称排序、任务按 `createdAt` 降序和 ID 升序。线程元信息使用固定网格和 `-` 占位，提示与展开的限额详情放在浮层。`dist/app.html` 保持自包含，使用 `default-src 'none'`，仅为内联脚本和样式声明例外。导入 MCP SDK 前关闭 Zod 的动态代码校验优化，避免 SDK 初始化探测 `eval`。见 [main.ts](src/ui/main.ts)、[index.html](src/ui/index.html) 和 [build.mjs](scripts/build.mjs)。
 - **回归检查**：现有用例覆盖面板工具边界、快照增量和旧日志归属。浏览器复核时，在窄/宽视口中改变快照顺序、任务状态和进程字段，比较任务顺序、执行区域和 Diff 坐标，并检查 CSP 违规事件。见 [server-boundaries.test.ts](tests/server-boundaries.test.ts) 和 [timeline-logs.test.ts](tests/timeline-logs.test.ts)。
+
+## 8. Windows 运行中插件目录重命名 EBUSY 与文件级原子回退
+
+- **症状**：Antigravity 正在运行时，安装器重命名现有插件目录，报 `EBUSY` 或 `EPERM`，导致升级中断。
+- **根因**：Windows 上运行中的进程可能持有目录或其子项的句柄，阻止目录重命名。单个目标文件仍可能允许原子替换。
+- **规则**：在 `plugins/` 旁暂存并校验完整产物，优先交换目录。仅在 Windows 上移走原目录遇到上述错误时，使用同目录临时文件逐文件原子替换。短时文件锁做有限重试，失败时清理临时文件。先替换构建产物和嵌套资源，再更新根清单，最后替换 `plugin.json`。
+- **回归检查**：覆盖首次安装、目录交换与回滚、Windows 文件级回退的顺序、重试与清理，以及缺少产物时保留原安装。见 [install-plugin.test.ts](tests/install-plugin.test.ts)。
