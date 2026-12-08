@@ -1,6 +1,6 @@
 # Antigravity Codex Bridge
 
-v0.8.1 是一款将 Antigravity 接入本地官方 Codex CLI 的 MCP App 插件，支持长任务委派、验收与自动返工。
+v0.8.2 是一款将 Antigravity 接入本地官方 Codex CLI 的 MCP App 插件，支持长任务委派、验收与自动返工。
 
 > [!IMPORTANT]
 > **本地官方 CLI，零凭证接触**：直接调用本机已登录的官方 Codex，不读取、不中转 `~/.codex/auth.json` 或任何凭证，无反代、无号池，遵循官方沙箱与限流护栏。详见[合规性与账号安全说明](docs/SECURITY.md)。

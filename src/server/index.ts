@@ -269,7 +269,7 @@ let scheduler!: BridgeScheduler;
 const server = new Server(
   {
     name: 'codex-bridge',
-    version: '0.8.1',
+    version: '0.8.2',
   },
   {
     capabilities: {

@@ -1,6 +1,6 @@
 {
   "name": "antigravity-codex-bridge",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "private": true,
   "type": "module",
   "description": "Orca-style Antigravity MCP App plugin for orchestrating local official Codex CLI tasks with manual approval, multi-set templates, cross-project session attribution, and global concurrency limits.",
