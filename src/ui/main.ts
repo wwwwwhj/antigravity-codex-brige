@@ -5,6 +5,7 @@ import {
   getEffectiveRole,
   hasResumableSession,
   isReusableConversationId,
+  participatesInConversationSession,
 } from '../shared/task-guards.ts';
 import type { App } from '@modelcontextprotocol/ext-apps';
 import { z } from 'zod';
@@ -703,14 +704,14 @@ function computeGuard(task: BridgeTask, useConversationSession = true): { blocke
     ? task.isolatedRun
     : task.worktree || (settings.worktreeMode && task.sandbox === 'workspace-write');
   if (settings.conversationSessionReuse && useConversationSession && !task.ephemeral &&
-      !isolate && isReusableConversationId(task.conversationId)) {
+      isReusableConversationId(task.conversationId)) {
     const cwdKey = (cwd: string) => /^[a-z]:[\\/]|^\\\\/i.test(cwd) ? cwd.toLowerCase() : cwd;
-    const conflict = working.find((w) =>
-      w.id !== task.id && !w.ephemeral && !w.isolatedRun &&
+    const matches = (w: BridgeTask) =>
+      w.id !== task.id && !w.ephemeral && participatesInConversationSession(w) &&
       w.conversationId.trim() === task.conversationId.trim() && cwdKey(w.cwd) === cwdKey(task.cwd) &&
       w.sandbox === task.sandbox && getEffectiveRole(w) === getEffectiveRole(task) &&
-      (w.model || '') === (task.model || ''),
-    );
+      (w.model || '') === (task.model || '');
+    const conflict = working.find(matches) ?? tasks.find(w => w.status === 'queued' && matches(w));
     if (conflict) {
       return {
         blocked: true,
@@ -1526,7 +1527,8 @@ function renderComposer(): void {
   document.getElementById('composer-cli-hint')!.textContent =
     `codex exec --sandbox ${task.sandbox}${modelFlag}${effortFlag}${task.ephemeral ? ' --ephemeral' : ''} -C ${task.cwd}`;
 
-  const guard = computeGuard(task, !task.startedAt);
+  const guard = computeGuard(task, !task.startedAt || Boolean(task.worktree) ||
+    Boolean(uiState.snapshot?.settings.worktreeMode && task.sandbox === 'workspace-write'));
   const guardEl = document.getElementById('composer-guard')!;
   const btn = document.getElementById('btn-primary-action') as HTMLButtonElement;
   const continueBtn = document.getElementById('btn-continue') as HTMLButtonElement;
@@ -1801,7 +1803,7 @@ function renderInspector(): void {
               ${switchButton('toggle-autoresume', '返工自动续跑原会话', s.autoResumeRework !== false)}
             </div>
             <div class="setting-row">
-              <div><div class="setting-label">同对话复用 Codex 会话</div><div class="setting-hint">默认关闭。开启后，同一 AGY 对话内同目录、同权限、同角色且同模型的新任务会自动串行排队并续跑同一 Codex 会话以提高缓存命中率；传 resume_session=false 可单次新开会话</div></div>
+              <div><div class="setting-label">同对话复用 Codex 会话</div><div class="setting-hint">默认关闭。同一 AGY 对话中同目录、同权限、同角色且同模型的任务串行续跑 Codex 会话。同时开启「独立工作树」时，匹配的写任务在同一工作树中串行续跑。新写任务可传 resume_session=false，单次新开独立工作树与会话。</div></div>
               ${switchButton('toggle-conv-reuse', '同对话复用 Codex 会话', Boolean(s.conversationSessionReuse))}
             </div>
             <div class="setting-row">
@@ -1843,7 +1845,7 @@ function renderInspector(): void {
               ${switchButton('toggle-wslock', '同目录写保护锁', s.workspaceWriteLock)}
             </div>
             <div class="setting-row">
-              <div><div class="setting-label">独立工作树</div><div class="setting-hint">写任务在项目的 .worktree 目录中执行，验收后合入本地目标分支。失败保留工作树，Bridge 不自动安装依赖。</div></div>
+              <div><div class="setting-label">独立工作树</div><div class="setting-hint">写任务在项目的 .worktree 目录中执行，验收后合入目标分支。失败保留工作树，Bridge 不自动安装依赖。同时开启「同对话复用 Codex 会话」时，同对话匹配的写任务复用同一工作树。空闲超时或关闭任一开关后清理干净的空闲工作树，不同对话仍可并发隔离。</div></div>
               ${switchButton('toggle-worktree', '独立工作树', s.worktreeMode)}
             </div>
             <div class="setting-row">

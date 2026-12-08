@@ -363,7 +363,7 @@ const TOOLS = [
         resume_session: {
           type: 'boolean',
           description:
-            'Optional: when re-dispatching an existing task_id for review fixes, resume its previous Codex session via `codex exec resume` (defaults to panel autoResumeRework preset when cwd/sandbox are unchanged and ephemeral is false). New tasks can reuse a session when conversationSessionReuse is enabled. Set false to force a fresh session and bypass the conversation reuse lock.',
+        'Optional: when re-dispatching an existing task_id for review fixes, resume its previous Codex session via `codex exec resume` (defaults to panel autoResumeRework preset when cwd/sandbox are unchanged and ephemeral is false). Matching new tasks can reuse a session when conversationSessionReuse is enabled and share a worktree for writes when worktreeMode is also enabled. Set false to start a fresh session, bypass the conversation reuse lock, and give a new isolated write task its own worktree.',
         },
         wait_seconds: {
           type: 'number',
@@ -1113,7 +1113,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         `- 可选模型列表: ${s.modelOptions.length ? s.modelOptions.join(', ') : '(空)'}`,
         `- 默认权限: ${s.defaultSandbox} | 默认 --ephemeral: ${s.defaultEphemeral} | 允许自动验收命令: ${s.allowAutoVerify}`,
         `- 委派闭环模式: ${s.delegationLoopMode} | 返工自动续跑原会话: ${s.autoResumeRework}`,
-          `- 同对话复用 Codex 会话: ${s.conversationSessionReuse ? (s.conversationSessionIdleMinutes > 0 ? `开启（空闲 ${s.conversationSessionIdleMinutes} 分钟换新）` : '开启（不限空闲时长）') : '关闭'}`,
+        `- 同对话复用 Codex 会话: ${s.conversationSessionReuse ? (s.conversationSessionIdleMinutes > 0 ? `开启（空闲 ${s.conversationSessionIdleMinutes} 分钟换新）` : '开启（不限空闲时长）') : '关闭'}`,
+        `- 独立工作树: ${s.worktreeMode ? '开启' : '关闭'}${s.worktreeMode && s.conversationSessionReuse ? '（同对话写任务串行复用同一工作树，不同对话并发隔离）' : ''}`,
         `- 并发槽位: ${snap.runningCount}/${s.maxConcurrent} 运行中, ${snap.queuedCount} 排队中 | 超限策略: ${s.overflowPolicy} | 同目录写锁: ${s.workspaceWriteLock}`,
         `- 单次超时上限: ${s.timeoutMinutes === 0 ? '不限' : `${s.timeoutMinutes} 分钟`} | 每小时软上限: ${snap.hourlyCounter.count}/${s.hourlyCap === 0 ? '不限' : s.hourlyCap}`,
         `- 自动扫描本机 Codex 额度: ${s.observeLocalQuota ? '开启' : '关闭'}`,

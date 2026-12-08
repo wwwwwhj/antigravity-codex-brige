@@ -161,7 +161,9 @@ export interface TaskWorktree {
 export interface BridgeTask {
   dispatchId?: string;
   isolatedRun?: boolean;
+  useConversationSession?: boolean;
   worktree?: TaskWorktree;
+  reusableWorktree?: TaskWorktree | null;
   id: string;
   conversationId: string;
   conversationTitle: string;

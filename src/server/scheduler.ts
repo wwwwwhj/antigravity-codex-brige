@@ -12,6 +12,7 @@ import type {
   SandboxMode,
   TaskEvent,
   TaskProgress,
+  TaskWorktree,
   TemplateSuite,
   TokenUsageCounts,
 } from '../shared/types.ts';
@@ -30,9 +31,13 @@ import {
   getWaitStopReason,
   hasResumableSession,
   isReusableConversationId,
+  participatesInConversationSession,
 } from '../shared/task-guards.ts';
 import type { AgentRunner, RunningHandle } from './codex-runner.ts';
-import { cleanupTaskWorktree, checkTaskWorktree, createTaskWorktree, integrateTaskWorktree, publishTaskWorktree, taskHead } from './task-worktree.ts';
+import {
+  cleanupIdleWorktreeIfClean, cleanupTaskWorktree, checkTaskWorktree, createTaskWorktree,
+  integrateTaskWorktree, publishTaskWorktree, syncReusableWorktree, taskHead,
+} from './task-worktree.ts';
 import { canonicalizeCwd, getProcessIdentityAsync, isPidAlive, type GitHelper } from './git-utils.ts';
 import { createIdleProcessState, type BridgeStore } from './store.ts';
 import { desktopDelivery, signalDesktopResult } from './desktop-wake.ts';
@@ -92,6 +97,13 @@ interface DispatchOptions {
 }
 
 type SessionOptions = Pick<DispatchOptions, 'continueOnly' | 'resumeSession' | 'useConversationSession'>;
+
+interface ResumeSession {
+  id: string;
+  conversation?: boolean;
+  worktree?: TaskWorktree;
+  ownerTaskId?: string;
+}
 
 export interface PushDraftInput {
   title: string;
@@ -205,12 +217,29 @@ function getConversationSessionKey(task: BridgeTask): string {
   ]);
 }
 
+function canUseConversationSession(task: BridgeTask, settings: BridgeSettings, options: SessionOptions): boolean {
+  return settings.conversationSessionReuse && options.useConversationSession !== false &&
+    options.resumeSession !== false && !task.ephemeral && isReusableConversationId(task.conversationId);
+}
+
+function canUseConversationWorktree(task: BridgeTask, settings: BridgeSettings, options: SessionOptions): boolean {
+  return task.isolatedRun === true && task.sandbox === 'workspace-write' && settings.worktreeMode &&
+    canUseConversationSession(task, settings, options);
+}
+
+function isWithinConversationIdleLimit(task: BridgeTask, settings: BridgeSettings): boolean {
+  const finished = Date.parse(task.finishedAt || task.updatedAt || task.createdAt);
+  return Number.isFinite(finished) &&
+    (settings.conversationSessionIdleMinutes === 0 || Date.now() - finished < settings.conversationSessionIdleMinutes * 60_000);
+}
+
 export class BridgeScheduler {
   private readonly store: BridgeStore;
   private readonly runner: AgentRunner;
   private readonly git: GitHelper;
   private readonly lookupProcessIdentity: typeof getProcessIdentityAsync;
   private readonly integrations = new Map<string, Promise<void>>();
+  private readonly idleCleanups = new Set<Promise<void>>();
   private readonly activeHandles = new Map<string, ActiveExecutionControl>();
   private readonly preparingDispatch = new Set<string>();
   private readonly queue = new Map<string, { prompt: string } & SessionOptions>();
@@ -236,6 +265,7 @@ export class BridgeScheduler {
     this.git = git;
     this.lookupProcessIdentity = lookupProcessIdentity;
     this.cachedBinary = this.runner.detectBinary(this.store.getSettings().codexPath);
+    this.pruneIdleWorktrees();
     if (store.getTasks().some(t => t.desktopWake && (t.status === 'done' || t.status === 'failed'))) {
       this.pendingDesktopSignal = true;
       this.signalSavedResults();
@@ -506,7 +536,12 @@ export class BridgeScheduler {
       candidate.branch = nextCwd.branch;
     }
     candidate.updatedAt = new Date().toISOString();
+    const retiredWorktree = candidate.reusableWorktree &&
+      (getConversationSessionKey(candidate) !== getConversationSessionKey(task) ||
+        candidate.model !== task.model || candidate.ephemeral) ? candidate.reusableWorktree : undefined;
+    if (retiredWorktree) delete candidate.reusableWorktree;
     this.flushTaskUpsert(task, candidate);
+    if (retiredWorktree) this.removeIdleWorktree(retiredWorktree);
     this.notifyStateChange(task.id);
     return task;
   }
@@ -605,7 +640,7 @@ export class BridgeScheduler {
           prevSessionId &&
           !task.ephemeral &&
           !prevMeta.ephemeral &&
-          (task.worktree?.cwd ?? task.cwd) === prevMeta.cwd &&
+          (task.worktree?.cwd ?? task.reusableWorktree?.cwd ?? task.cwd) === prevMeta.cwd &&
           task.sandbox === prevMeta.sandbox,
       );
     } else {
@@ -751,6 +786,7 @@ export class BridgeScheduler {
     }
     const deleted = this.store.deleteTask(taskId);
     if (deleted) {
+      if (task.reusableWorktree) this.removeIdleWorktree(task.reusableWorktree);
       this.queue.delete(taskId);
       this.signalSavedResults();
       this.notifyStateChange(taskId);
@@ -758,7 +794,7 @@ export class BridgeScheduler {
     return deleted;
   }
 
-  evaluateGuard(task: BridgeTask, options: { useConversationSession?: boolean } = {}): GuardResult {
+  evaluateGuard(task: BridgeTask, options: SessionOptions = {}): GuardResult {
     const settings = this.store.getSettings();
     const hourly = this.store.getHourlyCounter();
 
@@ -775,13 +811,22 @@ export class BridgeScheduler {
       ? task.isolatedRun
       : task.worktree || (settings.worktreeMode && task.sandbox === 'workspace-write');
 
-    if (settings.conversationSessionReuse && options.useConversationSession !== false &&
-        !task.ephemeral && !isolate && isReusableConversationId(task.conversationId)) {
+    if (canUseConversationSession(task, settings, options)) {
       const key = getConversationSessionKey(task);
-      const conflict = workingTasks.find((w) =>
-        w.id !== task.id && !w.ephemeral && !w.isolatedRun &&
-        (w.model || '') === (task.model || '') && getConversationSessionKey(w) === key,
-      );
+      const matches = (w: BridgeTask) =>
+        w.id !== task.id && !w.ephemeral && participatesInConversationSession(w) &&
+        (w.model || '') === (task.model || '') && getConversationSessionKey(w) === key;
+      let conflict = workingTasks.find(matches);
+      if (!conflict) {
+        for (const id of this.queue.keys()) {
+          if (id === task.id) break;
+          const waiting = this.store.getTask(id);
+          if (waiting?.status === 'queued' && matches(waiting)) {
+            conflict = waiting;
+            break;
+          }
+        }
+      }
       if (conflict) {
         return {
           blocked: true,
@@ -857,6 +902,8 @@ export class BridgeScheduler {
       return { ok: false, status: 'blocked', message: '请确认在宿主机执行的验收命令及目录', task };
     }
 
+    const settings = this.store.getSettings();
+    this.pruneIdleWorktrees();
     if (continueOnly && !hasResumableSession(task)) {
       return { ok: false, status: 'blocked', message: '当前任务没有可继续的原会话', task };
     }
@@ -865,15 +912,17 @@ export class BridgeScheduler {
       return { ok: false, status: 'error', message: '指令内容不能为空', task };
     }
 
-    const settings = this.store.getSettings();
     const isolate = Boolean(task.worktree || (settings.worktreeMode && task.sandbox === 'workspace-write'));
-    if (continueOnly && isolate && !task.worktree) return { ok: false, status: 'blocked', message: '新工作树需要重新派发任务。', task };
+    if (continueOnly && isolate && !task.worktree && !task.reusableWorktree) {
+      return { ok: false, status: 'blocked', message: '新工作树需要重新派发任务。', task };
+    }
     const sessionOptions: SessionOptions = {
       continueOnly,
       resumeSession,
-      useConversationSession: settings.conversationSessionReuse && resumeSession !== false &&
-        !task.ephemeral && !isolate && isReusableConversationId(task.conversationId) &&
-        (useConversationSession ?? (!task.startedAt || continueOnly === true || resumeSession === true)),
+      useConversationSession: canUseConversationSession(task, settings, {
+        resumeSession,
+        useConversationSession: useConversationSession ?? (isolate || !task.startedAt || continueOnly === true || resumeSession === true),
+      }),
     };
     const guard = this.evaluateGuard(task, sessionOptions);
     const draftChanged = !continueOnly && draftPrompt !== undefined && draftPrompt !== task.draftPrompt;
@@ -895,6 +944,7 @@ export class BridgeScheduler {
     const beforeDispatch = { ...task, dispatchId: task.dispatchId, desktopWake: task.desktopWake, lastSessionMeta: task.lastSessionMeta };
     task.dispatchId = randomUUID();
     task.isolatedRun = isolate;
+    task.useConversationSession = sessionOptions.useConversationSession;
     task.desktopWake = desktopConversationId ? { conversationId: desktopConversationId, runId: task.dispatchId } : undefined;
 
     let resumedSessionId: string | null;
@@ -928,7 +978,7 @@ export class BridgeScheduler {
       ok: true,
       status: 'started',
       message: resumedSessionId
-        ? `已派发给本地官方 Codex CLI（续跑会话 ${resumedSessionId}）`
+        ? `已派发给本地官方 Codex CLI（${isolate ? '预计' : ''}续跑会话 ${resumedSessionId}）`
         : '已派发给本地官方 Codex CLI',
       task,
       resumedSessionId,
@@ -1026,6 +1076,7 @@ export class BridgeScheduler {
     this.notifyStateChange('*');
     this.stateListeners.clear();
     await Promise.all(executions);
+    await Promise.all(this.idleCleanups);
     if (executions.length) {
       this.store.saveTasks();
       this.signalSavedResults();
@@ -1087,7 +1138,9 @@ export class BridgeScheduler {
   }
 
   private flushTaskUpsert(task: BridgeTask, candidate = task): void {
-    this.store.upsertTask(task, candidate);
+    for (const evicted of this.store.upsertTask(task, candidate)) {
+      if (evicted.reusableWorktree) this.removeIdleWorktree(evicted.reusableWorktree);
+    }
     this.clearLogFlushTimer();
     this.signalSavedResults();
   }
@@ -1124,40 +1177,87 @@ export class BridgeScheduler {
     this.notifyStateChange(task.id);
   }
 
+  private isWorktreeInUse(w: TaskWorktree): boolean {
+    return this.store.getTasks().some(t => t.worktree && path.relative(w.dir, t.worktree.dir) === '');
+  }
+
+  private removeIdleWorktree(w: TaskWorktree): void {
+    if (this.isWorktreeInUse(w) || this.store.getTasks().some(t =>
+      t.reusableWorktree && path.relative(w.dir, t.reusableWorktree.dir) === '')) return;
+    const cleanup = cleanupIdleWorktreeIfClean(w)
+      .catch(err => { console.error(`[codex-bridge] 空闲工作树清理失败（${w.dir}）：${err}`); })
+      .finally(() => this.idleCleanups.delete(cleanup));
+    this.idleCleanups.add(cleanup);
+  }
+
+  private retireIdleWorktree(owner: BridgeTask): void {
+    const w = owner.reusableWorktree;
+    if (!w) return;
+    delete owner.reusableWorktree;
+    this.flushTaskUpsertSafe(owner, 'retire idle worktree');
+    this.removeIdleWorktree(w);
+  }
+
+  private pruneIdleWorktrees(): void {
+    const settings = this.store.getSettings();
+    for (const task of this.store.getTasks()) {
+      if (task.reusableWorktree && (!settings.worktreeMode || !settings.conversationSessionReuse ||
+          (task.status !== 'working' && !isWithinConversationIdleLimit(task, settings)))) this.retireIdleWorktree(task);
+    }
+  }
+
+  private retireReplacedWorktrees(task: BridgeTask, w: TaskWorktree): void {
+    const key = getConversationSessionKey(task);
+    for (const other of this.store.getTasks()) {
+      if (other.id !== task.id && other.reusableWorktree && other.status !== 'queued' &&
+          path.relative(w.root, other.reusableWorktree.root) === '' &&
+          (other.model || '') === (task.model || '') && getConversationSessionKey(other) === key) {
+        this.retireIdleWorktree(other);
+      }
+    }
+  }
+
   private resolveResumeSession(
     task: BridgeTask,
-    { continueOnly, resumeSession, useConversationSession }: SessionOptions,
-  ): { id: string; conversation?: boolean } | undefined {
-    if (task.ephemeral || (task.isolatedRun && !task.worktree)) return;
+    options: SessionOptions,
+  ): ResumeSession | undefined {
+    const { continueOnly, resumeSession } = options;
+    if (task.ephemeral || resumeSession === false) return;
 
     const ownSessionId = task.codexSessionId?.trim();
-    if ((continueOnly || resumeSession === true) && ownSessionId && hasResumableSession(task)) {
+    if ((continueOnly || resumeSession === true) && ownSessionId && hasResumableSession(task) &&
+        !task.reusableWorktree && (!task.isolatedRun || task.worktree)) {
       return { id: ownSessionId };
     }
-    if (continueOnly || resumeSession === false || !useConversationSession ||
-        task.isolatedRun || !isReusableConversationId(task.conversationId)) return;
 
     const settings = this.store.getSettings();
-    if (!settings.conversationSessionReuse) return;
+    if (!canUseConversationSession(task, settings, options) || task.worktree) return;
+    const isolated = task.isolatedRun === true;
+    if (isolated && !canUseConversationWorktree(task, settings, options)) return;
+    if (continueOnly && !isolated) return;
+
     const key = getConversationSessionKey(task);
-    let candidateId: string | undefined;
+    let candidate: ResumeSession | undefined;
     let candidateTime = -Infinity;
     for (const t of this.store.getTasks()) {
+      const own = t.id === task.id;
+      if (own ? !isolated || (t.status !== 'done' && t.status !== 'queued') : continueOnly || t.status !== 'done') continue;
+      const w = isolated ? t.reusableWorktree : undefined;
       const id = t.codexSessionId?.trim();
       const meta = t.lastSessionMeta;
-      if (t.id === task.id || t.status !== 'done' || !id || !meta || meta.ephemeral ||
-          t.isolatedRun || meta.cwd !== task.cwd || meta.sandbox !== task.sandbox ||
-          (t.model || '') !== (task.model || '') || getConversationSessionKey(t) !== key) continue;
+      if (!id || !meta || meta.ephemeral || t.ephemeral || meta.sandbox !== task.sandbox ||
+          (t.model || '') !== (task.model || '') || getConversationSessionKey(t) !== key ||
+          !isWithinConversationIdleLimit(t, settings)) continue;
+      if (isolated ? !w || meta.cwd !== w.cwd || this.isWorktreeInUse(w) : t.isolatedRun || meta.cwd !== task.cwd) continue;
       const finished = Date.parse(t.finishedAt || t.updatedAt || t.createdAt);
+      const session = w ? { id, conversation: true, worktree: w, ownerTaskId: t.id } : { id, conversation: true };
+      if (own && (continueOnly || resumeSession === true)) return session;
       if (finished > candidateTime) {
-        candidateId = id;
+        candidate = session;
         candidateTime = finished;
       }
     }
-    const idleMinutes = settings.conversationSessionIdleMinutes;
-    if (candidateId && (idleMinutes === 0 || Date.now() - candidateTime < idleMinutes * 60_000)) {
-      return { id: candidateId, conversation: true };
-    }
+    return candidate;
   }
 
   private startExecution(task: BridgeTask, prompt: string, sessionOptions: SessionOptions): string | null {
@@ -1165,7 +1265,8 @@ export class BridgeScheduler {
     const now = new Date().toISOString();
     const { continueOnly } = sessionOptions;
     const resume = this.resolveResumeSession(task, sessionOptions);
-    const resumeSessionId = resume?.id;
+    if (continueOnly && !resume) throw new Error('当前任务没有可继续的原会话。');
+    let resumeSessionId = resume?.worktree ? undefined : resume?.id;
 
     const isolated = task.isolatedRun === true;
     if (task.worktree && task.sandbox !== 'workspace-write') throw new Error('保留的工作树需要写任务才能继续集成。');
@@ -1192,18 +1293,19 @@ export class BridgeScheduler {
       phase: 'spawning',
       lastEventAt: now,
     };
+    const launch: NonNullable<TaskEvent['launch']> = {
+      role: getEffectiveRole(task),
+      model: task.model,
+      reasoningEffort: task.reasoningEffort,
+      sandbox: task.sandbox,
+      resumed: Boolean(resumeSessionId),
+    };
     const run: TaskEvent = {
       id: task.dispatchId ?? task.desktopWake?.runId ?? randomUUID(),
       kind: 'run',
       timestamp: now,
-      launch: {
-        role: getEffectiveRole(task),
-        model: task.model,
-        reasoningEffort: task.reasoningEffort,
-        sandbox: task.sandbox,
-        resumed: Boolean(resumeSessionId),
-      },
-      text: resume ? `[resume] 续跑${resume.conversation ? '同对话' : '已有'} Codex 会话: ${resume.id}` : '',
+      launch,
+      text: resumeSessionId ? `[resume] 续跑${resume?.conversation ? '同对话' : '已有'} Codex 会话: ${resumeSessionId}` : '',
       ...(resumeSessionId ? { sessionId: resumeSessionId } : {}),
     };
     task.events = [...task.events, run];
@@ -1267,7 +1369,7 @@ export class BridgeScheduler {
       let observedSessionId = targetResumeId;
       const spawned = this.runner.run({
         cwd: executionCwd,
-        prompt: isolated
+        prompt: isolated && !targetResumeId
           ? `使用项目已安装的依赖，保持共享依赖目录不变。仅在任务明确要求时安装、更新或下载依赖。缺少依赖时报告具体缺项。\n\n${runPrompt}`
           : runPrompt,
         sandbox: task.sandbox,
@@ -1359,6 +1461,7 @@ export class BridgeScheduler {
     };
 
     this.activeHandles.set(task.id, control);
+    if (task.reusableWorktree && resume?.ownerTaskId !== task.id) this.retireIdleWorktree(task);
     let handle: RunningHandle | undefined;
     try {
       if (!isolated) handle = spawnRunner(resumeSessionId);
@@ -1370,15 +1473,37 @@ export class BridgeScheduler {
 
     const executeAndMaybeFallback = async () => {
       if (!handle) {
-        const retained = Boolean(task.worktree);
-        const w = task.worktree ?? await createTaskWorktree(task.cwd);
+        let w = task.worktree;
+        const owner = resume?.ownerTaskId ? this.store.getTask(resume.ownerTaskId) : undefined;
+        const reusable = resume?.worktree;
+        if (!w && owner && reusable && owner.reusableWorktree === reusable) {
+          // Clear the idle reference before awaiting Git so no other dispatch can claim it.
+          delete owner.reusableWorktree;
+          this.flushTaskUpsertSafe(owner, 'claim idle worktree');
+          if (await syncReusableWorktree(reusable)) {
+            w = reusable;
+            resumeSessionId = resume.id;
+            task.codexSessionId = resume.id;
+            run.sessionId = resume.id;
+            launch.resumed = true;
+            this.appendLog(task, run, `[resume] 续跑同对话 Codex 会话: ${resume.id}`);
+          } else {
+            this.removeIdleWorktree(reusable);
+          }
+        }
+        if (!w) {
+          if (continueOnly) throw new Error('原会话的工作树无法复用，需要重新派发任务。');
+          setupAbort.signal.throwIfAborted();
+          w = await createTaskWorktree(task.cwd);
+          if (canUseConversationWorktree(task, this.store.getSettings(), sessionOptions)) this.retireReplacedWorktrees(task, w);
+        }
         task.worktree = w;
         this.appendLog(task, run, `[worktree] ${w.branch} → ${w.target} · ${w.dir}`);
         this.flushTaskUpsert(task);
         await checkTaskWorktree(w);
         setupAbort.signal.throwIfAborted();
         executionCwd = w.cwd;
-        handle = spawnRunner(retained ? resumeSessionId : undefined);
+        handle = spawnRunner(resumeSessionId);
         runnerHandle = handle;
       }
       const firstRes = await handle.promise;
@@ -1587,11 +1712,17 @@ export class BridgeScheduler {
                 await publishTaskWorktree(w, targetHead, verifiedHead, setupAbort.signal, () => { publishing = true; });
                 for (const file of current.files) file.absPath = path.join(w.root, file.path);
                 delete current.worktree;
-                this.appendLog(current, run, '[worktree] 已合入 ' + w.target);
-                try {
-                  await cleanupTaskWorktree(w);
-                } catch (err) {
-                  this.appendLog(current, run, `[worktree] 清理失败（${w.dir}，${w.branch}）：${err}`);
+                if (canUseConversationWorktree(current, this.store.getSettings(), sessionOptions)) {
+                  current.reusableWorktree = w;
+                  this.retireReplacedWorktrees(current, w);
+                  this.appendLog(current, run, `[worktree] 已合入 ${w.target}，保留同对话工作树供复用`);
+                } else {
+                  this.appendLog(current, run, '[worktree] 已合入 ' + w.target);
+                  try {
+                    await cleanupTaskWorktree(w);
+                  } catch (err) {
+                    this.appendLog(current, run, `[worktree] 清理失败（${w.dir}，${w.branch}）：${err}`);
+                  }
                 }
               }
               break;
@@ -1686,7 +1817,7 @@ export class BridgeScheduler {
           this.pumpQueue();
         }
       });
-    return resumeSessionId ?? null;
+    return resume?.id ?? null;
   }
 
   private appendLog(task: BridgeTask, run: TaskEvent, line: string, terminalLine = line): void {
@@ -1705,6 +1836,7 @@ export class BridgeScheduler {
     if (this.queueWakeTimer) clearTimeout(this.queueWakeTimer);
     this.queueWakeTimer = null;
     if (this.shuttingDown) return;
+    this.pruneIdleWorktrees();
     for (const [taskId, pending] of this.queue) {
       const task = this.store.getTask(taskId);
       if (!task || task.status !== 'queued') {

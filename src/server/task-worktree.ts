@@ -63,6 +63,50 @@ export async function checkTaskWorktree(w: TaskWorktree): Promise<void> {
       await git(w.dir, 'symbolic-ref', '--short', 'HEAD') !== w.branch) throw new Error('任务工作树路径或分支已改变。');
 }
 
+async function isCleanWorktree(w: TaskWorktree): Promise<boolean> {
+  return !(await git(w.dir, 'status', '--porcelain', '--untracked-files=all')) &&
+    !(await git(w.dir, 'ls-files', '-u'));
+}
+
+async function checkReusableWorktree(w: TaskWorktree): Promise<void> {
+  await checkTaskWorktree(w);
+  const [rootGitDir, worktreeGitDir] = await Promise.all(
+    [w.root, w.dir].map(dir => git(dir, 'rev-parse', '--path-format=absolute', '--git-common-dir')),
+  );
+  if (path.relative(rootGitDir, worktreeGitDir)) throw new Error('工作树与目标仓库已不匹配。');
+}
+
+export async function syncReusableWorktree(w: TaskWorktree): Promise<boolean> {
+  try {
+    await checkReusableWorktree(w);
+    if (!await isCleanWorktree(w) || await git(w.root, 'symbolic-ref', '--short', 'HEAD') !== w.target) return false;
+    const targetHead = await taskHead(w.root);
+    const head = await taskHead(w.dir);
+    if (head !== targetHead) {
+      // A hard reset can overwrite ignored files that obstruct tracked paths.
+      await checkLocalFiles(w.dir, head, targetHead);
+      await git(w.dir, 'reset', '--hard', targetHead);
+      if (!await isCleanWorktree(w)) return false;
+    }
+    return existsSync(w.cwd);
+  } catch {
+    return false;
+  }
+}
+
+export async function cleanupIdleWorktreeIfClean(w: TaskWorktree): Promise<void> {
+  if (!existsSync(w.dir)) return;
+  try {
+    await checkReusableWorktree(w);
+  } catch {
+    return;
+  }
+  // Git's default status omits ignored local files, which must survive idle cleanup.
+  if (await isCleanWorktree(w) && !(await git(w.dir, 'ls-files', '--others'))) {
+    await cleanupTaskWorktree(w);
+  }
+}
+
 export async function integrateTaskWorktree(w: TaskWorktree): Promise<{ targetHead: string; conflicts: string }> {
   await checkTaskWorktree(w);
   await checkTarget(w);

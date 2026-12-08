@@ -8,7 +8,13 @@ export const ACCOUNT_OR_RATE_LIMIT_ERROR_RE =
 export function hasResumableSession(task: BridgeTask): boolean {
   const meta = task.lastSessionMeta;
   return Boolean(task.codexSessionId?.trim() && !task.ephemeral &&
-    (!meta || (!meta.ephemeral && meta.cwd === (task.worktree?.cwd ?? task.cwd) && meta.sandbox === task.sandbox)));
+    (!task.isolatedRun || task.worktree || task.reusableWorktree) &&
+    (!meta || (!meta.ephemeral &&
+      meta.cwd === (task.worktree?.cwd ?? task.reusableWorktree?.cwd ?? task.cwd) && meta.sandbox === task.sandbox)));
+}
+
+export function participatesInConversationSession(task: BridgeTask): boolean {
+  return task.useConversationSession ?? !task.isolatedRun;
 }
 
 export function isReusableConversationId(conversationId?: string): boolean {

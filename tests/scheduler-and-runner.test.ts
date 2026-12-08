@@ -133,6 +133,48 @@ function makeTempDirs(): { dataDir: string; repoA: string; repoB: string } {
   return { dataDir, repoA, repoB };
 }
 
+function initWorktreeRepo(repo: string) {
+  const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: 'pipe' }).trim();
+  git(repo, 'init', '-q', '-b', 'main');
+  git(repo, 'config', 'user.name', 'Bridge Test');
+  git(repo, 'config', 'user.email', 'test@example.com');
+  git(repo, 'config', 'commit.gpgsign', 'false');
+  git(repo, 'config', 'core.autocrlf', 'false');
+  fs.writeFileSync(path.join(repo, 'result'), 'base\n');
+  git(repo, 'add', 'result');
+  git(repo, 'commit', '-qm', 'base');
+  return git;
+}
+
+async function waitForRun(runner: ControllableRunner, index: number) {
+  const end = Date.now() + 30_000;
+  while (!runner.runs[index] && Date.now() < end) await new Promise(resolve => setTimeout(resolve, 15));
+  assert.ok(runner.runs[index], 'expected runner invocation ' + index);
+  return runner.runs[index];
+}
+
+function conversationWorktreeSetup(t: TestContext) {
+  const { dataDir, repoA } = makeTempDirs();
+  const git = initWorktreeRepo(repoA);
+  const runner = new ControllableRunner();
+  const store = new BridgeStore(dataDir);
+  const scheduler = new BridgeScheduler(store, runner, new LocalGitHelper());
+  scheduler.saveSettings({ worktreeMode: true, maxConcurrent: 4, conversationSessionReuse: true });
+  t.after(async () => {
+    await scheduler.shutdown(true);
+    fs.rmSync(path.dirname(dataDir), { recursive: true, force: true });
+  });
+  const dispatch = (overrides: Partial<AutonomousDispatchInput> = {}) => scheduler.dispatchAutonomousTask({
+    title: 'Worktree task', prompt: 'Edit result', cwd: repoA, sandbox: 'workspace-write',
+    ephemeral: false, conversationId: 'worktree-conversation', ...overrides,
+  });
+  const waitForTask = async (id: string) => {
+    const result = await scheduler.waitForTasks([id], { timeoutMs: 30_000 });
+    assert.equal(result.completed, true);
+  };
+  return { dataDir, repoA, git, runner, store, scheduler, dispatch, waitForTask };
+}
+
 describe('Codex JSONL parser and CLI arg builder', () => {
   it('discards exactly one oversized event and resumes at the next JSONL boundary', () => {
     const received: string[] = [];
@@ -1322,6 +1364,167 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     });
   }
 
+  it('serializes shared writes, transfers ownership, and resumes after the target advances and is amended', async t => {
+    const { dataDir, repoA, git, runner, store, dispatch, waitForTask } = conversationWorktreeSetup(t);
+    const a = await dispatch();
+    const b = await dispatch();
+    assert.equal(a.status, 'started');
+    assert.equal(b.status, 'queued');
+    assert.match(b.message, /同对话会话复用串行保护/);
+    const first = await waitForRun(runner, 0);
+    const cwd = first.options.cwd;
+    assert.equal(path.dirname(cwd), path.join(canonicalizeCwd(repoA), '.worktree'));
+    assert.match(path.basename(cwd), /^bridge-/);
+    assert.equal(runner.runs.length, 1);
+    assert.match(first.options.prompt, /^使用项目已安装的依赖/);
+    fs.writeFileSync(path.join(cwd, 'result'), 'first\n');
+    first.finish({ sessionId: 'shared-worktree-session' });
+    const second = await waitForRun(runner, 1);
+    assert.equal(a.task!.status, 'done', a.task!.errorMessage ?? '');
+    assert.equal(a.task!.worktree, undefined);
+    assert.equal(a.task!.reusableWorktree, undefined);
+    assert.equal(b.task!.worktree?.cwd, cwd);
+    assert.equal(second.options.cwd, cwd);
+    assert.equal(second.options.resumeSessionId, 'shared-worktree-session');
+    assert.equal(second.options.prompt, 'Edit result');
+    assert.equal(fs.readFileSync(path.join(cwd, 'result'), 'utf8'), 'first\n');
+    second.finish({ sessionId: second.options.resumeSessionId });
+    await waitForTask(b.task!.id);
+    assert.equal(b.task!.status, 'done', b.task!.errorMessage ?? '');
+    assert.equal(b.task!.codexSessionId, a.task!.codexSessionId);
+    assert.equal(b.task!.worktree, undefined);
+    assert.equal(b.task!.reusableWorktree?.cwd, cwd);
+    assert.deepEqual(new BridgeStore(dataDir).getTask(b.task!.id)?.reusableWorktree, b.task!.reusableWorktree);
+
+    fs.writeFileSync(path.join(repoA, 'upstream'), 'new commit\n');
+    git(repoA, 'add', 'upstream');
+    git(repoA, 'commit', '-qm', 'advance target');
+    git(repoA, 'commit', '--amend', '-qm', 'amend target');
+    const target = git(repoA, 'rev-parse', 'HEAD');
+    assert.notEqual(git(cwd, 'rev-parse', 'HEAD'), target);
+    const rework = await dispatch({ taskId: b.task!.id, prompt: 'Fix the review finding' });
+    assert.equal(rework.status, 'started');
+    const third = await waitForRun(runner, 2);
+    assert.equal(third.options.cwd, cwd);
+    assert.equal(third.options.resumeSessionId, 'shared-worktree-session');
+    assert.equal(git(cwd, 'rev-parse', 'HEAD'), target);
+    assert.equal(fs.readFileSync(path.join(cwd, 'upstream'), 'utf8'), 'new commit\n');
+    fs.writeFileSync(path.join(cwd, 'result'), 'review fixed\n');
+    third.finish({ sessionId: third.options.resumeSessionId });
+    await waitForTask(b.task!.id);
+    assert.equal(b.task!.status, 'done', b.task!.errorMessage ?? '');
+    assert.equal(fs.readFileSync(path.join(repoA, 'result'), 'utf8'), 'review fixed\n');
+    assert.equal(b.task!.reusableWorktree?.cwd, cwd);
+    assert.match(b.task!.events.filter(event => event.kind === 'run').at(-1)?.text ?? '', /保留同对话工作树供复用/);
+
+    const malformed = { ...b.task!, id: 'malformed', reusableWorktree: { ...b.task!.reusableWorktree!, cwd: repoA } };
+    fs.writeFileSync(path.join(dataDir, 'tasks.json'), JSON.stringify([...store.getTasks(), malformed]), 'utf8');
+    assert.equal(new BridgeStore(dataDir).getTask(malformed.id)?.reusableWorktree, undefined);
+  });
+
+  it('runs opt-outs, ephemeral writes, and other conversations concurrently in distinct worktrees', async t => {
+    const { runner, dispatch, waitForTask } = conversationWorktreeSetup(t);
+    const dispatches = [
+      await dispatch(),
+      await dispatch({ resumeSession: false }),
+      await dispatch({ ephemeral: true }),
+      await dispatch({ conversationId: 'independent-conversation' }),
+    ];
+    assert.deepEqual(dispatches.map(d => d.status), Array(4).fill('started'));
+    await waitForRun(runner, 3);
+    assert.equal(new Set(runner.runs.map(r => r.options.cwd)).size, 4);
+    for (const run of runner.runs) {
+      assert.equal(run.options.resumeSessionId, undefined);
+      run.finish({});
+    }
+    for (const d of dispatches) await waitForTask(d.task!.id);
+    assert.deepEqual(dispatches.map(d => Boolean(d.task!.reusableWorktree)), [true, false, false, true]);
+  });
+
+  it('keeps failed or externally edited worktrees out of later conversation runs', async t => {
+    const { repoA, runner, dispatch, waitForTask } = conversationWorktreeSetup(t);
+    const first = await dispatch();
+    (await waitForRun(runner, 0)).finish({ sessionId: 'initial-session' });
+    await waitForTask(first.task!.id);
+    const dirty = first.task!.reusableWorktree!.dir;
+    fs.writeFileSync(path.join(dirty, 'local'), 'user edits');
+    const failed = await dispatch({ verifyCommand: `"${process.execPath}" -e "process.exit(1)"` });
+    const second = await waitForRun(runner, 1);
+    assert.notEqual(second.options.cwd, dirty);
+    assert.equal(second.options.resumeSessionId, undefined);
+    assert.match(second.options.prompt, /使用项目已安装的依赖/);
+    fs.writeFileSync(path.join(second.options.cwd, 'result'), 'failed verification\n');
+    second.finish({ sessionId: 'failed-session' });
+    await waitForTask(failed.task!.id);
+    assert.equal(first.task!.reusableWorktree, undefined);
+    assert.equal(failed.task!.status, 'failed');
+    assert.equal(failed.task!.worktree?.dir, second.options.cwd);
+    assert.equal(failed.task!.reusableWorktree, undefined);
+    const next = await dispatch();
+    const third = await waitForRun(runner, 2);
+    assert.notEqual(third.options.cwd, second.options.cwd);
+    assert.equal(third.options.resumeSessionId, undefined);
+    third.finish({});
+    await waitForTask(next.task!.id);
+    assert.equal(fs.readFileSync(path.join(dirty, 'local'), 'utf8'), 'user edits');
+    assert.equal(fs.readFileSync(path.join(second.options.cwd, 'result'), 'utf8'), 'failed verification\n');
+    assert.equal(fs.readFileSync(path.join(repoA, 'result'), 'utf8'), 'base\n');
+  });
+
+  it('cleans only unreferenced clean idle worktrees on setting changes and expiry', async t => {
+    for (const action of ['worktreeMode', 'conversationSessionReuse', 'dispatch', 'restart'] as const) {
+      await t.test(action, async subtest => {
+        const { dataDir, runner, store, scheduler, dispatch, waitForTask } = conversationWorktreeSetup(subtest);
+        const tasks = [
+          (await dispatch()).task!,
+          (await dispatch({ conversationId: 'dirty-conversation' })).task!,
+          (await dispatch({ conversationId: 'retained-conversation' })).task!,
+        ];
+        await waitForRun(runner, 2);
+        for (const run of runner.runs) run.finish({});
+        for (const task of tasks) await waitForTask(task.id);
+        const [clean, dirty, retained] = tasks.map(task => task.reusableWorktree!);
+        fs.writeFileSync(path.join(dirty.dir, 'local'), 'user edits');
+        const failure = await scheduler.pushDraft({
+          title: 'Retained owner', prompt: 'Fix', cwd: tasks[2].cwd,
+          conversationId: 'fixture', conversationTitle: 'Fixture', sandbox: 'workspace-write',
+        });
+        // A second reference models a persisted failed task that still owns this directory.
+        failure.status = 'failed';
+        failure.worktree = retained;
+        store.upsertTask(failure);
+        let inspected = store;
+        if (action === 'dispatch' || action === 'restart') {
+          for (const task of tasks) {
+            task.finishedAt = new Date(Date.now() - 61 * 60_000).toISOString();
+            store.upsertTask(task);
+          }
+          if (action === 'dispatch') {
+            const next = await dispatch();
+            assert.equal(next.status, 'started');
+            const fresh = await waitForRun(runner, 3);
+            assert.notEqual(fresh.options.cwd, clean.dir);
+            assert.equal(fresh.options.resumeSessionId, undefined);
+            fresh.finish({});
+            await waitForTask(next.task!.id);
+          } else {
+            await scheduler.shutdown();
+            inspected = new BridgeStore(dataDir);
+            const restarted = new BridgeScheduler(inspected, new ControllableRunner(), new LocalGitHelper());
+            await restarted.shutdown();
+          }
+        } else {
+          scheduler.saveSettings({ [action]: false });
+        }
+        await scheduler.shutdown();
+        assert.ok(tasks.every(task => !inspected.getTask(task.id)?.reusableWorktree));
+        assert.equal(fs.existsSync(clean.dir), false);
+        assert.equal(fs.readFileSync(path.join(dirty.dir, 'local'), 'utf8'), 'user edits');
+        assert.equal(fs.existsSync(retained.dir), true);
+      });
+    }
+  });
+
   it('integrates concurrent worktrees locally, repairs a conflict and preserves a failed verification', async (t) => {
     const { dataDir, repoA } = makeTempDirs();
     t.after(() => fs.rmSync(path.dirname(dataDir), { recursive: true, force: true }));
@@ -1334,12 +1537,7 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
       if (previousHome === undefined) delete process.env.CODEX_HOME;
       else process.env.CODEX_HOME = previousHome;
     });
-    const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: 'pipe' }).trim();
-    git(repoA, 'init', '-q');
-    git(repoA, 'config', 'user.name', 'Bridge Test');
-    git(repoA, 'config', 'user.email', 'test@example.com');
-    git(repoA, 'config', 'commit.gpgsign', 'false');
-    fs.writeFileSync(path.join(repoA, 'result'), 'base');
+    const git = initWorktreeRepo(repoA);
     fs.writeFileSync(path.join(repoA, 'package.json'), '{"name":"bridge-worktree-test"}');
     fs.writeFileSync(path.join(repoA, '.gitignore'), 'node_modules/\n');
     const sharedModule = path.join(repoA, 'node_modules', 'bridge-shared-dep');
@@ -1349,20 +1547,14 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     git(repoA, 'commit', '-qm', 'base');
     const runner = new ControllableRunner();
     const scheduler = new BridgeScheduler(new BridgeStore(dataDir), runner, new LocalGitHelper());
-    const waitForRun = async (index: number) => {
-      const end = Date.now() + 30_000;
-      while (!runner.runs[index] && Date.now() < end) await new Promise(resolve => setTimeout(resolve, 15));
-      assert.ok(runner.runs[index], 'expected runner invocation ' + index);
-      return runner.runs[index];
-    };
     scheduler.saveSettings({ worktreeMode: true, maxConcurrent: 2, conversationSessionReuse: true });
     const draft = { title: 'Edit', prompt: 'Edit result', cwd: repoA, sandbox: 'workspace-write' as const, ephemeral: false,
       conversationId: 'worktrees', conversationTitle: 'Integration' };
     const a = await scheduler.pushDraft(draft);
     const b = await scheduler.pushDraft(draft);
     assert.equal(scheduler.dispatchTask(a.id).status, 'started');
-    assert.equal(scheduler.dispatchTask(b.id).status, 'started');
-    await waitForRun(1);
+    assert.equal(scheduler.dispatchTask(b.id, { resumeSession: false }).status, 'started');
+    await waitForRun(runner, 1);
     const runFor = (id: string) => runner.runs.find(r => r.options.cwd === scheduler.getTask(id)?.worktree?.cwd)!;
     const first = runFor(a.id);
     const second = runFor(b.id);
@@ -1376,7 +1568,7 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     first.finish({ sessionId: null });
     await scheduler.waitForTasks([a.id], { timeoutMs: 30_000 });
     assert.equal(a.status, 'done', a.errorMessage ?? '');
-    assert.equal(fs.existsSync(first.options.cwd), false);
+    assert.equal(a.reusableWorktree?.cwd, first.options.cwd);
     const sessionId = '01a25003-ef83-7242-8408-3411c7ab1f62';
     const rollout = path.join(sessions, `rollout-worktree-${sessionId}.jsonl`);
     const line = (timestamp: string, type: string, payload: object) => JSON.stringify({ timestamp, type, payload });
@@ -1390,7 +1582,7 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
       tokenLine(b.startedAt!, original, original),
     ].join('\n') + '\n', 'utf8');
     second.finish({ sessionId });
-    const repair = await waitForRun(2);
+    const repair = await waitForRun(runner, 2);
     assert.equal(repair.options.cwd, second.options.cwd);
     assert.match(repair.options.prompt, /冲突/);
     assert.equal(repair.options.resumeSessionId, sessionId);
@@ -1421,7 +1613,7 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     const command = '"'+process.execPath+'" -e "process.exit(1)"';
     const c = await scheduler.pushDraft({ ...draft, verifyCommand: command });
     scheduler.dispatchTask(c.id, { approvedCommand: command, approvedCwd: repoA });
-    const failed = await waitForRun(3);
+    const failed = await waitForRun(runner, 3);
     fs.writeFileSync(path.join(failed.options.cwd, 'result'), 'not verified');
     failed.finish({ sessionId: null });
     await scheduler.waitForTasks([c.id], { timeoutMs: 30_000 });
@@ -1432,7 +1624,7 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     const sharedVerify = `"${process.execPath}" -e "if (require('bridge-shared-dep') !== 'main checkout' || require('node:fs').existsSync('node_modules')) process.exit(1)"`;
     const d = await scheduler.pushDraft({ ...draft, verifyCommand: sharedVerify });
     scheduler.dispatchTask(d.id, { approvedCommand: sharedVerify, approvedCwd: repoA });
-    const last = await waitForRun(4);
+    const last = await waitForRun(runner, 4);
     fs.writeFileSync(path.join(last.options.cwd, 'package.json'), '{}');
     const hooks = path.join(repoA, '.git', 'hooks');
     git(repoA, 'config', 'core.hooksPath', hooks);

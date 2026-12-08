@@ -8,6 +8,7 @@ import type {
   ProcessState,
   RunUsage,
   TaskLimitInfo,
+  TaskWorktree,
   TemplateSuite,
 } from '../shared/types.ts';
 import {
@@ -34,6 +35,18 @@ function normalizeConversationSessionIdleMinutes(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value)
     ? Math.max(0, Math.min(1440, Math.round(value)))
     : DEFAULT_SETTINGS.conversationSessionIdleMinutes;
+}
+
+function normalizeReusableWorktree(value: unknown): TaskWorktree | undefined {
+  if (!value || typeof value !== 'object') return;
+  const { root, dir, cwd, branch, target } = value as Partial<TaskWorktree>;
+  const isAbsolute = (p: unknown): p is string => typeof p === 'string' && path.isAbsolute(p);
+  if (!isAbsolute(root) || !isAbsolute(dir) || !isAbsolute(cwd) ||
+      typeof branch !== 'string' || !branch.trim() || typeof target !== 'string' || !target.trim()) return;
+  const relative = path.relative(dir, cwd);
+  if (!path.relative(root, dir) || relative === '..' ||
+      relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) return;
+  return { root, dir, cwd, branch, target };
 }
 
 function sleepSync(ms: number): void {
@@ -251,6 +264,7 @@ export class BridgeStore {
       const normalized: BridgeTask = {
         ...t,
         cwd: typeof t.cwd === 'string' && t.cwd.trim() ? canonicalizeCwd(t.cwd) : '',
+        reusableWorktree: normalizeReusableWorktree(t.reusableWorktree),
         model: typeof t.model === 'string' ? t.model.trim() : '',
         reasoningEffort: normalizeReasoningEffort(t.reasoningEffort),
         events: (Array.isArray(t.events) ? t.events : []).map(({ usage, ...event }) => {
@@ -362,8 +376,9 @@ export class BridgeStore {
     return version;
   }
 
-  upsertTask(task: BridgeTask, candidate = task): void {
+  upsertTask(task: BridgeTask, candidate = task): BridgeTask[] {
     let next = this.tasks.slice();
+    let evicted: BridgeTask[] = [];
     const idx = this.tasks.findIndex((t) => t.id === task.id);
     if (idx >= 0) {
       next[idx] = candidate;
@@ -387,6 +402,7 @@ export class BridgeStore {
 
       if (evictCandidates.length > 0) {
         const dropIds = new Set(evictCandidates.map((c) => c.id));
+        evicted = next.filter(t => dropIds.has(t.id));
         next = next.filter((t) => !dropIds.has(t.id));
       }
     }
@@ -397,6 +413,7 @@ export class BridgeStore {
     }
     this.tasks = next;
     this.taskVersions.delete(task);
+    return evicted;
   }
 
   cancelQueuedTask(task: BridgeTask): void {
