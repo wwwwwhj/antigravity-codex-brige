@@ -49,7 +49,7 @@ import {
   uncachedInputTokens,
   type TaskUsageSummary,
 } from '../shared/usage.ts';
-import { timelineWithLogs } from './timeline-logs.ts';
+import { groupTimelineRounds, timelineWithLogs, type TimelineRound } from './timeline-logs.ts';
 
 const transcriptMarkdown = new MarkdownIt({ html: false }).disable(['image', 'link', 'autolink']);
 
@@ -77,6 +77,7 @@ const uiState = {
   taskVersions: undefined as Record<string, string> | undefined,
   editingDispatchId: null as string | null,
   selectedTaskId: null as string | null,
+  overviewProjectCwd: null as string | null,
   pendingFocusTaskId: null as string | null,
   currentConversationId: null as string | null,
   currentConversationTitle: null as string | null,
@@ -801,8 +802,9 @@ function renderTopButtons(): void {
     inspectorTab.setAttribute('aria-selected', String(selected));
   }
   const overview = document.getElementById('btn-overview')!;
-  overview.classList.toggle('active', !task);
-  if (task) overview.removeAttribute('aria-current');
+  const isGlobalOverview = !task && uiState.overviewProjectCwd === null;
+  overview.classList.toggle('active', isGlobalOverview);
+  if (!isGlobalOverview) overview.removeAttribute('aria-current');
   else overview.setAttribute('aria-current', 'page');
   document.getElementById('btn-ins-diff')!.textContent =
     task && task.files.length > 0 ? `变更 ${task.files.length}` : '变更';
@@ -970,10 +972,6 @@ function isLongText(text: string): boolean {
   return text.length > 480 || text.split('\n').length > 8;
 }
 
-function timelineCard(taskId: string, section: string, header: string, body: string, text: string): string {
-  return disclosure(taskId, section, header, body, 'timeline-card', !isLongText(text));
-}
-
 function renderPrompt(key: string, text: string): string {
   const long = isLongText(text);
   const expanded = uiState.expandedCards.get(key) === true;
@@ -997,11 +995,8 @@ function contextOccupancy(contextTokens?: number, contextWindow?: number): numbe
   return contextTokens / contextWindow;
 }
 
-function renderContextRing(contextTokens?: number, contextWindow?: number, size = 16): string {
-  const rate = contextOccupancy(contextTokens, contextWindow);
-  if (rate === null) return '';
-  const tone = rate >= 0.9 ? ' is-danger' : rate >= 0.7 ? ' is-warn' : '';
-  return `<svg class="context-ring${tone}" width="${size}" height="${size}" viewBox="0 0 20 20"
+function renderContextRing(rate: number, size: number, tone: string): string {
+  return `<svg class="context-ring ${tone}" width="${size}" height="${size}" viewBox="0 0 20 20"
     aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2">
     <circle cx="10" cy="10" r="8" opacity=".18"/>
     ${rate > 0 ? `<circle cx="10" cy="10" r="8" pathLength="100" stroke-dasharray="${Math.min(1, rate) * 100} 100"
@@ -1017,26 +1012,82 @@ function contextUsage(usage: RunUsage) {
   const limit = formatTokenCount(contextWindow);
   const remaining = Math.max(0, contextWindow - contextTokens);
   return {
+    fraction: rate,
     rate: formatHitRate(rate), used, limit, remaining: formatTokenCount(remaining),
-    title: `上下文 · 已用 ${contextTokens.toLocaleString('zh-CN')} / 上限 ${contextWindow.toLocaleString('zh-CN')} / 剩余 ${remaining.toLocaleString('zh-CN')} token`,
   };
+}
+
+function renderContextPopover(key: string, usage: RunUsage, scope: '任务累计' | '本轮'): string {
+  const context = contextUsage(usage);
+  if (!context) return '';
+  const { fraction, rate, used, remaining, limit } = context;
+  const tone = fraction >= 0.9 ? 'is-danger' : fraction >= 0.7 ? 'is-warn' : '';
+  const ring = (size: number) => renderContextRing(fraction, size, tone);
+  const status = fraction >= 0.9 ? '接近上限' : fraction >= 0.7 ? '偏高' : '充裕';
+  const { inputTokens, cachedInputTokens, outputTokens, reasoningOutputTokens, cacheWriteInputTokens,
+    resolvedModel, resolvedEffort, steps, source } = usage;
+  const firstStep = firstStepHitRate(usage).replace('首步 ', '首步命中 ');
+  const output = [formatTokenCount(outputTokens),
+    reasoningOutputTokens !== undefined ? `推理 ${formatTokenCount(reasoningOutputTokens)}` : '',
+    cacheWriteInputTokens !== undefined ? `缓存写入 ${formatTokenCount(cacheWriteInputTokens)}` : '',
+  ].filter(Boolean).join(' · ');
+  const meta = [resolvedModel, resolvedEffort, steps !== undefined ? `${steps} 次请求` : '',
+    source === 'rollout' ? '本地 rollout' : source === 'stdout' ? 'CLI stdout' : '',
+  ].filter(Boolean).join(' · ');
+  return `<details class="context-popover" data-context="${esc(key)}">
+    <summary class="context-trigger" aria-label="${scope}上下文窗口 ${rate}">${ring(16)}<span class="mono tabular">${rate}</span></summary>
+    <div class="context-popover-card ${tone}" popover="manual" role="group" aria-label="${scope}上下文窗口详情">
+      <div class="context-card-head">${ring(28)}<strong>上下文窗口</strong>
+        <span class="context-card-rate mono tabular">${rate}</span><span class="context-card-status">${status}</span></div>
+      <div class="quota-bar-track" aria-hidden="true"><div class="quota-bar-fill ${tone}" style="width:${Math.min(1, fraction) * 100}%"></div></div>
+      <dl class="context-counts">${[['已用', used], ['剩余', remaining], ['上限', limit]].map(([label, value]) =>
+        `<div><dt>${label}</dt><dd class="mono tabular">${value}</dd></div>`).join('')}</dl>
+      <dl class="context-breakdown tabular">
+        <div><dt>缓存命中率</dt><dd>${formatHitRate(computeCacheHitRate(inputTokens, cachedInputTokens))}${firstStep ? ` · ${firstStep}` : ''}</dd></div>
+        <div><dt>输入拆解</dt><dd>已缓存 ${formatTokenCount(cachedInputTokens)} · 未命中 ${formatTokenCount(uncachedInputTokens(usage))}</dd></div>
+        <div><dt>输出</dt><dd>${output}</dd></div>
+      </dl>
+      ${meta ? `<div class="context-card-meta">${esc(meta)}</div>` : ''}
+    </div>
+  </details>`;
+}
+
+function closeContextPopover(popover: HTMLDetailsElement): void {
+  popover.querySelector<HTMLElement>('.context-popover-card')!.hidePopover();
+  popover.open = false;
+}
+
+function positionContextPopover(popover: HTMLDetailsElement): void {
+  const trigger = popover.querySelector('summary')!.getBoundingClientRect();
+  const card = popover.querySelector<HTMLElement>('.context-popover-card')!;
+  const root = document.documentElement;
+  const margin = 8;
+  const gap = 6;
+  const width = card.offsetWidth;
+  const preferredLeft = popover.closest('.run-step-actions') ? trigger.right - width : trigger.left;
+  const below = root.clientHeight - trigger.bottom - gap - margin;
+  const above = trigger.top - gap - margin;
+  const showAbove = below < card.scrollHeight + 2 && above > below;
+  // The top layer lets an absolute card escape the scrolling stream and the docked panes.
+  card.style.left = `${Math.max(margin, Math.min(preferredLeft, root.clientWidth - width - margin))}px`;
+  card.style.maxHeight = `${Math.max(0, showAbove ? above : below)}px`;
+  card.style.top = `${Math.max(margin, showAbove ? trigger.top - gap - card.offsetHeight : trigger.bottom + gap)}px`;
+}
+
+function openContextPopover(popover: HTMLDetailsElement): void {
+  popover.open = true;
+  popover.querySelector<HTMLElement>('.context-popover-card')!.showPopover();
+  positionContextPopover(popover);
 }
 
 function runUsageBadge(usage?: RunUsage): string {
   if (!usage) return '';
   const rate = computeCacheHitRate(usage.inputTokens, usage.cachedInputTokens);
   const tone = rate === null ? '' : rate >= 0.7 ? ' is-ok' : rate < 0.3 ? ' is-warn' : '';
-  const context = contextUsage(usage);
-  const title = [context?.title, formatUsageInline(usage), firstStepHitRate(usage), usage.steps !== undefined ? `${usage.steps} 次请求` : '']
-    .filter(Boolean).join(' · ');
-  return `<span class="run-usage-badge tabular${tone}" title="${esc(title)}">
-    ${context ? `<span class="context-usage">${renderContextRing(usage.contextTokens, usage.contextWindow, 13)}上下文 ${context.rate}</span>` : ''}
-    <span>缓存 ${formatHitRate(rate)} · ${formatTokenCount(usage.totalTokens)}</span>
-  </span>`;
+  return `<span class="run-usage-badge tabular${tone}">缓存 ${formatHitRate(rate)} · ${formatTokenCount(usage.totalTokens)}</span>`;
 }
 
-function renderTaskUsage(usage: TaskUsageSummary): string {
-  const context = contextUsage(usage);
+function renderTaskUsage(taskId: string, usage: TaskUsageSummary): string {
   const firstStep = firstStepHitRate(usage);
   const items = [
     `缓存命中 ${formatHitRate(computeCacheHitRate(usage.inputTokens, usage.cachedInputTokens))}${firstStep ? ` · ${firstStep}` : ''}`,
@@ -1045,7 +1096,7 @@ function renderTaskUsage(usage: TaskUsageSummary): string {
     `累计 ${usage.runCount} 轮`,
   ];
   return `<div class="task-usage-strip tabular">
-    ${context ? `<span class="context-usage" title="${esc(context.title)}">${renderContextRing(usage.contextTokens, usage.contextWindow)}<span class="truncate">上下文 ${context.rate} (${context.used}/${context.limit})</span></span>` : ''}
+    ${renderContextPopover(`${taskId}:usage`, usage, '任务累计')}
     ${items.map(item => `<span class="truncate">${esc(item)}</span>`).join('')}
   </div>`;
 }
@@ -1117,11 +1168,11 @@ function renderRunDetails(task: BridgeTask, run?: TaskEvent): string {
   ).join('')}</dl>`;
 }
 
-function renderRunDisclosures(task: BridgeTask, run?: TaskEvent, includeLog = true): string {
+function renderRunDisclosures(task: BridgeTask, run?: TaskEvent): string {
   if (!run) return '';
   return `<div class="disclosure-row">
     ${disclosure(task.id, `facts:${run.id}`, '运行详情', renderRunDetails(task, run))}
-    ${includeLog ? renderExecutionLog(task.id, run) : ''}
+    ${renderExecutionLog(task.id, run)}
   </div>`;
 }
 
@@ -1129,23 +1180,104 @@ function runRoundLabel(round: number, run?: TaskEvent): string {
   return `第 ${round} 轮${run?.launch ? ` · ${run.launch.resumed ? '续跑' : '新会话'}` : ''}`;
 }
 
-function renderRunRecord(task: BridgeTask, run: TaskEvent, round: number, text: string, failed = false): string {
-  return `<section class="run-step">
-    <div class="run-step-head">
-      <span class="run-step-label"><span class="dot ${failed ? 'dot-danger' : 'dot-muted'}"></span>${runRoundLabel(round, run)}${failed ? ' · 执行失败' : ''}</span>
-      <div class="run-step-actions">${runUsageBadge(run.usage)}<time class="muted mono tabular">${formatClock(run.timestamp)}</time>${snapshotButton(run)}</div>
-    </div>
-    ${text ? timelineCard(task.id, `run:${run.id}`, '运行结果', `<pre class="pre-block">${esc(text)}</pre>`, text) : ''}
-    ${renderRunDisclosures(task, run)}
-  </section>`;
+function renderRunTimeline(task: BridgeTask, events: TaskEvent[]): string {
+  const rounds = groupTimelineRounds(events);
+  const matchesStart = ({ run, results }: TimelineRound) =>
+    run ? run.timestamp === task.startedAt : results.some(event => !task.startedAt || event.timestamp >= task.startedAt);
+  let current = task.startedAt ? rounds.filter(matchesStart).at(-1) : rounds.at(-1);
+  if (task.status === 'working' && !current) {
+    const pending = rounds.at(-1);
+    current = pending && !pending.run && !pending.results.length ? pending : {
+      key: `start:${task.startedAt ?? task.createdAt}`, followups: [], results: [],
+    };
+    if (current !== pending) rounds.push(current);
+  }
+  if (!rounds.length) return '';
+
+  return `<div class="run-timeline">
+    ${rounds.length > 1 ? `<div class="round-controls">
+      <button class="btn-ghost btn-sm" data-toggle-rounds="open">全部展开</button>
+      <button class="btn-ghost btn-sm" data-toggle-rounds="closed">全部收起</button>
+    </div>` : ''}
+    <div>${rounds.map(({ key, run, followups, results }, index) => {
+      const isCurrent = rounds[index] === current;
+      const working = isCurrent && task.status === 'working';
+      const aborted = isCurrent && task.status === 'aborted';
+      const failed = results.some(event => event.kind === 'error') || (isCurrent && task.status === 'failed');
+      const reply = results.find(event => event.kind === 'codex');
+      const verify = isCurrent ? task.verifyResult : null;
+      const done = Boolean(reply) || (isCurrent && task.status === 'done');
+      const state = working ? 'working' : failed || verify?.passed === false ? 'failed' : !aborted && (done || verify?.passed) ? 'done' : 'neutral';
+      const label = working ? '执行中' : failed ? '执行失败' : aborted ? '已中止' :
+        verify ? (verify.passed ? '验收通过' : '验收失败') : done ? '已完成' :
+        results.length ? '系统记录' : run ? '已记录' : '待执行';
+      const roundKey = `${task.id}:round:${key}`;
+      const bodyId = `run-round-body-${index}`;
+      const open = uiState.expandedCards.get(roundKey) ?? (working || index === rounds.length - 1);
+      const resultEvents = failed && isCurrent && task.errorMessage && !results.some(event => event.kind === 'error')
+        ? [...results, { id: `error:${key}`, kind: 'error', text: task.errorMessage }]
+        : results;
+      const time = results.at(-1)?.timestamp ?? run?.timestamp ?? followups.at(-1)?.timestamp ?? task.startedAt;
+      // Older tasks can have a reply without a saved run event.
+      const sessionEvent = run ?? reply;
+      const preview = isCurrent && task.files.length ? `${task.files.length} 个改动文件` :
+        (reply?.text || resultEvents.at(-1)?.text || followups.at(-1)?.text)?.trimStart().split(/\r?\n/, 1)[0];
+      return `<section class="run-step">
+        <span class="round-node is-${state}" aria-hidden="true">${state === 'done' ? ico('check', 'ico-xs') : ''}</span>
+        <div class="run-step-head">
+          <button class="run-step-label" data-toggle-round="${esc(roundKey)}" aria-expanded="${open}" aria-controls="${bodyId}">
+            ${ico('chevron', 'ico-chev ico-xs')}${runRoundLabel(index + 1, run)}<span class="round-status is-${state}">${label}</span>
+          </button>
+          <div class="run-step-actions">
+            ${run?.usage ? renderContextPopover(roundKey, run.usage, '本轮') : ''}
+            ${runUsageBadge(run?.usage)}
+            ${time ? `<time class="muted mono tabular">${formatClock(time)}</time>` : ''}
+            ${sessionEvent ? snapshotButton(sessionEvent) : ''}
+            ${working && run ? `<button class="btn live-action" data-live-run="${esc(run.id)}" data-task-id="${esc(task.id)}" title="在独立终端中查看本轮执行">终端打开</button>` : ''}
+          </div>
+        </div>
+        ${preview ? `<div class="round-preview truncate" ${open ? 'hidden' : ''}>${esc(preview)}</div>` : ''}
+        <div class="round-body" id="${bodyId}" ${open ? '' : 'hidden'}>
+          ${followups.map(event => disclosure(task.id, `event:${event.id}`, '返工指令', `<div class="prompt-text">${esc(event.text)}</div>`)).join('')}
+          ${verify ? `<div class="verify-strip ${verify.passed ? '' : 'is-fail'}">
+            <div class="verify-head"><span class="verify-label">${ico(verify.passed ? 'check' : 'close', 'ico-sm')}${verify.passed ? '验收通过' : '验收失败'}</span>
+              <code class="mono truncate" title="${esc(verify.command)}">${esc(verify.command)}</code></div>
+            ${verify.output ? disclosure(task.id, `verify:${key}`, '验收输出', `<pre class="code-box" tabindex="0">${esc(verify.output)}</pre>`) : ''}
+          </div>` : ''}
+          ${isCurrent && task.files.length ? `<button class="diff-summary-bar" data-open-diff="1">
+            <span>${task.files.length} 个改动文件</span><span class="row">${diffStats(task.files)}${ico('arrow', 'ico-sm')}</span>
+          </button>` : ''}
+          ${resultEvents.map(event => {
+            const isReply = event.kind === 'codex';
+            const title = isReply ? '会话回复' : event.kind === 'error' ? '执行错误' : '系统记录';
+            const firstLine = event.text.trimStart().split(/\r?\n/, 1)[0];
+            return disclosure(task.id, `event:${event.id}`,
+              `<span class="shrink-0">${title}</span><span class="round-preview truncate">${esc(firstLine)}</span>`,
+              isReply ? `<div class="md-prose">${transcriptMarkdown.render(event.text)}</div>` :
+                `<pre class="pre-block">${esc(event.text)}</pre>`,
+              'timeline-card');
+          }).join('')}
+          ${renderRunDisclosures(task, run)}
+        </div>
+      </section>`;
+    }).join('')}</div>
+  </div>`;
+}
+
+function projectName(cwd: string, task?: BridgeTask): string {
+  return task?.project || cwd.split(/[\\/]+/).filter(Boolean).at(-1) || cwd || '-';
 }
 
 function renderOverview(): string {
-  const tasks = getTasks();
+  const cwd = uiState.overviewProjectCwd;
+  const allTasks = getTasks();
+  const tasks = cwd === null ? allTasks : allTasks.filter(task => task.cwd === cwd);
+  const projects = cwd === null ? new Map(allTasks.map(task => [task.cwd, projectName(task.cwd, task)])) : null;
   const running = tasks.filter(task => task.status === 'working');
   const queued = tasks.filter(task => task.status === 'queued');
   const recent = tasks.filter(task => task.status !== 'working' && task.status !== 'queued')
-    .sort((a, b) => (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt)).slice(0, 8);
+    .sort((a, b) => (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt) || a.id.localeCompare(b.id))
+    .slice(0, cwd === null ? 8 : 20);
   const max = uiState.snapshot?.settings.maxConcurrent ?? 1;
   const list = (items: BridgeTask[]) => `<div class="overview-list">${items.map(task => {
     const sm = getTaskStatusDisplay(task);
@@ -1162,30 +1294,45 @@ function renderOverview(): string {
   const quotaCard = renderRateLimitsOverviewCard(uiState.snapshot?.codexRateLimits);
   return `<div class="thread-inner">
     <header class="overview-head">
-      <h1 class="overview-title">正在运行</h1>
-      <span class="overview-sub tabular">运行 ${running.length} · 排队 ${queued.length} · 槽位 ${running.length}/${max}</span>
+      <div class="overview-heading">
+        <h1 class="overview-title truncate" title="${esc(cwd === null ? '正在运行' : projectName(cwd, tasks[0]))}">${esc(cwd === null ? '正在运行' : projectName(cwd, tasks[0]))}</h1>
+        ${cwd === null ? '' : `<div class="overview-path mono">${esc(cwd)}</div>`}
+        <div class="overview-sub tabular">运行 ${running.length} · 排队 ${queued.length} · ${cwd === null ? `槽位 ${running.length}/${max}` : `总任务 ${tasks.length}`}</div>
+      </div>
+      ${cwd === null ? '' : '<button class="btn" data-overview-all>返回全部总览</button>'}
     </header>
+    ${projects && projects.size >= 2 ? `<div class="overview-projects" role="group" aria-label="按项目筛选">
+      ${[...projects].sort(([a], [b]) => a.localeCompare(b)).map(([path, name]) =>
+        `<button class="btn btn-sm" data-overview-project="${esc(path)}" title="${esc(path)}"><span class="truncate">${esc(name)}</span></button>`).join('')}
+    </div>` : ''}
     ${quotaCard}
     ${running.length || queued.length ? list([...running, ...queued]) : ''}
-    ${recent.length ? disclosure('overview', 'recent', `最近任务 <span class="quiet tabular">${recent.length}</span>`,
+    ${recent.length ? disclosure('overview', `recent:${cwd ?? ''}`, `最近任务 <span class="quiet tabular">${recent.length}</span>`,
       list(recent), 'overview-disclosure', true) : ''}
     ${tasks.length ? '' : `<div class="empty-box stack-sm">
-      <span>${uiState.snapshot ? '暂无任务' : '正在加载任务…'}</span>
-      ${uiState.snapshot ? '<button class="btn" data-open-settings="1">打开设置</button>' : ''}
+      <span>${uiState.snapshot ? cwd === null ? '暂无任务' : '该项目暂无任务' : '正在加载任务…'}</span>
+      ${uiState.snapshot && cwd === null ? '<button class="btn" data-open-settings="1">打开设置</button>' : ''}
     </div>`}
   </div>`;
+}
+
+function focusSelector(element: Element, attributes: string[], suffix = ''): string {
+  const attribute = attributes.find(name => element.hasAttribute(name));
+  return attribute ? `[${attribute}="${CSS.escape(element.getAttribute(attribute)!)}"]${suffix}` : '';
 }
 
 function renderStage(): void {
   const task = getSelectedTask();
   const stream = document.getElementById('timeline-stream')!;
-  const focusedSummary = document.activeElement?.matches('summary') && stream.contains(document.activeElement)
-    ? document.activeElement.parentElement?.dataset : undefined;
-  const focusedPrompt = stream.contains(document.activeElement) && document.activeElement instanceof HTMLElement
-    ? document.activeElement.dataset.togglePrompt : undefined;
-  const focus = focusedPrompt ? `[data-toggle-prompt="${CSS.escape(focusedPrompt)}"]` :
-    focusedSummary?.card ? `[data-card="${CSS.escape(focusedSummary.card)}"] > summary` :
-    focusedSummary?.executionLog ? `[data-execution-log="${CSS.escape(focusedSummary.executionLog)}"] > summary` : '';
+  const active = stream.contains(document.activeElement) ? document.activeElement : null;
+  const focusedRound = active?.closest('.round-body')?.closest('.run-step')
+    ?.querySelector<HTMLButtonElement>('[data-toggle-round]');
+  if (focusedRound) uiState.expandedCards.set(focusedRound.dataset.toggleRound!, true);
+  const focus = active?.matches('summary')
+    ? focusSelector(active.parentElement!, ['data-card', 'data-execution-log', 'data-context'], ' > summary')
+    : active && focusSelector(active, ['data-toggle-prompt', 'data-toggle-round', 'data-toggle-rounds',
+      'data-session-run', 'data-live-run', 'data-open-diff', 'data-select-task', 'data-overview-project', 'data-overview-all']);
+  const openContext = stream.querySelector<HTMLDetailsElement>('.context-popover[open]')?.dataset.context;
   // Read the live DOM before replacing it, including toggles made just before a poll.
   for (const card of stream.querySelectorAll<HTMLDetailsElement>('details[data-card]')) {
     uiState.expandedCards.set(card.dataset.card!, card.open);
@@ -1195,12 +1342,22 @@ function renderStage(): void {
   }
 
   const stageStatus = task ? getTaskStatusDisplay(task) : null;
-  document.getElementById('stage-dot')!.className = `dot ${stageStatus ? stageStatus.dot : 'dot-muted'}`;
-  document.getElementById('stage-title')!.textContent = task?.title ?? '运行总览';
-  const projectCrumb = document.getElementById('stage-project-crumb')!;
-  projectCrumb.textContent = task ? task.project || '-' : '';
-  projectCrumb.classList.toggle('hidden', !task);
-  document.getElementById('stage-crumb-sep')!.classList.toggle('hidden', !task);
+  const cwd = task?.cwd ?? uiState.overviewProjectCwd;
+  const project = cwd === null ? '' : projectName(cwd, task ?? getTasks().find(item => item.cwd === cwd));
+  const stageDot = document.getElementById('stage-dot')!;
+  stageDot.className = `dot ${stageStatus?.dot ?? 'dot-muted'}`;
+  stageDot.hidden = !task && cwd !== null;
+  const stageTitle = document.getElementById('stage-title-text')!;
+  stageTitle.textContent = task?.title ?? (cwd === null ? '运行总览' : project);
+  stageTitle.title = stageTitle.textContent;
+  document.getElementById('stage-all-crumb')!.hidden = cwd === null;
+  document.getElementById('stage-all-sep')!.hidden = cwd === null;
+  const projectCrumb = document.getElementById('stage-project-crumb') as HTMLButtonElement;
+  projectCrumb.hidden = !task;
+  projectCrumb.dataset.overviewProject = cwd ?? '';
+  projectCrumb.textContent = project;
+  projectCrumb.title = cwd ?? '';
+  document.getElementById('stage-project-sep')!.hidden = !task;
   document.getElementById('composer-wrap')!.classList.toggle('hidden', !task);
   if (!task) {
     stream.innerHTML = renderOverview();
@@ -1247,7 +1404,7 @@ function renderStage(): void {
         .map((value, i) => `<span class="micro-chip truncate ${i ? 'mono' : ''}" title="${esc(value)}">${esc(value)}</span>`).join('')}
     </div>
     ${renderPrompt(`${task.id}:spec`, task.draftPrompt || '请在下方输入任务指令')}
-    ${usage ? renderTaskUsage(usage) : ''}
+    ${usage ? renderTaskUsage(task.id, usage) : ''}
     ${disclosure(task.id, 'spec:meta', '任务标识与目录', `
       <dl class="run-facts task-facts">
         <div><dt>cwd</dt><dd class="mono truncate" title="${esc(task.cwd)}">${esc(task.cwd)}</dd></div>
@@ -1261,83 +1418,7 @@ function renderStage(): void {
     `, 'prompt-meta-disclosure')}
   </section>`;
 
-  const latestReply = events.filter(ev => ev.kind === 'codex').at(-1);
-  let round = 0;
-  let run: TaskEvent | undefined;
-  let hasCurrentResult = false;
-  for (const ev of events) {
-    if (ev.kind === 'spec') continue;
-    if (ev.kind === 'run' || ev.kind === 'followup') {
-      if (run) html += renderRunRecord(task, run, round, '');
-      run = ev.kind === 'run' ? ev : undefined;
-      if (run) {
-        round++;
-        continue;
-      }
-    }
-    if (ev.kind === 'followup') {
-      html += `<section class="run-step"><div class="prompt-block">
-        <div class="run-step-head"><span class="run-step-label">第 ${round + 1} 轮返工指令</span><time class="muted mono tabular">${formatClock(ev.timestamp)}</time></div>
-        ${renderPrompt(`${task.id}:event:${ev.id}`, ev.text)}
-      </div></section>`;
-    } else if (ev.kind === 'codex') {
-      // Older tasks can have a reply without a saved run event.
-      if (!run) round++;
-      const isCurrent = task.startedAt ? (run ? run.timestamp === task.startedAt : ev.timestamp >= task.startedAt) : ev === latestReply;
-      hasCurrentResult ||= isCurrent;
-      const session = ev.sessionId || run?.sessionId;
-      const verify = isCurrent ? task.verifyResult : null;
-      const reply = `<div class="md-prose">${transcriptMarkdown.render(ev.text)}</div>`;
-      html += `<section class="run-step">
-        <div class="run-step-head">
-          <span class="run-step-label" title="Codex 完成"><span class="diff-mini-add row">${ico('check', 'ico-sm')}</span>${runRoundLabel(round, run)}</span>
-          <div class="run-step-actions">
-            ${runUsageBadge(run?.usage)}
-            ${session ? `<span class="muted mono" title="${esc(session)}">${esc(session.slice(0, 8))}</span>` : ''}
-            <time class="muted mono tabular">${formatClock(ev.timestamp)}</time>
-            ${snapshotButton(run ?? ev)}
-          </div>
-        </div>
-        ${isCurrent && ev === latestReply ? reply : timelineCard(task.id, `event:${ev.id}`, '回复', reply, ev.text)}
-        ${verify ? `<div class="verify-strip ${verify.passed ? '' : 'is-fail'}">
-          <div class="verify-head"><span class="verify-label">${verify.passed ? ico('check', 'ico-sm') : ico('close', 'ico-sm')}${verify.passed ? '验收通过' : '验收失败'}</span>
-            <code class="mono truncate" title="${esc(verify.command)}">${esc(verify.command)}</code></div>
-          ${verify.output ? disclosure(task.id, `verify:${ev.id}`, '验收输出', `<pre class="code-box" tabindex="0">${esc(verify.output)}</pre>`) : ''}
-        </div>` : ''}
-        ${isCurrent && task.files.length ? `<button class="diff-summary-bar" data-open-diff="1">
-          <span>${task.files.length} 个改动文件</span><span class="row">${diffStats(task.files)}${ico('arrow', 'ico-sm')}</span>
-        </button>` : ''}
-        ${renderRunDisclosures(task, run)}
-      </section>`;
-      run = undefined;
-    } else if (run) {
-      hasCurrentResult ||= run.timestamp === task.startedAt;
-      html += renderRunRecord(task, run, round, ev.text, ev.kind === 'error');
-      run = undefined;
-    } else {
-      html += `<section class="run-step">${timelineCard(task.id, `event:${ev.id}`,
-        `<span class="run-step-label"><span class="dot ${ev.kind === 'error' ? 'dot-danger' : 'dot-muted'}"></span>${ev.kind === 'error' ? '执行错误' : '系统记录'}</span><time class="muted mono tabular">${formatClock(ev.timestamp)}</time>`,
-        `<pre class="pre-block">${esc(ev.text)}</pre>`, ev.text)}</section>`;
-    }
-  }
-
-  if (task.status === 'working' && !hasCurrentResult) {
-    const liveRun = run?.timestamp === task.startedAt ? run : undefined;
-    const session = liveRun?.sessionId || task.codexSessionId;
-    if (run && !liveRun) html += renderRunRecord(task, run, round, '');
-    html += `<section class="run-step">
-      <div class="live-banner run-step-head">
-        <div class="row wrap min-w-0">
-          <span class="run-step-label"><span class="dot dot-info"></span>${runRoundLabel(liveRun ? round : round + 1, liveRun)} · 执行中</span>
-          <span class="muted mono" title="${esc(session)}">${session ? `会话 ${esc(session.slice(0, 8))}` : '正在建立会话'}</span>
-        </div>
-        ${liveRun ? `<div class="run-step-actions">${runUsageBadge(liveRun.usage)}${snapshotButton(liveRun)}<button class="btn live-action" data-live-run="${esc(liveRun.id)}" data-task-id="${taskId}" title="在独立终端中查看本轮执行">终端打开</button></div>` : ''}
-      </div>
-      ${renderRunDisclosures(task, liveRun, false)}
-    </section>`;
-  } else if (run) {
-    html += renderRunRecord(task, run, round, task.errorMessage || '', task.status === 'failed');
-  }
+  html += renderRunTimeline(task, events);
 
   if (task.status === 'queued') {
     html += `<div class="banner row-between"><span class="row"><span class="dot dot-info"></span>排队中，槽位释放后自动启动</span>
@@ -1359,6 +1440,10 @@ function renderStage(): void {
   }
   stream.innerHTML = `<div class="thread-inner">${html}</div>`;
   if (focus) stream.querySelector<HTMLElement>(focus)?.focus({ preventScroll: true });
+  if (openContext) {
+    const popover = stream.querySelector<HTMLDetailsElement>(`[data-context="${CSS.escape(openContext)}"]`);
+    if (popover) openContextPopover(popover);
+  }
   syncCountdownTimer();
 }
 function renderComposer(): void {
@@ -1996,7 +2081,18 @@ function wireEvents(): void {
   });
 
   document.getElementById('app-shell')!.addEventListener('click', async (e) => {
-    if (!(e.target as Element).closest('button[data-refresh-quota]')) return;
+    const button = (e.target as Element).closest<HTMLButtonElement>('button');
+    if (button?.matches('#btn-overview, [data-overview-all], [data-overview-project]')) {
+      uiState.selectedTaskId = null;
+      uiState.overviewProjectCwd = button.dataset.overviewProject ?? null;
+      uiState.pendingFocusTaskId = null;
+      if (uiState.viewportMode === 'narrow') uiState.leftOpen = false;
+      renderAll();
+      document.getElementById('stage-title')!.focus({ preventScroll: true });
+      document.getElementById('timeline-stream')!.scrollTop = 0;
+      return;
+    }
+    if (!button?.hasAttribute('data-refresh-quota')) return;
     const res = await callAppTool('app_refresh_quota', {});
     if (!res) return;
     showToast(res.snapshot?.codexRateLimits ? '已更新本机 Codex 额度' : '未在本地会话日志中发现额度记录');
@@ -2217,8 +2313,11 @@ function wireEvents(): void {
     if (!target) return;
     if (target.dataset.selectTask) {
       uiState.selectedTaskId = target.dataset.selectTask;
+      uiState.pendingFocusTaskId = null;
       if (uiState.viewportMode === 'narrow') uiState.leftOpen = false;
       renderAll();
+      document.getElementById('timeline-stream')!.scrollTop = 0;
+      document.getElementById('stage-title')!.focus({ preventScroll: true });
     } else if (target.dataset.toggleProj) {
       const p = target.dataset.toggleProj;
       if (uiState.collapsedProjects.has(p)) uiState.collapsedProjects.delete(p);
@@ -2229,18 +2328,52 @@ function wireEvents(): void {
   document.getElementById('orca-tree')!.addEventListener('click', handleTreeClick);
 
   const timeline = document.getElementById('timeline-stream')!;
+  const getOpenContext = () => timeline.querySelector<HTMLDetailsElement>('.context-popover[open]');
+  document.addEventListener('click', e => {
+    const target = e.target as Element;
+    const open = getOpenContext();
+    const trigger = target.closest('.context-trigger');
+    if (trigger) {
+      e.preventDefault();
+      const popover = trigger.parentElement as HTMLDetailsElement;
+      if (open) closeContextPopover(open);
+      if (popover !== open) openContextPopover(popover);
+    } else if (open && !open.contains(target)) {
+      closeContextPopover(open);
+    }
+  }, true);
+  document.addEventListener('keydown', e => {
+    if (e.key !== 'Escape') return;
+    const open = getOpenContext();
+    if (!open) return;
+    e.preventDefault();
+    closeContextPopover(open);
+    open.querySelector('summary')!.focus({ preventScroll: true });
+  });
+  const updateContextPosition = () => {
+    const open = getOpenContext();
+    if (!open) return;
+    const trigger = open.querySelector('summary')!.getBoundingClientRect();
+    const bounds = timeline.getBoundingClientRect();
+    if (trigger.bottom <= bounds.top || trigger.top >= bounds.bottom) closeContextPopover(open);
+    else positionContextPopover(open);
+  };
+  timeline.addEventListener('scroll', updateContextPosition);
+  window.addEventListener('resize', updateContextPosition);
   timeline.addEventListener('toggle', (e) => {
     const details = e.target as HTMLDetailsElement;
-    if (details.dataset.executionLog && details.isConnected) {
+    if (!details.isConnected) return;
+    if (details.dataset.card) uiState.expandedCards.set(details.dataset.card, details.open);
+    if (details.dataset.executionLog) {
       uiState.expandedLogs[details.dataset.executionLog] = details.open;
     }
   }, true);
-  document.getElementById('btn-overview')!.addEventListener('click', () => {
-    uiState.selectedTaskId = null;
-    uiState.pendingFocusTaskId = null;
-    if (uiState.viewportMode === 'narrow') uiState.leftOpen = false;
-    renderAll();
-  });
+  function toggleRound(button: HTMLButtonElement, open: boolean): void {
+    uiState.expandedCards.set(button.dataset.toggleRound!, open);
+    button.setAttribute('aria-expanded', String(open));
+    document.getElementById(button.getAttribute('aria-controls')!)!.hidden = !open;
+    button.closest('.run-step')?.querySelector<HTMLElement>(':scope > .round-preview')?.toggleAttribute('hidden', open);
+  }
   let snapshotRequest = 0;
   let snapshotRunId = '';
   document.getElementById('session-back')!.addEventListener('click', () => {
@@ -2252,8 +2385,18 @@ function wireEvents(): void {
       document.getElementById('stage-title'))?.focus();
   });
   timeline.addEventListener('click', async (e) => {
-    const target = (e.target as HTMLElement).closest('button');
+    const target = (e.target as Element).closest<HTMLButtonElement>('button');
     if (!target) return;
+    if (target.dataset.toggleRound) {
+      toggleRound(target, target.getAttribute('aria-expanded') !== 'true');
+      return;
+    }
+    if (target.dataset.toggleRounds) {
+      for (const round of timeline.querySelectorAll<HTMLButtonElement>('[data-toggle-round]')) {
+        toggleRound(round, target.dataset.toggleRounds === 'open');
+      }
+      return;
+    }
     if (target.dataset.sessionRun) {
       e.preventDefault();
       const task = getSelectedTask();

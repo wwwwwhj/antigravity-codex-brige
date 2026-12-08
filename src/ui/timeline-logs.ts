@@ -1,5 +1,31 @@
 import type { BridgeTask, TaskEvent } from '../shared/types.ts';
 
+export interface TimelineRound {
+  key: string;
+  run?: TaskEvent;
+  followups: TaskEvent[];
+  results: TaskEvent[];
+}
+
+export function groupTimelineRounds(events: TaskEvent[]): TimelineRound[] {
+  const rounds: TimelineRound[] = [];
+  let round: TimelineRound | undefined;
+  for (const event of events) {
+    if (event.kind === 'spec') continue;
+    const hasResult = round?.results.some(result => result.kind !== 'system');
+    if (!round ||
+        ((event.kind === 'run' || event.kind === 'followup') && (round.run || round.results.length)) ||
+        (!round.run && hasResult && (event.kind === 'codex' || event.kind === 'error'))) {
+      round = { key: event.kind === 'run' ? `start:${event.timestamp}` : event.id, followups: [], results: [] };
+      rounds.push(round);
+    }
+    if (event.kind === 'run') round.run = event;
+    else if (event.kind === 'followup') round.followups.push(event);
+    else round.results.push(event);
+  }
+  return rounds;
+}
+
 export function timelineWithLogs(task: Pick<BridgeTask, 'events' | 'logs' | 'startedAt'>): {
   events: TaskEvent[];
   unassignedLogs: string;
