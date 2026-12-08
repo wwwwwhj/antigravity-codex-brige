@@ -109,6 +109,13 @@ export function formatCardUsage(usage?: TaskCardUsage | null): string {
   return `缓存 ${hit} · 输入 ${input} · 输出 ${output}`;
 }
 
+export function previewCardSummary(markdown: string): string {
+  const lines = markdown.split(/\r?\n/, 6);
+  const characters = Array.from(lines.slice(0, 5).join('\n'));
+  if (lines.length <= 5 && characters.length <= 260) return markdown;
+  return `${characters.slice(0, 260).join('').trimEnd()}…`;
+}
+
 function extractFirstTextContent(result: Record<string, unknown>): string {
   const content = result.content;
   if (!Array.isArray(content)) return '';

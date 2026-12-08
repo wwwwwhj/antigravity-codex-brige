@@ -9,6 +9,7 @@ import {
   buildReworkMessage,
   formatCardUsage,
   parseTaskCardToolResult,
+  previewCardSummary,
   summarizeCardFiles,
   toFileUri,
   type TaskCardData,
@@ -17,14 +18,27 @@ import {
 
 const md = new MarkdownIt({ html: false }).disable(['image', 'link', 'autolink']);
 
-const STATUS_META: Record<TaskStatus, { label: string; dot: string; badge: string }> = {
-  waiting_approval: { label: '待确认', dot: 'dot-warn', badge: 'badge-warn' },
-  queued: { label: '排队中', dot: 'dot-info', badge: 'badge-info' },
-  working: { label: '执行中', dot: 'dot-info', badge: 'badge-info' },
-  done: { label: '已完成', dot: 'dot-ok', badge: 'badge-ok' },
-  failed: { label: '失败', dot: 'dot-danger', badge: 'badge-danger' },
-  aborted: { label: '已中止', dot: 'dot-muted', badge: '' },
+const STATUS_META: Record<TaskStatus, { label: string; dot: string }> = {
+  waiting_approval: { label: '待确认', dot: 'dot-warn' },
+  queued: { label: '排队中', dot: 'dot-info' },
+  working: { label: '执行中', dot: 'dot-info dot-working' },
+  done: { label: '已完成', dot: 'dot-ok' },
+  failed: { label: '失败', dot: 'dot-danger' },
+  aborted: { label: '已中止', dot: '' },
 };
+
+const ICONS = {
+  chevron: '<path d="m9 5 7 7-7 7"/>',
+  check: '<path d="m5 12 4 4L19 6"/>',
+  close: '<path d="m6 6 12 12M18 6 6 18"/>',
+  refresh: '<path d="M20 4v5h-5M4 20v-5h5M20 9a8 8 0 0 0-13.7-3M4 15a8 8 0 0 0 13.7 3"/>',
+};
+
+function icon(name: keyof typeof ICONS): string {
+  return `<svg class="icon${name === 'chevron' ? ' chevron' : ''}" viewBox="0 0 24 24" aria-hidden="true">${ICONS[name]}</svg>`;
+}
+
+const FILE_PREVIEW_COUNT = 8;
 
 let app: App;
 
@@ -37,6 +51,7 @@ const state = {
   canUpdateContext: false,
   summaryExpanded: false,
   verifyExpanded: false,
+  filesOpen: false,
   filesExpanded: false,
   expandedDiffs: new Set<string>(),
   selectedFiles: new Set<string>(),
@@ -79,6 +94,7 @@ function applyParsedResult(result: unknown): void {
     if (prevId !== parsed.task.id) {
       state.summaryExpanded = false;
       state.verifyExpanded = parsed.task.verifyResult ? !parsed.task.verifyResult.passed : false;
+      state.filesOpen = false;
       state.filesExpanded = false;
       state.expandedDiffs.clear();
       state.selectedFiles.clear();
@@ -86,6 +102,11 @@ function applyParsedResult(result: unknown): void {
       state.reworkOpen = false;
       state.reworkText = '';
       state.diffFetchAttempted = false;
+    } else {
+      const paths = new Set(parsed.task.files?.map(file => file.path));
+      for (const path of state.selectedFiles) {
+        if (!paths.has(path)) state.selectedFiles.delete(path);
+      }
     }
   } else {
     state.task = null;
@@ -114,7 +135,7 @@ function renderDiffLines(diff: string): string {
     .join('');
 }
 
-function renderStatus(task: TaskCardData): { label: string; dot: string; badge: string } {
+function renderStatus(task: TaskCardData): { label: string; dot: string } {
   if (task.status === 'failed') {
     const limit = buildFallbackLimitInfo({
       status: task.status,
@@ -124,16 +145,15 @@ function renderStatus(task: TaskCardData): { label: string; dot: string; badge: 
       limitInfo: task.limitInfo ?? null,
     });
     if (limit) {
-      if (limit.kind === 'auth') return { label: '认证异常', dot: 'dot-danger', badge: 'badge-danger' };
+      if (limit.kind === 'auth') return { label: '认证异常', dot: 'dot-danger' };
       const cd = limit.retryAfterIso ? formatCountdown(limit.retryAfterIso) : null;
       return {
         label: cd?.recovered ? '限额待续' : '限额暂停',
         dot: 'dot-warn',
-        badge: 'badge-warn',
       };
     }
   }
-  return STATUS_META[task.status] ?? { label: task.status, dot: 'dot-muted', badge: '' };
+  return STATUS_META[task.status] ?? { label: task.status, dot: '' };
 }
 
 function renderAlert(task: TaskCardData): string {
@@ -169,23 +189,42 @@ function renderAlert(task: TaskCardData): string {
   return '';
 }
 
-function renderFileRow(file: TaskCardFile): string {
+function renderFileStats(additions: number, deletions: number): string {
+  return `<span class="file-stats mono tabular"><span class="stat-add">+${esc(additions)}</span><span class="stat-del">-${esc(deletions)}</span></span>`;
+}
+
+function renderFileRow(file: TaskCardFile, index: number): string {
   const expanded = state.expandedDiffs.has(file.path);
   const checked = state.selectedFiles.has(file.path);
-  const canOpenNative = Boolean(toFileUri(file.absPath));
-  return `<div class="file-item" data-file-path="${esc(file.path)}">
+  const path = esc(file.path);
+  const basenameStart = file.path.lastIndexOf('/') + 1;
+  const status = file.status?.trim() || '';
+  const code = status === '??' || status.startsWith('A') ? 'A' : status.includes('D') ? 'D' : 'M';
+  return `<div class="file-item">
     <div class="file-row">
       ${state.canUpdateContext
-        ? `<input type="checkbox" class="file-check" data-select-file="${esc(file.path)}" ${checked ? 'checked' : ''} aria-label="选中文件 ${esc(file.path)}" />`
+        ? `<label class="file-choice">
+            <input type="checkbox" class="file-check" data-select-file="${path}" ${checked ? 'checked' : ''} aria-label="选中文件 ${path}" />
+            <span class="file-checkmark">${icon('check')}</span>
+          </label>`
         : ''}
-      <span class="file-status mono">${esc(file.status || 'M')}</span>
-      <button type="button" class="file-path-btn" data-open-file="${esc(file.path)}" title="${esc(canOpenNative ? '在侧栏打开原生文件视图（不支持时展开 Diff）' : '展开 Diff 预览')}">${esc(file.path)}</button>
-      <span class="stat-add mono tabular shrink-0">+${file.additions}</span>
-      <span class="stat-del mono tabular shrink-0">-${file.deletions}</span>
-      <button type="button" class="btn-ghost shrink-0" data-toggle-diff="${esc(file.path)}">${expanded ? '收起' : 'Diff'}</button>
+      <span class="file-status mono status-${code}" title="${esc(status || code)}">${code}</span>
+      <button type="button" class="file-path-btn mono" data-open-file="${path}" title="${path}"
+        aria-label="${toFileUri(file.absPath) ? '在侧栏打开' : '预览'} ${path}"><span class="file-dir truncate">${esc(file.path.slice(0, basenameStart))}</span><span class="file-name truncate">${esc(file.path.slice(basenameStart))}</span></button>
+      ${renderFileStats(file.additions, file.deletions)}
+      <button type="button" class="btn btn-ghost diff-toggle" data-toggle-diff="${path}"
+        aria-expanded="${expanded}" aria-controls="file-diff-${index}">${expanded ? '收起' : 'Diff'}</button>
     </div>
-    ${expanded ? `<div class="diff-box">${renderDiffLines(file.diff)}</div>` : ''}
+    <div class="diff-box" id="file-diff-${index}" role="region" aria-label="${path} Diff" tabindex="0" ${expanded ? '' : 'hidden'}>${expanded ? renderDiffLines(file.diff) : ''}</div>
   </div>`;
+}
+
+function updateSummaryToggle(): void {
+  const summary = document.getElementById('summary-text');
+  const trigger = document.querySelector<HTMLButtonElement>('[data-toggle-summary]');
+  if (!summary || !trigger) return;
+  trigger.hidden = !state.summaryExpanded && !summary.hasAttribute('data-preview-truncated') &&
+    summary.scrollHeight <= summary.clientHeight;
 }
 
 function render(): void {
@@ -205,54 +244,63 @@ function render(): void {
   const task = state.task;
   const st = renderStatus(task);
   const elapsed = `${(Math.max(0, task.elapsedMs) / 1000).toFixed(1)}s`;
-  const modelSpec = [task.sandbox, task.model || '默认模型', task.reasoningEffort || '默认思考'].join(' / ');
+  const modelSpec = [task.model || '默认模型', task.reasoningEffort || '默认思考'];
+  if (task.sandbox === 'read-only') modelSpec.push('只读');
   const usageText = formatCardUsage(task.usage);
   const files = task.files ?? [];
   const fileStats = summarizeCardFiles(files);
-  const shownFiles = state.filesExpanded ? files : files.slice(0, 6);
-  const hiddenFileCount = Math.max(0, files.length - shownFiles.length);
-
-  const verifyChip = task.verifyResult
-    ? `<button type="button" class="chip ${task.verifyResult.passed ? 'chip-ok' : 'chip-danger'}" data-toggle-verify="1">${task.verifyResult.passed ? '✓ 验收通过' : `✕ 验收失败 (${task.verifyResult.exitCode ?? '?'})`}</button>`
+  const shownFiles = state.filesExpanded ? files : files.slice(0, FILE_PREVIEW_COUNT);
+  const hiddenFileCount = Math.max(0, files.length - FILE_PREVIEW_COUNT);
+  const verify = task.verifyResult;
+  const verifyTrigger = verify
+    ? `<button type="button" class="btn btn-ghost verify-toggle ${verify.passed ? 'is-passed' : 'is-failed'}" data-toggle-verify="1"
+        aria-expanded="${state.verifyExpanded}" aria-controls="verify-detail">
+        ${icon(verify.passed ? 'check' : 'close')}
+        ${verify.passed ? '验收通过' : `验收失败 (${esc(verify.exitCode ?? '?')})`}
+        ${icon('chevron')}
+      </button>`
     : '';
 
-  const verifyDetail = state.verifyExpanded && task.verifyResult
-    ? `<div class="verify-box">
+  const verifyDetail = verify
+    ? `<div class="verify-box" id="verify-detail" ${state.verifyExpanded ? '' : 'hidden'}>
         <div class="verify-cmd mono">
-          <span class="truncate">${esc(task.verifyResult.command)}</span>
-          <span class="shrink-0 tabular">${(Math.max(0, task.verifyResult.durationMs) / 1000).toFixed(1)}s</span>
+          <span class="truncate" title="${esc(verify.command)}">${esc(verify.command)}</span>
+          <span class="tabular">${(Math.max(0, verify.durationMs) / 1000).toFixed(1)}s</span>
         </div>
-        ${task.verifyResult.output.trim()
-          ? `<pre class="verify-out mono">${esc(task.verifyResult.output.trim().slice(-2400))}</pre>`
+        ${verify.output.trim()
+          ? `<pre class="verify-out mono" tabindex="0" aria-label="验收输出">${esc(verify.output.trim().slice(-2400))}</pre>`
           : ''}
       </div>`
     : '';
 
   const summaryRaw = (task.lastMessage || '').trim();
-  const showExpandSummary = summaryRaw.length > 260 || summaryRaw.split(/\r?\n/).length > 5;
+  const summaryPreview = state.summaryExpanded ? summaryRaw : previewCardSummary(summaryRaw);
   const summaryHtml = summaryRaw
-    ? `<div class="summary-wrap">
-        <div class="summary-body ${!state.summaryExpanded && showExpandSummary ? 'is-clamped' : ''}">${md.render(summaryRaw)}</div>
-        ${showExpandSummary
-          ? `<div style="margin-top:6px"><button type="button" class="link-btn" data-toggle-summary="1">${state.summaryExpanded ? '收起摘要' : '展开全文'}</button></div>`
-          : ''}
+    ? `<div>
+        <div class="md-prose ${state.summaryExpanded ? '' : 'is-clamped'}" id="summary-text"
+          ${summaryPreview !== summaryRaw ? 'data-preview-truncated' : ''}>${md.render(summaryPreview)}</div>
+        <button type="button" class="btn btn-ghost summary-toggle" data-toggle-summary="1" hidden
+          aria-expanded="${state.summaryExpanded}" aria-controls="summary-text">${state.summaryExpanded ? '收起' : '展开全文'}</button>
       </div>`
     : '';
 
   const filesSection = files.length
-    ? `<div>
-        <div class="section-head">
-          <span>改动文件 <strong class="tabular">${fileStats.count}</strong> 个（<span class="stat-add mono tabular">+${fileStats.additions}</span> / <span class="stat-del mono tabular">-${fileStats.deletions}</span>）</span>
-          ${state.canUpdateContext
-            ? `<button type="button" class="link-btn" data-toggle-select-all="1">${state.selectedFiles.size === files.length ? '清空选择' : '全选'}</button>`
+    ? `<div class="files-disclosure">
+        <div class="files-head">
+          <button type="button" class="files-toggle" data-toggle-files="1" aria-expanded="${state.filesOpen}" aria-controls="files-body">
+            ${icon('chevron')}<span>改动文件</span><span class="file-count tabular">${fileStats.count}</span>
+          </button>
+          ${renderFileStats(fileStats.additions, fileStats.deletions)}
+          ${state.filesOpen && state.canUpdateContext
+            ? `<button type="button" class="btn btn-ghost files-select" data-toggle-select-all="1">${state.selectedFiles.size === files.length ? '清空' : '全选'}</button>`
             : ''}
         </div>
-        <div class="files-list">
-          ${shownFiles.map(renderFileRow).join('')}
+        <div id="files-body" ${state.filesOpen ? '' : 'hidden'} aria-busy="${state.busyAction === 'diff'}">
+          ${state.filesOpen ? shownFiles.map(renderFileRow).join('') : ''}
+          ${state.filesOpen && hiddenFileCount > 0
+            ? `<div class="files-more"><button type="button" class="btn btn-ghost" data-toggle-file-count="1">${state.filesExpanded ? `仅显示前 ${FILE_PREVIEW_COUNT} 个` : `显示其余 ${hiddenFileCount} 个文件`}</button></div>`
+            : ''}
         </div>
-        ${hiddenFileCount > 0 || (state.filesExpanded && files.length > 6)
-          ? `<div style="margin-top:6px"><button type="button" class="link-btn" data-toggle-files="1">${state.filesExpanded ? '仅显示前 6 个文件' : `展开其余 ${hiddenFileCount} 个文件`}</button></div>`
-          : ''}
       </div>`
     : '';
 
@@ -269,32 +317,39 @@ function render(): void {
 
   const reworkSection = state.reworkOpen && canRework
     ? `<div class="rework-panel">
-        <textarea id="rework-input" class="rework-input" placeholder="输入返工修改意见，将通知 Antigravity 调用 dispatch_codex_task 续跑原任务…">${esc(state.reworkText)}</textarea>
-        <div class="head-actions" style="justify-content:flex-end">
+        <textarea id="rework-input" class="rework-input" aria-label="返工意见" placeholder="输入返工意见">${esc(state.reworkText)}</textarea>
+        <div class="rework-actions">
           <button type="button" class="btn" data-close-rework="1">取消</button>
           <button type="button" class="btn btn-primary" data-submit-rework="1" ${state.busyAction === 'rework' ? 'disabled' : ''}>发送返工指令</button>
         </div>
       </div>`
     : '';
 
+  const focused = document.activeElement;
+  const focusKey = focused && root.contains(focused)
+    ? Array.from(focused.attributes).find(attr => attr.name === 'id' || attr.name.startsWith('data-'))
+    : undefined;
+  const selection = focused instanceof HTMLTextAreaElement ? [focused.selectionStart, focused.selectionEnd] as const : undefined;
   root.innerHTML = `
-    <div class="head">
-      <div class="head-main">
-        <span class="badge ${st.badge}"><span class="dot ${st.dot}"></span>${esc(st.label)}</span>
-        <h2 class="title" title="${esc(task.title)}">${esc(task.title)}</h2>
+    <header class="card-header">
+      <div class="head">
+        <div class="head-main">
+          <span class="dot ${st.dot}" role="img" aria-label="${esc(st.label)}" title="${esc(st.label)}"></span>
+          <h2 class="title truncate" title="${esc(task.title)}">${esc(task.title)}</h2>
+        </div>
+        <div class="head-actions">
+          <span class="elapsed mono tabular">${elapsed}</span>
+          <button type="button" class="btn btn-ghost refresh-button" data-refresh-card="1"
+            aria-disabled="${state.busyAction === 'refresh'}" title="刷新最新任务状态" aria-label="刷新最新任务状态">${icon('refresh')}</button>
+        </div>
       </div>
-      <div class="head-actions">
-        <span class="chip mono tabular">${esc(elapsed)}</span>
-        <button type="button" class="btn-ghost" data-refresh-card="1" ${state.busyAction === 'refresh' ? 'disabled' : ''} title="刷新最新任务状态">↻ 刷新</button>
+      <div class="meta-row">
+        <span class="meta-item" title="${esc(task.cwd)}">${esc(task.project)} / <span class="mono">${esc(task.branch)}</span></span>
+        <span class="meta-item">${esc(modelSpec.join(' · '))}</span>
+        ${usageText ? `<span class="meta-item tabular">${esc(usageText)}</span>` : ''}
+        ${verifyTrigger ? `<span class="meta-item">${verifyTrigger}</span>` : ''}
       </div>
-    </div>
-
-    <div class="meta-row">
-      <span class="chip truncate" title="${esc(task.cwd)}">${esc(task.project)} · <span class="mono">${esc(task.branch)}</span></span>
-      <span class="chip mono truncate">${esc(modelSpec)}</span>
-      ${verifyChip}
-      ${usageText ? `<span class="chip mono tabular">${esc(usageText)}</span>` : ''}
-    </div>
+    </header>
 
     ${renderAlert(task)}
     ${verifyDetail}
@@ -307,25 +362,31 @@ function render(): void {
         ${isActive
           ? `<button type="button" class="btn btn-danger" data-cancel-task="1" ${state.busyAction === 'cancel' ? 'disabled' : ''}>中止任务</button>`
           : ''}
+        ${canRework && !state.reworkOpen
+          ? `<button type="button" class="btn btn-primary" data-open-rework="1">派回返工</button>`
+          : ''}
         ${state.canUpdateContext
           ? `<button type="button" class="btn" data-attach-context="1">${state.selectedFiles.size ? `附加已选 (${state.selectedFiles.size})` : '附加到对话'}</button>`
           : ''}
         ${state.canUpdateContext && state.contextAttached
-          ? `<button type="button" class="btn-ghost" data-clear-context="1">清除附加</button>`
-          : ''}
-        ${canRework && !state.reworkOpen
-          ? `<button type="button" class="btn btn-primary" data-open-rework="1">派回返工</button>`
+          ? `<button type="button" class="btn btn-ghost" data-clear-context="1">清除附加</button>`
           : ''}
         ${state.canSendMessage
-          ? `<button type="button" class="btn-ghost" data-open-workbench="1">侧栏工作台</button>`
+          ? `<button type="button" class="btn btn-ghost" data-open-workbench="1">侧栏工作台</button>`
           : ''}
       </div>
       <div class="footer-status">
-        ${state.toast ? `<span style="color:var(--tone-info)">${esc(state.toast)}</span>` : ''}
+        ${state.toast ? `<span class="toast" role="status">${esc(state.toast)}</span>` : ''}
         <span class="mono" title="${esc(task.id)}">#${esc(task.id.slice(0, 8))}</span>
       </div>
     </div>
   `;
+  updateSummaryToggle();
+  if (focusKey) {
+    const nextFocus = root.querySelector<HTMLElement>(`[${focusKey.name}="${CSS.escape(focusKey.value)}"]`);
+    nextFocus?.focus({ preventScroll: true });
+    if (selection && nextFocus instanceof HTMLTextAreaElement) nextFocus.setSelectionRange(...selection);
+  }
 }
 
 async function refreshCard(maxDiffChars = 8000): Promise<void> {
@@ -350,6 +411,11 @@ async function toggleFileDiff(filePath: string): Promise<void> {
     render();
     try {
       await refreshCard(8000);
+    } catch (err) {
+      state.diffFetchAttempted = false;
+      state.busyAction = '';
+      showToast(err instanceof Error ? err.message : '读取 Diff 失败');
+      return;
     } finally {
       state.busyAction = '';
     }
@@ -383,6 +449,7 @@ async function openNativeOrDiff(filePath: string): Promise<void> {
 
 function wireEvents(): void {
   const root = document.getElementById('root')!;
+  window.addEventListener('resize', updateSummaryToggle);
 
   root.addEventListener('change', (e) => {
     const target = e.target as HTMLElement;
@@ -412,6 +479,9 @@ function wireEvents(): void {
       state.summaryExpanded = !state.summaryExpanded;
       render();
     } else if (btn.dataset.toggleFiles) {
+      state.filesOpen = !state.filesOpen;
+      render();
+    } else if (btn.dataset.toggleFileCount) {
       state.filesExpanded = !state.filesExpanded;
       render();
     } else if (btn.dataset.toggleSelectAll) {
@@ -424,6 +494,7 @@ function wireEvents(): void {
     } else if (btn.dataset.toggleDiff) {
       await toggleFileDiff(btn.dataset.toggleDiff);
     } else if (btn.dataset.refreshCard) {
+      if (state.busyAction === 'refresh') return;
       state.busyAction = 'refresh';
       render();
       try {

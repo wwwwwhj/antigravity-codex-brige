@@ -5,6 +5,7 @@ import {
   buildReworkMessage,
   formatCardUsage,
   parseTaskCardToolResult,
+  previewCardSummary,
   summarizeCardFiles,
   toFileUri,
   type TaskCardData,
@@ -98,6 +99,15 @@ it('parses task card tool results for task payload, stale desktop stop, and erro
   }), { notice: '未找到 task_id=missing 对应的任务。', isError: true });
 
   assert.deepEqual(parseTaskCardToolResult(null), { notice: '未收到任务结果。', isError: true });
+});
+
+it('limits summary previews to five source lines and 260 whole Unicode characters', () => {
+  const fiveLines = '一\r\n二\r\n三\r\n四\r\n五';
+  assert.equal(previewCardSummary(fiveLines), fiveLines);
+  assert.equal(previewCardSummary(`${fiveLines}\r\n六`), '一\n二\n三\n四\n五…');
+  const text = '文'.repeat(259) + '𠮷';
+  assert.equal(previewCardSummary(text), text);
+  assert.equal(previewCardSummary(text + '末'), text + '…');
 });
 
 it('builds concise model context and rework messages with selected files and verify output', () => {
