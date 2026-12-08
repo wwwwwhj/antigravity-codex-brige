@@ -554,7 +554,7 @@ describe('Conversation session reuse', () => {
   });
 
   it('keeps anonymous and manual conversation IDs out of both reuse and its queue', async (t) => {
-    for (const conversationId of ['autonomous', 'manual', '   ']) {
+    for (const conversationId of ['autonomous', 'manual', 'unknown', ' UNKNOWN ', '   ']) {
       await t.test(JSON.stringify(conversationId), async (subtest) => {
         const { dispatch, runner, finish } = setup(subtest);
         const first = await dispatch({ conversationId });
@@ -661,6 +661,25 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     assert.equal(fs.existsSync(signal), true);
     const saved = JSON.parse(fs.readFileSync(path.join(dataDir, 'tasks.json'), 'utf8')) as { id: string; status: string }[];
     assert.equal(saved.find(t => t.id === task.id)?.status, 'done');
+  });
+
+  it('keeps failed draft writes out of memory and disk across retries', async t => {
+    const { dataDir, repoA } = makeTempDirs();
+    t.after(() => fs.rmSync(path.dirname(dataDir), { recursive: true, force: true }));
+    const store = new BridgeStore(dataDir);
+    const scheduler = new BridgeScheduler(store, new ControllableRunner(), new FakeGitHelper());
+    const input = { title: 'Draft', prompt: 'Original', cwd: repoA, conversationId: 'a', conversationTitle: 'A' };
+    const save = t.mock.method(store, 'saveTasks');
+    const fail = () => { throw new Error('disk busy'); };
+    save.mock.mockImplementationOnce(fail);
+    await assert.rejects(scheduler.pushDraft(input), /disk busy/);
+    assert.equal(store.getTasks().length, 0);
+    const draft = await scheduler.pushDraft(input);
+    save.mock.mockImplementationOnce(fail);
+    await assert.rejects(scheduler.updateDraft({ taskId: draft.id, prompt: 'Changed' }), /disk busy/);
+    assert.equal(draft.draftPrompt, 'Original');
+    const persisted = new BridgeStore(dataDir).getTasks();
+    assert.deepEqual(persisted.map(task => task.draftPrompt), ['Original']);
   });
 
   it('restores a retryable draft and its quota when either startup write fails', async (t) => {
@@ -776,6 +795,7 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
 
     assert.equal(scheduler.dispatchTask(blocker.id).status, 'started');
     assert.equal(scheduler.dispatchTask(task.id, { draftPrompt: 'CANCELLED' }).status, 'queued');
+    const cancelledDispatchId = task.dispatchId;
     assert.equal(scheduler.cancelTask(task.id).ok, true);
     assert.equal(scheduler.getTask(task.id)?.status, 'aborted');
     const cancelled = await scheduler.waitForTasks([task.id]);
@@ -783,8 +803,12 @@ describe('BridgeScheduler concurrency, queue, and workspace write lock', () => {
     assert.deepEqual(cancelled.pendingIds, []);
     await scheduler.updateDraft({ taskId: task.id, ephemeral: true });
     assert.equal(scheduler.dispatchTask(task.id, { draftPrompt: '  FRESH  ' }).status, 'queued');
+    const queuedDispatchId = task.dispatchId;
+    assert.ok(queuedDispatchId);
+    assert.notEqual(queuedDispatchId, cancelledDispatchId);
     runner.runs[1].finish({});
     await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(task.events.at(-1)?.id, queuedDispatchId);
 
     assert.equal(runner.runs.length, 3);
     assert.equal(runner.runs[2].options.prompt, 'FRESH');

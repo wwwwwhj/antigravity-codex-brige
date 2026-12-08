@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { BridgeSettings, BridgeTask, DelegationLoopMode } from '../shared/types.ts';
 import { normalizeDelegationLoopMode } from '../shared/default-presets.ts';
-import { getReworkStopReason, getWaitStopReason } from '../shared/task-guards.ts';
+import { getReworkStopReason, getWaitStopReason, isReusableConversationId } from '../shared/task-guards.ts';
 import { appPluginDataDir } from '../server/desktop-wake.ts';
 import { acquireDataDirLock } from '../server/data-dir-lock.ts';
 import { writeJsonAtomic } from '../server/store.ts';
@@ -224,10 +224,7 @@ function findMatchedTasksForConversation(
   const trackedIds = new Set(session?.taskIds ?? []);
   return tasks.filter(
     (t) =>
-      (Boolean(conversationId) &&
-        conversationId !== 'manual' &&
-        conversationId !== 'autonomous' &&
-        t.conversationId === conversationId) ||
+      t.conversationId === conversationId ||
       t.desktopWake?.conversationId === conversationId ||
       trackedIds.has(t.id),
   );
@@ -237,7 +234,7 @@ function handlePostToolUse(payload: HookPayload, dataDir: string): Record<string
   if (typeof payload.error === 'string' && payload.error.trim()) return {};
   const call = extractCodexBridgeCall(payload.toolCall);
   const convId = typeof payload.conversationId === 'string' ? payload.conversationId.trim() : '';
-  if (!call || !convId) return {};
+  if (!call || !isReusableConversationId(convId)) return {};
 
   const nowIso = new Date().toISOString();
   const sessions = readActiveSessions(dataDir);
@@ -318,7 +315,7 @@ function handlePreToolUse(payload: HookPayload, dataDir: string): Record<string,
   }
 
   const convId = typeof payload.conversationId === 'string' ? payload.conversationId.trim() : '';
-  if (!convId) {
+  if (!isReusableConversationId(convId)) {
     return { decision: 'allow' };
   }
 
@@ -421,23 +418,22 @@ function handleStop(payload: HookPayload, dataDir: string): Record<string, unkno
   }
 
   const convId = typeof payload.conversationId === 'string' ? payload.conversationId.trim() : '';
-  if (!convId) return {};
+  if (!isReusableConversationId(convId)) return {};
 
   const sessions = readActiveSessions(dataDir);
   const session = sessions[convId];
   const tasks = readTasks(dataDir);
   const matchedTasks = findMatchedTasksForConversation(tasks, convId, session);
-  if (matchedTasks.some((task) => getReworkStopReason(task))) return {};
   const activeTasks = matchedTasks.filter(
-    (t) => !t.desktopWake && (t.status === 'working' || t.status === 'queued'),
+    (t) => !t.desktopWake && (t.status === 'working' || t.status === 'queued') && !getReworkStopReason(t),
   );
 
   if (activeTasks.length === 0 || getWaitStopReason(activeTasks, Date.now(), tasks)) return {};
 
   // 宿主不一定提供 continuationActive，因此每次运行的续跑额度必须落盘。
-  const runKeys = activeTasks.map((task) => `${task.id}:${task.startedAt || task.createdAt}`);
-  const continuedRuns = session?.continuedRuns ?? [];
-  if (runKeys.every((key) => continuedRuns.includes(key))) return {};
+  const runKeys = activeTasks.map((task) => `${task.id}:${task.dispatchId || task.startedAt || task.createdAt}`);
+  const continuedRuns = new Set(session?.continuedRuns);
+  if (runKeys.every((key) => continuedRuns.has(key))) return {};
   const now = new Date().toISOString();
   sessions[convId] = {
     activatedAt: session?.activatedAt ?? now,
@@ -446,7 +442,8 @@ function handleStop(payload: HookPayload, dataDir: string): Record<string, unkno
     lastTaskId: session?.lastTaskId ?? activeTasks[0].id,
     taskIds: session?.taskIds ?? activeTasks.map((task) => task.id),
     cwds: session?.cwds ?? activeTasks.map((task) => task.cwd),
-    continuedRuns: uniquePushFront(continuedRuns, runKeys, 64),
+    // Keep every active run even when the queue exceeds the history limit.
+    continuedRuns: uniquePushFront([...continuedRuns], runKeys, Math.max(64, runKeys.length)),
   };
   if (!writeJsonSafe(path.join(dataDir, 'active-sessions.json'), pruneActiveSessions(sessions))) return {};
 

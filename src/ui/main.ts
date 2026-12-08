@@ -776,7 +776,7 @@ function renderTopButtons(): void {
 
 function countConversationTasks(): number {
   const id = uiState.currentConversationId?.trim();
-  if (!id || ['autonomous', 'manual', 'unknown'].includes(id.toLowerCase())) return 0;
+  if (!isReusableConversationId(id)) return 0;
   return getTasks().filter(t =>
     t.conversationId?.trim() === id && (t.status === 'working' || t.status === 'queued'),
   ).length;

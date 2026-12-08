@@ -307,6 +307,27 @@ describe('Codex Bridge session-scoped delegation hooks', () => {
     assert.deepEqual(callCli(), {});
   });
 
+  it('waits once for all 65 active runs even with a prior quota failure in the conversation', async t => {
+    const { dataDir } = makeEnv(t);
+    const now = new Date().toISOString();
+    const conversationId = 'large-queue';
+    const tasks = Array.from({ length: 65 }, (_, index) => ({
+      id: `active_${index}`, dispatchId: `dispatch_${index}`, startedAt: index ? null : now, conversationId, status: index ? 'queued' : 'working',
+      title: 'Task', createdAt: now, updatedAt: now, cwd: dataDir,
+    }));
+    const failed = { ...tasks[0], id: 'prior_failure', status: 'failed', errorMessage: '429' };
+    fs.writeFileSync(path.join(dataDir, 'tasks.json'), JSON.stringify([failed, ...tasks]));
+    const stop = () => handleHookEvent({ hookEventName: 'Stop', conversationId, terminationReason: 'model_stop' }, dataDir);
+    const first = await stop();
+    assert.equal(first.decision, 'continue');
+    assert.match(String(first.reason), /"active_64"/);
+    assert.doesNotMatch(String(first.reason), /prior_failure/);
+    tasks[1].status = 'working';
+    tasks[1].startedAt = new Date(Date.now() + 1000).toISOString();
+    fs.writeFileSync(path.join(dataDir, 'tasks.json'), JSON.stringify(tasks));
+    assert.deepEqual(await stop(), {});
+  });
+
   it('supports mcp_tool name, JSON-stringified arguments, ignores errored PostToolUse, and handles wait_seconds window', async (t) => {
     const { dataDir, workspace } = makeEnv(t);
     const store = new BridgeStore(dataDir);

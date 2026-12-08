@@ -137,6 +137,7 @@ export interface TaskWorktree {
 }
 
 export interface BridgeTask {
+  dispatchId?: string;
   isolatedRun?: boolean;
   worktree?: TaskWorktree;
   id: string;

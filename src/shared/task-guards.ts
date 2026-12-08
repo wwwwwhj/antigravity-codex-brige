@@ -12,8 +12,8 @@ export function hasResumableSession(task: BridgeTask): boolean {
 }
 
 export function isReusableConversationId(conversationId?: string): boolean {
-  const id = conversationId?.trim();
-  return Boolean(id && id !== 'autonomous' && id !== 'manual');
+  const id = conversationId?.trim().toLowerCase();
+  return Boolean(id && !['autonomous', 'manual', 'unknown'].includes(id));
 }
 
 export function getEffectiveRole(task: Pick<BridgeTask, 'cliRole' | 'templateId'>): 'execute' | 'review' {

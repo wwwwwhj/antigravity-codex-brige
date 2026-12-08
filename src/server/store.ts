@@ -329,18 +329,18 @@ export class BridgeStore {
     return version;
   }
 
-  upsertTask(task: BridgeTask): void {
-    this.taskVersions.delete(task);
+  upsertTask(task: BridgeTask, candidate = task): void {
+    let next = this.tasks.slice();
     const idx = this.tasks.findIndex((t) => t.id === task.id);
     if (idx >= 0) {
-      this.tasks[idx] = task;
+      next[idx] = candidate;
     } else {
-      this.tasks.unshift(task);
+      next.unshift(candidate);
     }
-    if (this.tasks.length > MAX_STORED_TASKS) {
-      const excess = this.tasks.length - MAX_STORED_TASKS;
+    if (next.length > MAX_STORED_TASKS) {
+      const excess = next.length - MAX_STORED_TASKS;
       // Never evict the task currently being upserted; evict oldest terminal tasks first.
-      const evictCandidates = this.tasks
+      const evictCandidates = next
         .map((t, index) => ({
           id: t.id,
           index,
@@ -354,10 +354,16 @@ export class BridgeStore {
 
       if (evictCandidates.length > 0) {
         const dropIds = new Set(evictCandidates.map((c) => c.id));
-        this.tasks = this.tasks.filter((t) => !dropIds.has(t.id));
+        next = next.filter((t) => !dropIds.has(t.id));
       }
     }
-    this.saveTasks();
+    this.saveTasks(next);
+    if (candidate !== task) {
+      Object.assign(task, candidate);
+      next[next.indexOf(candidate)] = task;
+    }
+    this.tasks = next;
+    this.taskVersions.delete(task);
   }
 
   cancelQueuedTask(task: BridgeTask): void {
@@ -377,8 +383,8 @@ export class BridgeStore {
     return true;
   }
 
-  saveTasks(): void {
-    writeJsonAtomic(this.tasksPath, this.tasks);
+  saveTasks(tasks = this.tasks): void {
+    writeJsonAtomic(this.tasksPath, tasks);
   }
 
   getSuites(): TemplateSuite[] {

@@ -454,35 +454,36 @@ export class BridgeScheduler {
       nextCwd = { cwd: resolvedCwd, project: repo.project, branch: repo.branch };
     }
 
-    if (typeof input.title === 'string') task.title = input.title;
-    if (typeof input.prompt === 'string') task.draftPrompt = input.prompt;
-    if (typeof input.verifyCommand === 'string') task.verifyCommand = input.verifyCommand.trim();
+    const candidate = { ...task };
+    if (typeof input.title === 'string') candidate.title = input.title;
+    if (typeof input.prompt === 'string') candidate.draftPrompt = input.prompt;
+    if (typeof input.verifyCommand === 'string') candidate.verifyCommand = input.verifyCommand.trim();
     if (input.sandbox === 'read-only' || input.sandbox === 'workspace-write') {
-      task.sandbox = input.sandbox;
+      candidate.sandbox = input.sandbox;
     }
-    const previousRole = getEffectiveRole(task);
+    const previousRole = getEffectiveRole(candidate);
     const nextRole = input.cliRole ?? (input.templateId === undefined ? previousRole
       : input.templateId === 'codex-review' ? 'review' : 'execute');
     if (nextRole !== previousRole) {
       const settings = this.store.getSettings();
-      task.model = nextRole === 'review' ? settings.reviewDefaultModel : settings.defaultModel;
-      task.reasoningEffort = nextRole === 'review' ? settings.reviewDefaultReasoningEffort : settings.defaultReasoningEffort;
+      candidate.model = nextRole === 'review' ? settings.reviewDefaultModel : settings.defaultModel;
+      candidate.reasoningEffort = nextRole === 'review' ? settings.reviewDefaultReasoningEffort : settings.defaultReasoningEffort;
     }
-    task.cliRole = nextRole;
-    if (typeof input.templateId === 'string') task.templateId = input.templateId;
-    if (typeof input.templateName === 'string') task.templateName = input.templateName;
-    if (typeof input.model === 'string') task.model = input.model.trim();
+    candidate.cliRole = nextRole;
+    if (typeof input.templateId === 'string') candidate.templateId = input.templateId;
+    if (typeof input.templateName === 'string') candidate.templateName = input.templateName;
+    if (typeof input.model === 'string') candidate.model = input.model.trim();
     if (typeof input.reasoningEffort === 'string') {
-      task.reasoningEffort = normalizeReasoningEffort(input.reasoningEffort);
+      candidate.reasoningEffort = normalizeReasoningEffort(input.reasoningEffort);
     }
-    if (typeof input.ephemeral === 'boolean') task.ephemeral = input.ephemeral;
+    if (typeof input.ephemeral === 'boolean') candidate.ephemeral = input.ephemeral;
     if (nextCwd) {
-      task.cwd = nextCwd.cwd;
-      task.project = nextCwd.project;
-      task.branch = nextCwd.branch;
+      candidate.cwd = nextCwd.cwd;
+      candidate.project = nextCwd.project;
+      candidate.branch = nextCwd.branch;
     }
-    task.updatedAt = new Date().toISOString();
-    this.flushTaskUpsert(task);
+    candidate.updatedAt = new Date().toISOString();
+    this.flushTaskUpsert(task, candidate);
     this.notifyStateChange(task.id);
     return task;
   }
@@ -868,9 +869,10 @@ export class BridgeScheduler {
     }
 
     // Each accepted dispatch owns its callback, including queued rework on a previously reviewed task.
-    const beforeDispatch = { ...task, desktopWake: task.desktopWake, lastSessionMeta: task.lastSessionMeta };
+    const beforeDispatch = { ...task, dispatchId: task.dispatchId, desktopWake: task.desktopWake, lastSessionMeta: task.lastSessionMeta };
+    task.dispatchId = randomUUID();
     task.isolatedRun = isolate;
-    task.desktopWake = desktopConversationId ? { conversationId: desktopConversationId, runId: randomUUID() } : undefined;
+    task.desktopWake = desktopConversationId ? { conversationId: desktopConversationId, runId: task.dispatchId } : undefined;
 
     let resumedSessionId: string | null;
     try {
@@ -940,7 +942,7 @@ export class BridgeScheduler {
   cancelConversationTasks(conversationId: string) {
     conversationId = conversationId.trim();
     const cancelledIds: string[] = [];
-    if (!conversationId || ['autonomous', 'manual', 'unknown'].includes(conversationId.toLowerCase())) {
+    if (!isReusableConversationId(conversationId)) {
       return { ok: false, conversationId, cancelledIds, message: '批量取消需要明确的会话 ID。' };
     }
 
@@ -1061,8 +1063,8 @@ export class BridgeScheduler {
     this.logFlushTimer.unref();
   }
 
-  private flushTaskUpsert(task: BridgeTask): void {
-    this.store.upsertTask(task);
+  private flushTaskUpsert(task: BridgeTask, candidate = task): void {
+    this.store.upsertTask(task, candidate);
     this.clearLogFlushTimer();
     this.signalSavedResults();
   }
@@ -1168,7 +1170,7 @@ export class BridgeScheduler {
       lastEventAt: now,
     };
     const run: TaskEvent = {
-      id: task.desktopWake?.runId ?? randomUUID(),
+      id: task.dispatchId ?? task.desktopWake?.runId ?? randomUUID(),
       kind: 'run',
       timestamp: now,
       launch: {
