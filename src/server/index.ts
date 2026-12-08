@@ -241,7 +241,7 @@ let scheduler!: BridgeScheduler;
 const server = new Server(
   {
     name: 'codex-bridge',
-    version: '0.6.0',
+    version: '0.7.0',
   },
   {
     capabilities: {

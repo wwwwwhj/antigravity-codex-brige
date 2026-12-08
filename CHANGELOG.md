@@ -4,6 +4,29 @@
 
 **每次发版须按 [AGENTS.md](AGENTS.md) 同步更新 `CHANGELOG.md`、`package.json`、`plugin/plugin.json`、`src/server/index.ts` 和 `README.md` 中的版本号（依赖变更时同步更新 `package-lock.json`），在 `main` 的发版提交上创建带附注的 SemVer Git Tag `vX.Y.Z`，并在用户要求推送发版时将 `main` 和对应 tag 一并推送。**
 
+## [0.7.0] - 2026-12-08
+
+### 新增功能
+
+- **本地一键诊断**。通过 `npm run doctor`、`dist/doctor.mjs` 或面板设置页的「一键诊断」，只读检查 Node.js、Codex CLI（含 Windows `.cmd` shim 和 `--no-daemon` 状态）、Git、数据目录锁、Sidecar 与插件产物。
+- **跨平台实时终端查看器**。保留 Windows Terminal 和 `conhost.exe` 启动方式，新增 macOS Terminal.app 与 Linux 常见终端的启动回退。
+- **按对话批量取消任务**。`cancel_codex_task` 支持传入 `conversation_id`，面板顶栏新增「取消当前对话任务」，可取消该对话中运行与排队的任务。空白和匿名会话 ID 会被拒绝。
+- **面板零跳动加固**。侧边栏按工作目录和分支分组排序，同组任务按创建时间降序、ID 升序稳定排列。元数据使用固定网格，提示显示在浮层，继续使用 `default-src 'none'` 严格 CSP。
+
+### 修复与加固
+
+- **Windows Codex 启动**。按 `PATH` 顺序探测并解包 npm/pnpm 的 `.cmd` Node shim，剥离子进程继承的父宿主环境变量。自动探测支持后注入顶层 `--no-daemon`，为 `0xC0000142` 和 `-1073741502` 沙箱初始化失败提供中文排查提示。校验和启动时支持 Windows 批处理启动器，并支持刷新启动器缓存。
+- **进程与持久化稳定性**。终止任务或升级时，强杀前用 `sameProcessIdentity` 校验存活进程身份。进程退出后若 stdio 仍未关闭，仅关闭管道以避免误杀复用 PID。服务关闭时排空活动任务，原子持久化草稿和任务状态，隔离严格闭环派发，并分阶段安全升级插件目录。
+- **工作树与差异保护**。发布到目标分支前检测分支切换，保护未跟踪和忽略的文件。补齐 `post-merge` 钩子，增加超大 diff 上报提示，并加固 macOS 会话锁和工作树清理。
+
+### 文档与协作规范
+
+- 新增 [LESSONS.md](LESSONS.md) 记录生产经验与回归护栏，在 [AGENTS.md](AGENTS.md) 补充里程碑提交与发版 Tag 规范，精简 README 并将详细指南拆分到 `docs/`。
+
+### 升级说明
+
+- 更新到 v0.7.0 后运行 `npm run install-plugin`，并在 Antigravity 的 **MCP Servers** 设置中重启或刷新 `codex-bridge_codex_bridge`。
+
 ## [0.6.0] - 2026-12-07
 
 ### 新增功能

@@ -1,7 +1,7 @@
 {
   "name": "codex-bridge",
   "displayName": "Codex Bridge",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Autonomous long-task Codex CLI orchestrator for Antigravity with session-scoped review-rework loop guardrails, automatic `codex exec resume` rework continuity, configurable panel presets, templates, and concurrency queues.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
