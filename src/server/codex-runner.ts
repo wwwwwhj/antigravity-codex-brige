@@ -823,10 +823,6 @@ export class CodexCliRunner implements AgentRunner {
       });
       // Pass prompt cleanly via stdin to avoid Windows shell escaping & length limits
       try {
-        // 原会话保留首次派单约定，手动续跑仍只发送用户的续发消息。
-        if (!options.resumeSessionId) {
-          child.stdin?.write('【执行进度】仅在取得影响验收判断的新证据、发现实际阻塞或需要用户决定时简短汇报。按本次需求确定可观察的完成条件，达到后直接交付。纯审核任务交付发现即可。返工只复核原缺陷和受影响行为。普通改进建议可简述，不另行扩展任务。同一验证方法不再产生新证据时，换用可行的方法。若无法推进，说明具体阻塞和缺少的信息。遵循任务要求的输出格式。\n\n', 'utf8');
-        }
         child.stdin?.write(options.prompt, 'utf8');
         child.stdin?.end();
       } catch {
