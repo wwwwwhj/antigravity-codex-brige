@@ -84,6 +84,8 @@ const uiState = {
   draftEdits: new Map<string, { prompt: string; timer: ReturnType<typeof setTimeout> }>(),
   pollTimer: null as ReturnType<typeof setTimeout> | null,
   pollInFlight: false,
+  pollRefreshPending: false,
+  pollFailures: 0,
   countdownTimer: null as ReturnType<typeof setInterval> | null,
   manualDraftModalCwd: null as string | null,
   canSendMessage: false,
@@ -520,25 +522,48 @@ function applyPayload(payload: ToolStructuredPayload): void {
 }
 
 function schedulePollingIfNeeded(): void {
-  if (uiState.pollTimer) {
+  if (uiState.pollTimer !== null) {
     clearTimeout(uiState.pollTimer);
     uiState.pollTimer = null;
   }
   const snap = uiState.snapshot;
-  if (!snap) return;
-  const hasActive = snap.runningCount > 0 || snap.queuedCount > 0;
-  if (!hasActive) return;
+  if (!snap || uiState.pollInFlight || document.visibilityState !== 'visible') return;
+  if (!snap.runningCount && !snap.queuedCount) return;
 
-  uiState.pollTimer = setTimeout(async () => {
-    if (uiState.pollInFlight) return;
-    uiState.pollInFlight = true;
-    try {
-      await callAppTool('app_get_state', { known_versions: uiState.taskVersions });
-    } finally {
-      uiState.pollInFlight = false;
+  const intervalMs = snap.runningCount > 0 ? 1200 : 5000;
+  const delayMs = Math.min(intervalMs * 2 ** uiState.pollFailures, 30_000);
+  uiState.pollTimer = setTimeout(() => void refreshPanelState(), delayMs);
+}
+
+async function refreshPanelState(queueIfBusy = false): Promise<void> {
+  if (document.visibilityState !== 'visible') return;
+  if (uiState.pollInFlight) {
+    // A host result or a return to the panel can make the in-flight snapshot stale.
+    uiState.pollRefreshPending ||= queueIfBusy;
+    return;
+  }
+  uiState.pollRefreshPending = false;
+  uiState.pollInFlight = true;
+  schedulePollingIfNeeded();
+  try {
+    const result = await callAppTool('app_get_state', { known_versions: uiState.taskVersions });
+    uiState.pollFailures = result ? 0 : uiState.pollFailures + 1;
+  } finally {
+    uiState.pollInFlight = false;
+    if (uiState.pollRefreshPending && document.visibilityState === 'visible') {
+      void refreshPanelState();
+    } else {
       schedulePollingIfNeeded();
     }
-  }, 1200);
+  }
+}
+
+function handlePanelVisibilityChange(): void {
+  if (document.visibilityState === 'visible') {
+    void refreshPanelState(true);
+  } else {
+    schedulePollingIfNeeded();
+  }
 }
 
 // ==================== RESPONSIVE ORCA LAYOUT ====================
@@ -2507,7 +2532,7 @@ async function init(): Promise<void> {
   app.ontoolresult = (result) => {
     const payload = (result?.structuredContent ?? null) as ToolStructuredPayload | null;
     if (payload) applyPayload(payload);
-    void callAppTool('app_get_state');
+    void refreshPanelState(true);
   };
 
   app.onhostcontextchanged = (ctx) => {
@@ -2534,22 +2559,14 @@ async function init(): Promise<void> {
   const caps = app.getHostCapabilities();
   uiState.canSendMessage = Boolean(caps?.message);
 
+  document.addEventListener('visibilitychange', handlePanelVisibilityChange);
+  window.addEventListener('focus', () => void refreshPanelState());
+
   if (!uiState.snapshot) {
-    await callAppTool('app_get_state', {});
+    await refreshPanelState();
   } else {
     renderAll();
   }
-
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && !uiState.pollInFlight) {
-      void callAppTool('app_get_state', {});
-    }
-  });
-  window.addEventListener('focus', () => {
-    if (!uiState.pollInFlight) {
-      void callAppTool('app_get_state', {});
-    }
-  });
 }
 
 void init();
