@@ -38,30 +38,36 @@ await esbuild.build({
   outExtension: { '.js': '.mjs' },
 });
 
-// 2. Bundle MCP App UI into an inline self-contained HTML document (dist/app.html)
-const uiResult = await esbuild.build({
-  entryPoints: [path.join(root, 'src', 'ui', 'main.ts')],
-  bundle: true,
-  platform: 'browser',
-  format: 'iife',
-  target: 'es2022',
-  minify: true,
-  write: false,
-});
+// 2. Bundle MCP App UIs into inline self-contained HTML documents
+async function buildHtmlBundle(entryFile, templateFile, outFile) {
+  const uiResult = await esbuild.build({
+    entryPoints: [path.join(root, 'src', 'ui', entryFile)],
+    bundle: true,
+    platform: 'browser',
+    format: 'iife',
+    target: 'es2022',
+    minify: true,
+    write: false,
+  });
 
-const jsBundle = uiResult.outputFiles[0].text;
-const htmlTemplate = fs.readFileSync(path.join(root, 'src', 'ui', 'index.html'), 'utf8');
-const safeJs = jsBundle.replace(/<\/script>/gi, '<\\/script>');
-const finalHtml = htmlTemplate.replace(
-  '<!-- SCRIPT_PLACEHOLDER -->',
-  () => `<script>\n${safeJs}\n</script>`,
-);
+  const jsBundle = uiResult.outputFiles[0].text;
+  const htmlTemplate = fs.readFileSync(path.join(root, 'src', 'ui', templateFile), 'utf8');
+  const safeJs = jsBundle.replace(/<\/script>/gi, '<\\/script>');
+  const finalHtml = htmlTemplate.replace(
+    '<!-- SCRIPT_PLACEHOLDER -->',
+    () => `<script>\n${safeJs}\n</script>`,
+  );
 
-fs.writeFileSync(path.join(distDir, 'app.html'), finalHtml, 'utf8');
+  fs.writeFileSync(path.join(distDir, outFile), finalHtml, 'utf8');
+}
+
+await buildHtmlBundle('main.ts', 'index.html', 'app.html');
+await buildHtmlBundle('task-card.ts', 'task-card.html', 'task-card.html');
 
 const serverSizeKb = (fs.statSync(path.join(distDir, 'server.mjs')).size / 1024).toFixed(1);
 const hookSizeKb = (fs.statSync(path.join(distDir, 'hook.mjs')).size / 1024).toFixed(1);
 const htmlSizeKb = (fs.statSync(path.join(distDir, 'app.html')).size / 1024).toFixed(1);
+const cardSizeKb = (fs.statSync(path.join(distDir, 'task-card.html')).size / 1024).toFixed(1);
 console.log(
-  `[codex-bridge] Built dist/server.mjs (${serverSizeKb} KB), dist/hook.mjs (${hookSizeKb} KB), dist/completion.mjs, dist/viewer.mjs, dist/doctor.mjs and dist/app.html (${htmlSizeKb} KB)`,
+  `[codex-bridge] Built dist/server.mjs (${serverSizeKb} KB), dist/hook.mjs (${hookSizeKb} KB), dist/completion.mjs, dist/viewer.mjs, dist/doctor.mjs, dist/app.html (${htmlSizeKb} KB) and dist/task-card.html (${cardSizeKb} KB)`,
 );

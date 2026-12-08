@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { it } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { getDefaultEnvironment, StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
 it('isolates panel data and admits one server per data directory', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-owner-'));
@@ -14,6 +14,7 @@ it('isolates panel data and admits one server per data directory', async (t) => 
     const transport = new StdioClientTransport({
       command: process.execPath,
       args: ['--experimental-strip-types', 'src/server/index.ts', '--data-dir=' + dir],
+      env: { ...getDefaultEnvironment(), CODEX_BRIDGE_TASK_CARD_HTML: path.resolve('src/ui/task-card.html') },
       stderr: 'ignore',
     });
     t.after(() => client.close());
@@ -148,10 +149,35 @@ it('isolates panel data and admits one server per data directory', async (t) => 
     ok: false, message: '任务当前未在运行或排队', taskId, status: 'done',
   });
 
-  for (const name of ['app_run_doctor', 'app_cancel_conversation']) {
+  for (const name of ['app_run_doctor', 'app_cancel_conversation', 'app_get_task_card']) {
     assert.deepEqual(tools.tools.find(tool => tool.name === name)?._meta?.ui, { visibility: ['app'] });
   }
-  const appBatch = await next.callTool({ name: 'app_cancel_conversation', arguments: { conversation_id: 'a' } });
+  const getTaskMeta = tools.tools.find(tool => tool.name === 'get_codex_task')?._meta as
+    | { ui?: { resourceUri?: string }; 'com.google.antigravity/ui'?: unknown }
+    | undefined;
+  assert.deepEqual(getTaskMeta?.ui, { resourceUri: 'ui://codex-bridge/task-card.html' });
+  assert.equal(getTaskMeta?.['com.google.antigravity/ui'], undefined);
+
+  const resources = await next.listResources();
+  const cardResource = resources.resources.find((r) => r.uri === 'ui://codex-bridge/task-card.html');
+  assert.equal(cardResource?.mimeType, 'text/html;profile=mcp-app');
+  const cardHtml = await next.readResource({ uri: 'ui://codex-bridge/task-card.html' });
+  assert.equal(cardHtml.contents[0]?.mimeType, 'text/html;profile=mcp-app');
+  assert.match((cardHtml.contents[0] as { text?: string })?.text ?? '', /Codex Task Card/);
+
+  const cardData = await next.callTool({
+    name: 'app_get_task_card',
+    arguments: { task_id: taskId, max_diff_chars: 20 },
+  });
+  assert.doesNotMatch(JSON.stringify(cardData), /PRIVATE_(LOG|HISTORY)_MARKER|private project instructions/);
+  const cardTask = (cardData.structuredContent as { task: { id: string; files: { diff: string }[] } }).task;
+  assert.equal(cardTask.id, taskId);
+  assert.equal(cardTask.files[0].diff.length, 20);
+
+  const missingCard = await next.callTool({ name: 'app_get_task_card', arguments: { task_id: 'missing-id' } });
+  assert.equal(missingCard.isError, true);
+
+  const appBatch = await next.callTool({ name: 'app_cancel_conversation', arguments: { conversation_id: ' a ' } });
   assert.deepEqual((appBatch.structuredContent as { dispatch: unknown }).dispatch, batch.structuredContent);
   const doctor = await next.callTool({ name: 'app_run_doctor', arguments: {} });
   assert.deepEqual(Object.keys(doctor.structuredContent ?? {}), ['report']);

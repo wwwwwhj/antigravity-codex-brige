@@ -52,7 +52,7 @@ export function installPlugin({
     fs.cpSync(pluginSrc, ready, { recursive: true });
     fs.cpSync(distSrc, path.join(ready, 'dist'), { recursive: true });
     for (const file of [...manifests, 'dist/server.mjs', 'dist/hook.mjs',
-      'dist/completion.mjs', 'dist/viewer.mjs', 'dist/doctor.mjs', 'dist/app.html']) {
+      'dist/completion.mjs', 'dist/viewer.mjs', 'dist/doctor.mjs', 'dist/app.html', 'dist/task-card.html']) {
       if (!fs.statSync(path.join(ready, file), { throwIfNoEntry: false })?.isFile()) {
         throw new Error(`Missing plugin artifact: ${file}. Run npm run build first.`);
       }

@@ -9,7 +9,7 @@ import { installPlugin } from '../scripts/install-plugin.mjs';
 
 const manifests = ['hooks.json', 'mcp_config.json', 'plugin.json'];
 const pluginFiles = [...manifests, 'assets/logo.svg', 'skills/bridge/SKILL.md', 'sidecars/completion/sidecar.json'];
-const distFiles = ['server.mjs', 'hook.mjs', 'completion.mjs', 'viewer.mjs', 'doctor.mjs', 'app.html', 'assets/chunk.js'];
+const distFiles = ['server.mjs', 'hook.mjs', 'completion.mjs', 'viewer.mjs', 'doctor.mjs', 'app.html', 'task-card.html', 'assets/chunk.js'];
 const artifacts = [...pluginFiles, ...distFiles.map(file => `dist/${file}`)];
 
 function writeFiles(dir: string, files: string[], version: string) {

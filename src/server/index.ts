@@ -225,24 +225,42 @@ function summarizeTaskMeta(task: BridgeTask) {
 }
 
 const APP_URI = 'ui://codex-bridge/app.html';
+const TASK_CARD_URI = 'ui://codex-bridge/task-card.html';
 const APP_MIME = 'text/html;profile=mcp-app';
 
-function loadAppHtml(): string {
-  const overridePath = process.env.CODEX_BRIDGE_APP_HTML;
+function loadHtmlBundle(envVar: string, filename: string, missingMessage: string): string {
+  const overridePath = process.env[envVar];
   if (overridePath && fs.existsSync(overridePath)) {
     return fs.readFileSync(overridePath, 'utf8');
   }
   const __dirname = path.dirname(fileURLToPath(import.meta.url));
   const candidates = [
-    path.join(__dirname, 'app.html'),
-    path.join(__dirname, '..', 'dist', 'app.html'),
+    path.join(__dirname, filename),
+    path.join(__dirname, '..', 'dist', filename),
+    path.join(__dirname, '..', '..', 'dist', filename),
   ];
   for (const p of candidates) {
     if (fs.existsSync(p)) {
       return fs.readFileSync(p, 'utf8');
     }
   }
-  return '<!DOCTYPE html><html><body><p>Codex Bridge UI bundle (dist/app.html) not found. Run npm run build.</p></body></html>';
+  return `<!DOCTYPE html><html><body><p>${missingMessage}</p></body></html>`;
+}
+
+function loadAppHtml(): string {
+  return loadHtmlBundle(
+    'CODEX_BRIDGE_APP_HTML',
+    'app.html',
+    'Codex Bridge UI bundle (dist/app.html) not found. Run npm run build.',
+  );
+}
+
+function loadTaskCardHtml(): string {
+  return loadHtmlBundle(
+    'CODEX_BRIDGE_TASK_CARD_HTML',
+    'task-card.html',
+    'Codex Bridge Task Card UI bundle (dist/task-card.html) not found. Run npm run build.',
+  );
 }
 
 let store!: BridgeStore;
@@ -518,6 +536,9 @@ const TOOLS = [
         },
       },
     },
+    _meta: {
+      ui: { resourceUri: TASK_CARD_URI },
+    },
   },
   {
     name: 'list_codex_presets',
@@ -531,6 +552,20 @@ const TOOLS = [
   },
 
   // ---- App-only tools (UI drives backend directly without spending model tokens) ----
+  {
+    name: 'app_get_task_card',
+    title: 'Get Inline Task Card Data',
+    description: 'Internal UI tool to refresh a single task card and lazy-load file diffs.',
+    inputSchema: {
+      type: 'object',
+      required: ['task_id'],
+      properties: {
+        task_id: { type: 'string' },
+        max_diff_chars: { type: 'number' },
+      },
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
   {
     name: 'app_session_snapshot',
     title: 'Read Codex session snapshot',
@@ -704,25 +739,48 @@ server.setRequestHandler(ListResourcesRequestSchema, async () => ({
         ui: { prefersBorder: false },
       },
     },
+    {
+      uri: TASK_CARD_URI,
+      name: 'Codex Task Card',
+      description: 'Inline chat result card for inspecting and acting on a Codex Bridge task.',
+      mimeType: APP_MIME,
+      _meta: {
+        ui: { prefersBorder: true },
+      },
+    },
   ],
 }));
 
 server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
-  if (request.params.uri !== APP_URI) {
-    throw new Error(`Unknown resource URI: ${request.params.uri}`);
-  }
-  return {
-    contents: [
-      {
-        uri: APP_URI,
-        mimeType: APP_MIME,
-        text: loadAppHtml(),
-        _meta: {
-          ui: { prefersBorder: false },
+  if (request.params.uri === APP_URI) {
+    return {
+      contents: [
+        {
+          uri: APP_URI,
+          mimeType: APP_MIME,
+          text: loadAppHtml(),
+          _meta: {
+            ui: { prefersBorder: false },
+          },
         },
-      },
-    ],
-  };
+      ],
+    };
+  }
+  if (request.params.uri === TASK_CARD_URI) {
+    return {
+      contents: [
+        {
+          uri: TASK_CARD_URI,
+          mimeType: APP_MIME,
+          text: loadTaskCardHtml(),
+          _meta: {
+            ui: { prefersBorder: true },
+          },
+        },
+      ],
+    };
+  }
+  throw new Error(`Unknown resource URI: ${request.params.uri}`);
 });
 
 server.setRequestHandler(ListToolsRequestSchema, async () => ({
@@ -1148,6 +1206,36 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     }
 
     // ---- App-only handlers ----
+    case 'app_get_task_card': {
+      const taskId = String(args.task_id || '');
+      const task = scheduler.getTask(taskId);
+      if (!task) {
+        return {
+          content: [{ type: 'text', text: `未找到 task_id=${taskId} 对应的任务。` }],
+          isError: true,
+        };
+      }
+      const maxDiffChars =
+        typeof args.max_diff_chars === 'number' && Number.isFinite(args.max_diff_chars)
+          ? Math.max(0, Math.min(12_000, Math.round(args.max_diff_chars)))
+          : 8000;
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: {
+          task: {
+            ...summarizeTaskMeta(task),
+            lastMessage: task.lastMessage,
+            verifyResult: task.verifyResult,
+            files: task.files.map((file, index) => ({
+              ...file,
+              diff: index < 12 ? file.diff.slice(0, maxDiffChars) : '',
+            })),
+            reworkStopReason: getReworkStopReason(task),
+          },
+        },
+      };
+    }
+
     case 'app_session_snapshot': {
       const task = scheduler.getTask(String(args.task_id));
       const run = task?.events.find(e => e.kind === 'run' && e.id === args.run_id);
