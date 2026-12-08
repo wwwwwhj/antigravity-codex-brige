@@ -6,7 +6,7 @@ import type {
   TaskStatus,
   VerifyResult,
 } from '../shared/types.ts';
-import { formatHitRate, formatTokenCount } from '../shared/usage.ts';
+import { formatHitRate, formatTokenCount, type TaskUsageSummary } from '../shared/usage.ts';
 
 export interface TaskCardFile {
   path: string;
@@ -17,10 +17,9 @@ export interface TaskCardFile {
   diff: string;
 }
 
-export interface TaskCardUsage {
-  inputTokens: number;
-  cachedInputTokens: number;
-  outputTokens: number;
+type CardUsageCounts = Pick<TaskUsageSummary, 'inputTokens' | 'cachedInputTokens' | 'outputTokens'>;
+
+export interface TaskCardUsage extends CardUsageCounts, Partial<Omit<TaskUsageSummary, keyof CardUsageCounts>> {
   cacheHitRate: number | null;
 }
 

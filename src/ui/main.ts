@@ -44,12 +44,15 @@ import {
 import {
   aggregateTaskUsage,
   computeCacheHitRate,
+  contextUsage,
+  formatFirstStepHitRate,
   formatHitRate,
   formatTokenCount,
   formatUsageInline,
   uncachedInputTokens,
   type TaskUsageSummary,
 } from '../shared/usage.ts';
+import { renderContextRing } from './context-ring.ts';
 import { groupTimelineRounds, timelineWithLogs, type TimelineRound } from './timeline-logs.ts';
 
 const transcriptMarkdown = new MarkdownIt({ html: false }).disable(['image', 'link', 'autolink']);
@@ -984,50 +987,14 @@ function snapshotButton(event: TaskEvent): string {
   return `<button class="btn-ghost btn-sm" data-session-run="${esc(event.id)}">面板查看</button>`;
 }
 
-function firstStepHitRate(usage: RunUsage): string {
-  const { firstStepInputTokens, firstStepCachedInputTokens } = usage;
-  return firstStepInputTokens !== undefined && firstStepCachedInputTokens !== undefined
-    ? `首步 ${formatHitRate(computeCacheHitRate(firstStepInputTokens, firstStepCachedInputTokens))}` : '';
-}
-
-function contextOccupancy(contextTokens?: number, contextWindow?: number): number | null {
-  if (contextTokens === undefined || !Number.isFinite(contextTokens) || contextTokens < 0 ||
-      contextWindow === undefined || !Number.isFinite(contextWindow) || contextWindow <= 0) return null;
-  return contextTokens / contextWindow;
-}
-
-function renderContextRing(rate: number, size: number, tone: string): string {
-  return `<svg class="context-ring ${tone}" width="${size}" height="${size}" viewBox="0 0 20 20"
-    aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2">
-    <circle cx="10" cy="10" r="8" opacity=".18"/>
-    ${rate > 0 ? `<circle cx="10" cy="10" r="8" pathLength="100" stroke-dasharray="${Math.min(1, rate) * 100} 100"
-      stroke-linecap="round" transform="rotate(-90 10 10)"/>` : ''}
-  </svg>`;
-}
-
-function contextUsage(usage: RunUsage) {
-  const { contextTokens, contextWindow } = usage;
-  const rate = contextOccupancy(contextTokens, contextWindow);
-  if (rate === null || contextTokens === undefined || contextWindow === undefined) return null;
-  const used = formatTokenCount(contextTokens);
-  const limit = formatTokenCount(contextWindow);
-  const remaining = Math.max(0, contextWindow - contextTokens);
-  return {
-    fraction: rate,
-    rate: formatHitRate(rate), used, limit, remaining: formatTokenCount(remaining),
-  };
-}
-
 function renderContextPopover(key: string, usage: RunUsage, scope: '任务累计' | '本轮'): string {
   const context = contextUsage(usage);
   if (!context) return '';
-  const { fraction, rate, used, remaining, limit } = context;
-  const tone = fraction >= 0.9 ? 'is-danger' : fraction >= 0.7 ? 'is-warn' : '';
+  const { fraction, rate, used, remaining, limit, tone, status } = context;
   const ring = (size: number) => renderContextRing(fraction, size, tone);
-  const status = fraction >= 0.9 ? '接近上限' : fraction >= 0.7 ? '偏高' : '充裕';
   const { inputTokens, cachedInputTokens, outputTokens, reasoningOutputTokens, cacheWriteInputTokens,
     resolvedModel, resolvedEffort, steps, source } = usage;
-  const firstStep = firstStepHitRate(usage).replace('首步 ', '首步命中 ');
+  const firstStep = formatFirstStepHitRate(usage);
   const output = [formatTokenCount(outputTokens),
     reasoningOutputTokens !== undefined ? `推理 ${formatTokenCount(reasoningOutputTokens)}` : '',
     cacheWriteInputTokens !== undefined ? `缓存写入 ${formatTokenCount(cacheWriteInputTokens)}` : '',
@@ -1089,7 +1056,7 @@ function runUsageBadge(usage?: RunUsage): string {
 }
 
 function renderTaskUsage(taskId: string, usage: TaskUsageSummary): string {
-  const firstStep = firstStepHitRate(usage);
+  const firstStep = formatFirstStepHitRate(usage);
   const items = [
     `缓存命中 ${formatHitRate(computeCacheHitRate(usage.inputTokens, usage.cachedInputTokens))}${firstStep ? ` · ${firstStep}` : ''}`,
     `输入 ${formatTokenCount(usage.inputTokens)}（未命中 ${formatTokenCount(uncachedInputTokens(usage))}）`,
@@ -1107,7 +1074,7 @@ function runUsageDetails(usage: RunUsage): [string, string][] {
     cacheWriteInputTokens, resolvedModel, resolvedEffort, steps, sessionTotal } = usage;
   const rows: [string, string][] = [];
   if (resolvedModel) rows.push(['实际模型', [resolvedModel, resolvedEffort].filter(Boolean).join(' · ')]);
-  const rates = [formatHitRate(computeCacheHitRate(inputTokens, cachedInputTokens)), firstStepHitRate(usage)].filter(Boolean);
+  const rates = [formatHitRate(computeCacheHitRate(inputTokens, cachedInputTokens)), formatFirstStepHitRate(usage)].filter(Boolean);
   rows.push(['缓存命中', [
     ...rates, `已缓存 ${formatTokenCount(cachedInputTokens)} / 未命中 ${formatTokenCount(uncachedInputTokens(usage))}`,
   ].join(' · ')]);

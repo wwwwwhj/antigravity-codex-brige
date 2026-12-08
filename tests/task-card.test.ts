@@ -101,6 +101,19 @@ it('parses task card tool results for task payload, stale desktop stop, and erro
   assert.deepEqual(parseTaskCardToolResult(null), { notice: '未收到任务结果。', isError: true });
 });
 
+it('preserves full rollout tool usage and keeps the legacy summary format', () => {
+  const legacyUsage = { inputTokens: 12_400, cachedInputTokens: 9_920, outputTokens: 1_800, cacheHitRate: 0.8 };
+  const task = sampleTask({ usage: {
+    ...legacyUsage, totalTokens: 14_200, contextTokens: 72_000, contextWindow: 100_000, runCount: 2,
+    firstStepInputTokens: 9000, firstStepCachedInputTokens: 8000, reasoningOutputTokens: 800,
+    cacheWriteInputTokens: 300, steps: 4, resolvedModel: 'test-model', resolvedEffort: 'high', source: 'rollout',
+    sessionTotal: { inputTokens: 25_000, cachedInputTokens: 20_000, outputTokens: 2000, totalTokens: 27_000 },
+  } });
+  const parsed = parseTaskCardToolResult({ structuredContent: { task } });
+  assert.deepEqual(parsed.task?.usage, task.usage);
+  assert.equal(formatCardUsage(parsed.task?.usage), formatCardUsage(legacyUsage));
+});
+
 it('limits summary previews to five source lines and 260 whole Unicode characters', () => {
   const fiveLines = '一\r\n二\r\n三\r\n四\r\n五';
   assert.equal(previewCardSummary(fiveLines), fiveLines);

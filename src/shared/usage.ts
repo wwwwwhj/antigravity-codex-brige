@@ -10,7 +10,7 @@ export function computeCacheHitRate(inputTokens: number, cachedInputTokens: numb
   return Math.max(0, Math.min(1, cachedInputTokens / inputTokens));
 }
 
-export function uncachedInputTokens(usage: TokenUsageCounts): number {
+export function uncachedInputTokens(usage: Pick<TokenUsageCounts, 'inputTokens' | 'cachedInputTokens'>): number {
   return Math.max(0, usage.inputTokens - usage.cachedInputTokens);
 }
 
@@ -23,6 +23,34 @@ export function formatTokenCount(n: number): string {
 
 export function formatHitRate(rate: number | null): string {
   return rate === null || !Number.isFinite(rate) ? '-' : `${Number((rate * 100).toFixed(1))}%`;
+}
+
+export function formatFirstStepHitRate(usage: Pick<RunUsage, 'firstStepInputTokens' | 'firstStepCachedInputTokens'>): string {
+  const { firstStepInputTokens, firstStepCachedInputTokens } = usage;
+  if (firstStepInputTokens === undefined || firstStepCachedInputTokens === undefined) return '';
+  return `首步命中 ${formatHitRate(computeCacheHitRate(firstStepInputTokens, firstStepCachedInputTokens))}`;
+}
+
+export function contextOccupancy(contextTokens?: number, contextWindow?: number): number | null {
+  if (contextTokens === undefined || !Number.isFinite(contextTokens) || contextTokens < 0 ||
+      contextWindow === undefined || !Number.isFinite(contextWindow) || contextWindow <= 0) return null;
+  return contextTokens / contextWindow;
+}
+
+export function contextUsage(usage: Pick<RunUsage, 'contextTokens' | 'contextWindow'>) {
+  const { contextTokens, contextWindow } = usage;
+  const fraction = contextOccupancy(contextTokens, contextWindow);
+  if (fraction === null || contextTokens === undefined || contextWindow === undefined) return null;
+  const tone = fraction >= 0.9 ? 'is-danger' : fraction >= 0.7 ? 'is-warn' : '';
+  return {
+    fraction,
+    rate: formatHitRate(fraction),
+    used: formatTokenCount(contextTokens),
+    remaining: formatTokenCount(Math.max(0, contextWindow - contextTokens)),
+    limit: formatTokenCount(contextWindow),
+    tone,
+    status: tone === 'is-danger' ? '接近上限' : tone === 'is-warn' ? '偏高' : '充裕',
+  };
 }
 
 export function tokenCount(raw: unknown): number | undefined {

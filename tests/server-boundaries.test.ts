@@ -39,14 +39,18 @@ it('isolates panel data and admits one server per data directory', async (t) => 
   fixtureTasks[0].logs = 'PRIVATE_LOG_MARKER'.repeat(4000);
   fixtureTasks[0].events.push({ id: 'history', kind: 'spec', timestamp: new Date().toISOString(), text: 'PRIVATE_HISTORY_MARKER'.repeat(4000) });
   const usageTime = new Date().toISOString();
+  const rolloutUsage = {
+    source: 'rollout', inputTokens: 100, cachedInputTokens: 60, outputTokens: 10, totalTokens: 110,
+    contextTokens: 90_000, contextWindow: 100_000, firstStepInputTokens: 80, firstStepCachedInputTokens: 50,
+    reasoningOutputTokens: 4, cacheWriteInputTokens: 0, resolvedModel: 'test-model', resolvedEffort: 'high', steps: 2,
+    sessionTotal: { inputTokens: 500, cachedInputTokens: 300, outputTokens: 40, totalTokens: 540 },
+  };
   fixtureTasks[0].events.push(
     { id: 'used', kind: 'run', timestamp: usageTime, text: '', usage: {
       source: 'rollout', inputTokens: 200, cachedInputTokens: 180, outputTokens: 20, totalTokens: 220,
       steps: -1, contextWindow: 'invalid', sessionTotal: { inputTokens: 'invalid' },
     } },
-    { id: 'used-again', kind: 'run', timestamp: usageTime, text: '', usage: {
-      source: 'stdout', inputTokens: 100, cachedInputTokens: 60, outputTokens: 10, totalTokens: 110,
-    } },
+    { id: 'used-again', kind: 'run', timestamp: usageTime, text: '', usage: rolloutUsage },
     { id: 'invalid', kind: 'run', timestamp: usageTime, text: '', usage: { source: 'stdout', inputTokens: 'invalid' } },
   );
   fixtureTasks[0].files = [{ path: 'test.ts', absPath: path.join(dir, 'test.ts'), status: 'M', additions: 1, deletions: 0, diff: 'PRIVATE_DIFF_MARKER'.repeat(4000) }];
@@ -106,7 +110,10 @@ it('isolates panel data and admits one server per data directory', async (t) => 
   const listedStr = JSON.stringify(listed);
   assert.match(listedStr, /Test/);
   assert.doesNotMatch(listedStr, /private project instructions/);
-  const usage = { inputTokens: 300, cachedInputTokens: 240, outputTokens: 30, cacheHitRate: 0.8 };
+  const usage = {
+    ...rolloutUsage, inputTokens: 300, cachedInputTokens: 240, outputTokens: 30, totalTokens: 330,
+    runCount: 2, cacheHitRate: 0.8,
+  };
   assert.deepEqual((listed.structuredContent as { tasks: { usage: unknown }[] }).tasks[0].usage, usage);
 
   // Both text and structuredContent must respect the requested detail budget.
@@ -177,9 +184,10 @@ it('isolates panel data and admits one server per data directory', async (t) => 
     arguments: { task_id: taskId, max_diff_chars: 20 },
   });
   assert.doesNotMatch(JSON.stringify(cardData), /PRIVATE_(LOG|HISTORY)_MARKER|private project instructions/);
-  const cardTask = (cardData.structuredContent as { task: { id: string; files: { diff: string }[] } }).task;
+  const cardTask = (cardData.structuredContent as { task: { id: string; files: { diff: string }[]; usage?: unknown } }).task;
   assert.equal(cardTask.id, taskId);
   assert.equal(cardTask.files[0].diff.length, 20);
+  assert.deepEqual(cardTask.usage, usage);
 
   const missingCard = await next.callTool({ name: 'app_get_task_card', arguments: { task_id: 'missing-id' } });
   assert.equal(missingCard.isError, true);

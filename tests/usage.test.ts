@@ -4,6 +4,9 @@ import type { RunUsage, TaskEvent } from '../src/shared/types.ts';
 import {
   aggregateTaskUsage,
   computeCacheHitRate,
+  contextOccupancy,
+  contextUsage,
+  formatFirstStepHitRate,
   formatHitRate,
   formatTokenCount,
   formatUsageInline,
@@ -33,6 +36,40 @@ it('handles non-finite token counts and cache hit rates', () => {
     assert.equal(formatTokenCount(value), '0');
     assert.equal(formatHitRate(value), '-');
   }
+});
+
+it('formats context occupancy from the actual ratio, with warnings at 70% and 90%', () => {
+  for (const invalid of [undefined, NaN, Infinity, -1]) {
+    assert.equal(contextOccupancy(invalid, 1000), null);
+    assert.equal(contextOccupancy(0, invalid), null);
+  }
+  assert.equal(contextUsage({ contextTokens: 0, contextWindow: 0 }), null);
+  assert.deepEqual(contextUsage({ contextTokens: 0, contextWindow: 1000 }), {
+    fraction: 0, rate: '0%', used: '0', remaining: '1k', limit: '1k', tone: '', status: '充裕',
+  });
+  for (const [tokens, rate, tone, status] of [
+    [6999, '70%', '', '充裕'],
+    [7000, '70%', 'is-warn', '偏高'],
+    [8999, '90%', 'is-warn', '偏高'],
+    [9000, '90%', 'is-danger', '接近上限'],
+  ] as const) {
+    const context = contextUsage({ contextTokens: tokens, contextWindow: 10_000 });
+    assert.equal(context?.rate, rate);
+    assert.equal(context.tone, tone);
+    assert.equal(context.status, status);
+  }
+  assert.deepEqual(contextUsage({ contextTokens: 1250, contextWindow: 1000 }), {
+    fraction: 1.25, rate: '125%', used: '1.3k', remaining: '0', limit: '1k', tone: 'is-danger', status: '接近上限',
+  });
+});
+
+it('formats first-step cache hit rate only when both counts are present', () => {
+  assert.equal(formatFirstStepHitRate({ firstStepInputTokens: 100 }), '');
+  assert.equal(formatFirstStepHitRate({ firstStepCachedInputTokens: 0 }), '');
+  assert.equal(formatFirstStepHitRate({ firstStepInputTokens: 0, firstStepCachedInputTokens: 0 }), '首步命中 -');
+  assert.equal(formatFirstStepHitRate({ firstStepInputTokens: 100, firstStepCachedInputTokens: 0 }), '首步命中 0%');
+  assert.equal(formatFirstStepHitRate({ firstStepInputTokens: 200, firstStepCachedInputTokens: 171 }), '首步命中 85.5%');
+  assert.equal(formatFirstStepHitRate({ firstStepInputTokens: 100, firstStepCachedInputTokens: 110 }), '首步命中 100%');
 });
 
 it('keeps the earliest first step when merging attempts and the latest first step when aggregating task runs', () => {

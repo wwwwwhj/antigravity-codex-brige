@@ -214,9 +214,7 @@ function summarizeTaskMeta(task: BridgeTask) {
     lastEventAt: task.process?.lastEventAt ?? null,
     errorMessage: task.errorMessage,
     ...(usage ? { usage: {
-      inputTokens: usage.inputTokens,
-      cachedInputTokens: usage.cachedInputTokens,
-      outputTokens: usage.outputTokens,
+      ...usage,
       cacheHitRate: computeCacheHitRate(usage.inputTokens, usage.cachedInputTokens),
     } } : {}),
     ...(task.limitInfo ? { limitInfo: task.limitInfo } : {}),

@@ -5,6 +5,15 @@ import { config as configureSdkValidation } from 'zod/v4/core';
 import type { TaskStatus } from '../shared/types.ts';
 import { buildFallbackLimitInfo, formatCountdown, formatResetTimeShort } from '../shared/rate-limit.ts';
 import {
+  contextUsage,
+  formatFirstStepHitRate,
+  formatHitRate,
+  formatTokenCount,
+  formatUsageInline,
+  uncachedInputTokens,
+} from '../shared/usage.ts';
+import { renderContextRing } from './context-ring.ts';
+import {
   buildModelContextText,
   buildReworkMessage,
   formatCardUsage,
@@ -14,6 +23,7 @@ import {
   toFileUri,
   type TaskCardData,
   type TaskCardFile,
+  type TaskCardUsage,
 } from './task-card-model.ts';
 
 const md = new MarkdownIt({ html: false }).disable(['image', 'link', 'autolink']);
@@ -51,6 +61,7 @@ const state = {
   canUpdateContext: false,
   summaryExpanded: false,
   verifyExpanded: false,
+  usageExpanded: false,
   filesOpen: false,
   filesExpanded: false,
   expandedDiffs: new Set<string>(),
@@ -94,6 +105,7 @@ function applyParsedResult(result: unknown): void {
     if (prevId !== parsed.task.id) {
       state.summaryExpanded = false;
       state.verifyExpanded = parsed.task.verifyResult ? !parsed.task.verifyResult.passed : false;
+      state.usageExpanded = false;
       state.filesOpen = false;
       state.filesExpanded = false;
       state.expandedDiffs.clear();
@@ -227,6 +239,42 @@ function updateSummaryToggle(): void {
     summary.scrollHeight <= summary.clientHeight;
 }
 
+function renderUsageDetail(usage: TaskCardUsage, context: ReturnType<typeof contextUsage>): string {
+  const { cachedInputTokens, outputTokens, reasoningOutputTokens, cacheWriteInputTokens, cacheHitRate,
+    totalTokens, sessionTotal, resolvedModel, resolvedEffort, runCount, steps, source } = usage;
+  const firstStep = formatFirstStepHitRate(usage);
+  const output = [`输出 ${formatTokenCount(outputTokens)}`];
+  if (reasoningOutputTokens !== undefined) output.push(`推理 ${formatTokenCount(reasoningOutputTokens)}`);
+  if (cacheWriteInputTokens !== undefined) output.push(`缓存写入 ${formatTokenCount(cacheWriteInputTokens)}`);
+  const meta = [resolvedModel, resolvedEffort, runCount !== undefined ? `${runCount} 轮` : '',
+    steps !== undefined ? `${steps} 次请求` : '',
+    source === 'rollout' ? '本地 rollout' : source === 'stdout' ? 'CLI stdout' : '',
+  ].filter(Boolean).join(' · ');
+
+  return `<div class="usage-detail" id="usage-detail" role="group" aria-label="用量明细" aria-hidden="${!state.usageExpanded}">
+    <div class="usage-detail-clip">
+      <div class="usage-panel tabular">
+        ${context ? `
+          <div class="context-card-head">
+            ${renderContextRing(context.fraction, 28, context.tone)}<strong>上下文窗口</strong>
+            <span class="context-card-rate mono">${context.rate}</span><span class="context-card-status">${context.status}</span>
+          </div>
+          <div class="quota-bar-track" aria-hidden="true"><div class="quota-bar-fill" style="width:${Math.min(1, context.fraction) * 100}%"></div></div>
+          <dl class="context-counts">${[['已用', context.used], ['剩余', context.remaining], ['上限', context.limit]].map(([label, value]) =>
+            `<div><dt>${label}</dt><dd class="mono">${value}</dd></div>`).join('')}</dl>` : ''}
+        <dl class="context-breakdown">
+          <div><dt>缓存命中率</dt><dd>${formatHitRate(cacheHitRate)}${firstStep ? ` · ${firstStep}` : ''}</dd></div>
+          <div><dt>输入拆解</dt><dd>已缓存 ${formatTokenCount(cachedInputTokens)} · 未命中 ${formatTokenCount(uncachedInputTokens(usage))}</dd></div>
+          <div><dt>输出</dt><dd>${output.join(' · ')}</dd></div>
+          ${sessionTotal && sessionTotal.totalTokens !== totalTokens
+            ? `<div><dt>会话累计</dt><dd>${formatUsageInline(sessionTotal)}</dd></div>` : ''}
+        </dl>
+        ${meta ? `<div class="context-card-meta">${esc(meta)}</div>` : ''}
+      </div>
+    </div>
+  </div>`;
+}
+
 function render(): void {
   const root = document.getElementById('root');
   if (!root) return;
@@ -246,7 +294,18 @@ function render(): void {
   const elapsed = `${(Math.max(0, task.elapsedMs) / 1000).toFixed(1)}s`;
   const modelSpec = [task.model || '默认模型', task.reasoningEffort || '默认思考'];
   if (task.sandbox === 'read-only') modelSpec.push('只读');
-  const usageText = formatCardUsage(task.usage);
+  const usage = task.usage;
+  const context = usage ? contextUsage(usage) : null;
+  const cacheLabel = usage ? `缓存 ${formatHitRate(usage.cacheHitRate)}` : '';
+  const usageTrigger = usage
+    ? `<button type="button" class="btn btn-ghost usage-toggle tabular" data-toggle-usage="1"
+        aria-expanded="${state.usageExpanded}" aria-controls="usage-detail"
+        ${context ? `aria-label="上下文窗口 ${context.rate} · ${cacheLabel}"` : ''}>
+        ${context ? `${renderContextRing(context.fraction, 16, context.tone)}<span class="mono">${context.rate}</span><span>·</span>` : ''}
+        <span>${context ? cacheLabel : formatCardUsage(usage)}</span>
+        ${icon('chevron')}
+      </button>`
+    : '';
   const files = task.files ?? [];
   const fileStats = summarizeCardFiles(files);
   const shownFiles = state.filesExpanded ? files : files.slice(0, FILE_PREVIEW_COUNT);
@@ -346,13 +405,14 @@ function render(): void {
       <div class="meta-row">
         <span class="meta-item" title="${esc(task.cwd)}">${esc(task.project)} / <span class="mono">${esc(task.branch)}</span></span>
         <span class="meta-item">${esc(modelSpec.join(' · '))}</span>
-        ${usageText ? `<span class="meta-item tabular">${esc(usageText)}</span>` : ''}
+        ${usageTrigger}
         ${verifyTrigger ? `<span class="meta-item">${verifyTrigger}</span>` : ''}
       </div>
     </header>
 
     ${renderAlert(task)}
     ${verifyDetail}
+    ${usage ? renderUsageDetail(usage, context) : ''}
     ${summaryHtml}
     ${filesSection}
     ${reworkSection}
@@ -472,7 +532,11 @@ function wireEvents(): void {
     const btn = (e.target as HTMLElement).closest('button');
     if (!btn || !state.task) return;
 
-    if (btn.dataset.toggleVerify) {
+    if (btn.dataset.toggleUsage) {
+      state.usageExpanded = !state.usageExpanded;
+      btn.setAttribute('aria-expanded', String(state.usageExpanded));
+      document.getElementById('usage-detail')?.setAttribute('aria-hidden', String(!state.usageExpanded));
+    } else if (btn.dataset.toggleVerify) {
       state.verifyExpanded = !state.verifyExpanded;
       render();
     } else if (btn.dataset.toggleSummary) {
