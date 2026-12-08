@@ -246,12 +246,16 @@ it('passively reads latest rate limits and session telemetry from a custom codex
   // Newer filenames and later filesystem writes can both contain older observations.
   const newerDay = path.join(dayDir, '..', '07');
   fs.mkdirSync(newerDay);
-  for (let i = 0; i < 9; i++) {
+  for (let i = 1; i <= 8; i++) {
     const file = path.join(newerDay, `rollout-new-${i}.jsonl`);
     fs.writeFileSync(file, fs.readFileSync(rolloutFile, 'utf8').replace('08:34', '07:34'));
     fs.utimesSync(file, 100 + i, 100 + i);
   }
-  fs.utimesSync(rolloutFile, 107, 107);
+  fs.utimesSync(rolloutFile, 100.5, 100.5);
+  // The ninth candidate is still considered, but the tenth is outside the lookahead.
+  const oldestFile = path.join(newerDay, 'rollout-oldest.jsonl');
+  fs.writeFileSync(oldestFile, fs.readFileSync(rolloutFile, 'utf8').replace('08:34', '09:34'), 'utf8');
+  fs.utimesSync(oldestFile, 99, 99);
 
   const latest = await readLatestLocalRateLimits(tmpHome);
   assert.ok(latest);
@@ -262,6 +266,30 @@ it('passively reads latest rate limits and session telemetry from a custom codex
   const bySession = await readSessionTelemetry(sid, tmpHome);
   assert.ok(bySession?.rateLimits);
   assert.equal(bySession.rateLimits.primary?.usedPercent, 92);
+});
+
+it('finds a local quota snapshot behind 12 newer rollouts without rate limits', async (t) => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-home-quota-'));
+  t.after(() => fs.rmSync(tmpHome, { recursive: true, force: true }));
+  const sessions = path.join(tmpHome, 'sessions');
+  fs.mkdirSync(sessions);
+
+  const sid = '01a24a58-f259-71b2-aec3-922de2d9aa00';
+  const quotaFile = path.join(sessions, `rollout-quota-${sid}.jsonl`);
+  fs.writeFileSync(quotaFile, rolloutEvent(0, 'event_msg', {
+    type: 'token_count', rate_limits: { primary: { used_percent: 42, window_minutes: 300 } },
+  }), 'utf8');
+  fs.utimesSync(quotaFile, 100, 100);
+
+  for (let i = 1; i <= 12; i++) {
+    const file = path.join(sessions, `rollout-new-${i}.jsonl`);
+    fs.writeFileSync(file, rolloutEvent(i, 'event_msg', { type: 'token_count', rate_limits: null }), 'utf8');
+    fs.utimesSync(file, 100 + i, 100 + i);
+  }
+
+  const latest = await readLatestLocalRateLimits(tmpHome);
+  assert.equal(latest?.sourceSessionId, sid);
+  assert.equal(latest?.primary?.usedPercent, 42);
 });
 
 it('extracts session_meta originator and source client for both small and >256KB rollout files', async (t) => {

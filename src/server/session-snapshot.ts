@@ -396,12 +396,17 @@ export async function readLatestLocalRateLimits(
   // Resumed sessions keep their original filename even after receiving new quota events.
   candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
   let latest: CodexRateLimitsSnapshot | null = null;
-  for (const item of candidates.slice(0, 8)) {
+  let firstHitIndex: number | undefined;
+  for (const [index, item] of candidates.slice(0, 64).entries()) {
+    // Observation timestamps can be slightly out of order relative to file mtimes.
+    if (firstHitIndex !== undefined && index > firstHitIndex + 8) break;
     try {
       const chunk = await readTailChunk(item.file);
       if (!chunk?.text) continue;
       const { rateLimits } = parseRolloutTelemetry(chunk.text, extractSessionIdFromFilename(item.name));
-      if (rateLimits && (!latest || Date.parse(rateLimits.capturedAt) > Date.parse(latest.capturedAt))) {
+      if (!rateLimits) continue;
+      firstHitIndex ??= index;
+      if (!latest || Date.parse(rateLimits.capturedAt) > Date.parse(latest.capturedAt)) {
         await attachHeadMetaIfNeeded(item.file, rateLimits, chunk.fromStart);
         latest = { ...rateLimits, sourceKind: 'local_codex' };
       }

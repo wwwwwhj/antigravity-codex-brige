@@ -26,6 +26,15 @@ it('formats token counts and rates without double-counting cached input or reaso
   assert.equal(formatUsageInline(counts), '缓存命中 85.5% · 输入 200（已缓存 171，未命中 29） · 输出 30（推理 12） · 缓存写入 4 · 总计 230');
 });
 
+it('handles non-finite token counts and cache hit rates', () => {
+  for (const value of [NaN, Infinity, -Infinity]) {
+    assert.equal(computeCacheHitRate(value, 25), null);
+    assert.equal(computeCacheHitRate(100, value), 0);
+    assert.equal(formatTokenCount(value), '0');
+    assert.equal(formatHitRate(value), '-');
+  }
+});
+
 it('keeps the earliest first step when merging attempts and the latest first step when aggregating task runs', () => {
   const first: RunUsage = {
     source: 'stdout', steps: 2, inputTokens: 200, cachedInputTokens: 160, outputTokens: 50,

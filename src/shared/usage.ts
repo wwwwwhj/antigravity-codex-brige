@@ -5,7 +5,9 @@ export interface TaskUsageSummary extends RunUsage {
 }
 
 export function computeCacheHitRate(inputTokens: number, cachedInputTokens: number): number | null {
-  return inputTokens <= 0 ? null : Math.max(0, Math.min(1, cachedInputTokens / inputTokens));
+  if (!Number.isFinite(inputTokens) || inputTokens <= 0) return null;
+  if (!Number.isFinite(cachedInputTokens)) return 0;
+  return Math.max(0, Math.min(1, cachedInputTokens / inputTokens));
 }
 
 export function uncachedInputTokens(usage: TokenUsageCounts): number {
@@ -13,13 +15,14 @@ export function uncachedInputTokens(usage: TokenUsageCounts): number {
 }
 
 export function formatTokenCount(n: number): string {
+  if (!Number.isFinite(n)) return '0';
   if (n < 1_000) return String(Math.round(n));
   if (n < 1_000_000) return `${Number((n / 1_000).toFixed(1))}k`;
   return `${Number((n / 1_000_000).toFixed(2))}M`;
 }
 
 export function formatHitRate(rate: number | null): string {
-  return rate === null ? '-' : `${Number((rate * 100).toFixed(1))}%`;
+  return rate === null || !Number.isFinite(rate) ? '-' : `${Number((rate * 100).toFixed(1))}%`;
 }
 
 export function tokenCount(raw: unknown): number | undefined {
