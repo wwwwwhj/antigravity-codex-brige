@@ -1,7 +1,7 @@
 import { open, readdir, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import type { CodexRateLimitsSnapshot, RateLimitWindow, RunUsage, SessionEntry, TokenUsageCounts } from '../shared/types.ts';
+import type { CodexRateLimitsSnapshot, RateLimitWindow, RunUsage, SessionEntry, SessionPage, TokenUsageCounts } from '../shared/types.ts';
 import { parseCodexUsageCounts, sumTokenUsage, tokenCount } from '../shared/usage.ts';
 
 async function findRollout(dir: string, id: string, depth = 0): Promise<string | undefined> {
@@ -23,43 +23,96 @@ async function findRollout(dir: string, id: string, depth = 0): Promise<string |
 
 export function parseTranscript(text: string): SessionEntry[] {
   const entries: SessionEntry[] = [];
-  const commands = new Set<string>();
   for (const line of text.split('\n')) {
     let record;
     try { record = JSON.parse(line); } catch { continue; }
     const p = record?.payload;
     if (!p) continue;
     if (record.type === 'event_msg' && ['user_message', 'agent_message'].includes(p.type) && typeof p.message === 'string') {
-      entries.push({ kind: p.type === 'user_message' ? 'user' : 'assistant', text: p.message });
-    } else if (record.type === 'response_item' && p.type === 'function_call' && ['exec_command', 'shell_command', 'shell'].includes(p.name)) {
-      let args;
-      try { args = JSON.parse(p.arguments); } catch { continue; }
-      const command = args?.cmd ?? args?.command;
-      if (typeof command !== 'string' && !Array.isArray(command)) continue;
-      commands.add(p.call_id);
-      entries.push({ kind: 'command', text: Array.isArray(command) ? command.join(' ') : command });
-    } else if (record.type === 'response_item' && p.type === 'function_call_output' && commands.delete(p.call_id) && typeof p.output === 'string') {
-      entries.push({ kind: 'output', text: p.output });
+      entries.push({ kind: p.type === 'user_message' ? 'user' : 'assistant', text: p.message,
+        ...(['commentary', 'final_answer'].includes(p.phase) ? { phase: p.phase } : {}) });
+    }
+    if (record.type !== 'response_item' || typeof p.call_id !== 'string') continue;
+    const callId = p.call_id;
+    if (p.type === 'function_call_output' || p.type === 'custom_tool_call_output') {
+      if (typeof p.output === 'string') entries.push({ kind: 'output', callId, text: p.output });
+    } else if (['function_call', 'custom_tool_call'].includes(p.type) && typeof p.name === 'string') {
+      const raw = p.arguments ?? p.input;
+      if (typeof raw !== 'string') continue;
+      if (['exec_command', 'shell_command', 'shell'].includes(p.name)) {
+        let args;
+        try { args = JSON.parse(raw); } catch { continue; }
+        const cmd = args?.cmd ?? args?.command;
+        if (typeof cmd === 'string' || Array.isArray(cmd)) {
+          entries.push({ kind: 'command', callId, text: Array.isArray(cmd) ? cmd.join(' ') : cmd });
+          continue;
+        }
+      }
+      entries.push({ kind: p.name === 'apply_patch' ? 'patch' : 'tool', callId, label: p.name, text: raw });
     }
   }
   return entries;
 }
 
-export async function readSessionSnapshot(id?: string) {
-  if (!id || !/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(id)) return;
-  const root = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
+const PAGE_BYTES = 128 * 1024;
+type SessionCursor = { before?: number; after?: number };
+
+// 查看器通常持续跟随同一个文件；归档移动后重新定位即可。
+let viewedFile: { id: string; root: string; path: string } | undefined;
+
+async function openViewedFile(root: string, id: string) {
+  if (viewedFile?.root === root && viewedFile.id === id) {
+    try { return await open(viewedFile.path, 'r'); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+  }
   const file = await findRollout(path.join(root, 'sessions'), id) ?? await findRollout(path.join(root, 'archived_sessions'), id);
   if (!file) return;
   const handle = await open(file, 'r');
+  viewedFile = { root, id, path: file };
+  return handle;
+}
+
+export async function readSessionSnapshot(id?: string, cursor: SessionCursor = {},
+  root = process.env.CODEX_HOME || path.join(os.homedir(), '.codex')): Promise<SessionPage | undefined> {
+  if (!id || !/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(id)) return;
+  const handle = await openViewedFile(root, id);
+  if (!handle) return;
   try {
     const { size } = await handle.stat();
-    // 固定读取边界，避免运行中追加的内容混入快照或超大会话拖慢面板。
-    const length = Math.min(size, 2 * 1024 * 1024);
-    const buffer = Buffer.alloc(length);
-    const offset = size - length;
-    const { bytesRead } = await handle.read(buffer, 0, length, offset);
-    const text = buffer.toString('utf8', 0, bytesRead);
-    return { entries: parseTranscript(offset ? text.slice(text.indexOf('\n') + 1) : text), truncated: offset > 0 };
+    const read = async (start: number, end: number) => {
+      const buffer = Buffer.alloc(end - start);
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, start);
+      return buffer.subarray(0, bytesRead);
+    };
+    const forward = cursor.after !== undefined;
+    let start = forward ? Math.min(size, cursor.after!) : Math.max(0, Math.min(size, cursor.before ?? size) - PAGE_BYTES);
+    let end = forward ? Math.min(size, start + PAGE_BYTES) : Math.min(size, cursor.before ?? size);
+    // 游标始终落在完整 JSONL 记录之间。跨页的大记录必须读全，末尾半行留给下一次轮询。
+    const chunks = [await read(start, end)];
+    if (forward) {
+      while (end < size && !chunks.at(-1)!.includes(10)) {
+        const next = Math.min(size, end + PAGE_BYTES);
+        chunks.push(await read(end, next));
+        end = next;
+      }
+    } else {
+      while (start > 0) {
+        const prev = Math.max(0, start - PAGE_BYTES);
+        const prefix = await read(prev, start);
+        const newline = prefix.lastIndexOf(10);
+        chunks.unshift(prefix.subarray(newline + 1));
+        start = prev + newline + 1;
+        if (newline >= 0) break;
+      }
+    }
+    const buffer = Buffer.concat(chunks);
+    let length = buffer.lastIndexOf(10) + 1;
+    if (end === size && length < buffer.length) {
+      // 兼容最后一条完整记录没有换行的旧文件，未写完的 JSON 则保留游标。
+      try { JSON.parse(buffer.toString('utf8', length)); length = buffer.length; } catch { /* 尚未写完 */ }
+    }
+    return { sessionId: id, entries: parseTranscript(buffer.toString('utf8', 0, length)), before: start,
+      after: start + length, moreAfter: forward && end < size };
   } finally {
     await handle.close();
   }

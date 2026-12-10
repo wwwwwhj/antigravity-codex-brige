@@ -8,6 +8,7 @@ import {
   parseTranscript,
   readLatestLocalRateLimits,
   readSessionTelemetry,
+  readSessionSnapshot,
 } from '../src/server/session-snapshot.ts';
 import { computeCacheHitRate } from '../src/shared/usage.ts';
 
@@ -133,8 +134,9 @@ it('renders visible turns and their shell output in order, ignoring incomplete a
     ['event_msg', { type: 'agent_message', message: '**Done**' }],
   ].map(([type, payload]) => JSON.stringify({ type, payload }));
   assert.deepEqual(parseTranscript([...records, '{"type":'].join('\n')), [
-    { kind: 'user', text: 'check status' }, { kind: 'command', text: 'git status' },
-    { kind: 'output', text: 'clean' }, { kind: 'assistant', text: '**Done**' },
+    { kind: 'user', text: 'check status' }, { kind: 'command', callId: 'a', text: 'git status' },
+    { kind: 'output', callId: 'other', text: 'unrelated' },
+    { kind: 'output', callId: 'a', text: 'clean' }, { kind: 'assistant', text: '**Done**' },
   ]);
 });
 
@@ -368,4 +370,36 @@ it('extracts session_meta originator and source client for both small and >256KB
   assert.equal(latest.sourceOriginator, 'Codex Desktop');
   assert.equal(latest.sourceClient, 'vscode');
   assert.equal(latest.primary?.usedPercent, 6);
+});
+
+it('pages a long session both ways and waits for an appended JSONL record to finish', async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-session-page-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const id = '01a25003-ef83-7242-8408-3411c7ab1f04';
+  const dir = path.join(home, 'sessions');
+  fs.mkdirSync(dir);
+  const file = path.join(dir, 'rollout-test-' + id + '.jsonl');
+  const messages = ['开始', '长'.repeat(730_000), '结束'.repeat(30_000)];
+  const message = (text: string) => rolloutEvent(0, 'event_msg', { type: 'agent_message', message: text });
+  fs.writeFileSync(file, messages.map(message).join('\n') + '\n');
+  const tail = (await readSessionSnapshot(id, {}, home))!;
+  assert.ok(tail.before > 0);
+  const all = [...tail.entries];
+  let before = tail.before;
+  while (before > 0) {
+    const history = (await readSessionSnapshot(id, { before }, home))!;
+    assert.equal(history.after, before);
+    assert.ok(history.before < before);
+    before = history.before;
+    all.unshift(...history.entries);
+  }
+  assert.deepEqual(all.map(entry => entry.text), messages);
+  const delta = Buffer.from(message('追加') + '\n');
+  fs.appendFileSync(file, delta.subarray(0, -4));
+  const partial = (await readSessionSnapshot(id, { after: tail.after }, home))!;
+  assert.deepEqual(partial.entries, []);
+  assert.equal(partial.after, tail.after);
+  fs.appendFileSync(file, delta.subarray(-4));
+  const appended = (await readSessionSnapshot(id, { after: partial.after }, home))!;
+  assert.deepEqual(appended.entries.map(entry => entry.text), ['追加']);
 });

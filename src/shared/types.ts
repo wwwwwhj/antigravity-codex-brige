@@ -109,8 +109,19 @@ export interface VerifyResult {
 }
 
 export interface SessionEntry {
-  kind: 'user' | 'assistant' | 'command' | 'output';
+  kind: 'user' | 'assistant' | 'command' | 'tool' | 'patch' | 'output';
   text: string;
+  callId?: string;
+  label?: string;
+  phase?: 'commentary' | 'final_answer';
+}
+
+export interface SessionPage {
+  sessionId: string;
+  entries: SessionEntry[];
+  before: number;
+  after: number;
+  moreAfter: boolean;
 }
 
 export interface TokenUsageCounts {

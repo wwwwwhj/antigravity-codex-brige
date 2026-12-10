@@ -567,8 +567,9 @@ const TOOLS = [
   {
     name: 'app_session_snapshot',
     title: 'Read Codex session snapshot',
-    description: 'Read visible messages and shell output for the selected task run.',
-    inputSchema: { type: 'object', required: ['task_id', 'run_id'], properties: { task_id: { type: 'string' }, run_id: { type: 'string' } } },
+    description: 'Read a page of visible session events, optionally before or after a byte cursor.',
+    inputSchema: { type: 'object', required: ['task_id', 'run_id'], properties: { task_id: { type: 'string' }, run_id: { type: 'string' },
+      before: { type: 'integer', minimum: 0 }, after: { type: 'integer', minimum: 0 } } },
     _meta: { ui: { visibility: ['app'] } },
   },
   {
@@ -1240,8 +1241,16 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       const task = scheduler.getTask(String(args.task_id));
       const run = task?.events.find(e => e.kind === 'run' && e.id === args.run_id);
       if (!task || !run) throw new Error('未找到所选运行');
-      const snapshot = await readSessionSnapshot(run.sessionId);
-      return { content: [], structuredContent: { session: snapshot?.entries.length ? snapshot : null } };
+      const cursor: { before?: number; after?: number } = {};
+      for (const key of ['before', 'after'] as const) {
+        const value = args[key];
+        if (value === undefined) continue;
+        if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) throw new Error('无效的会话游标');
+        cursor[key] = value;
+      }
+      if (cursor.before !== undefined && cursor.after !== undefined) throw new Error('请选择一个翻页方向');
+      const snapshot = await readSessionSnapshot(run.sessionId, cursor);
+      return { content: [], structuredContent: { session: snapshot ?? null } };
     }
 
     case 'app_open_live_terminal':

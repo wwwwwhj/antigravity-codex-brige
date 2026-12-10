@@ -1,5 +1,6 @@
 import MarkdownIt from 'markdown-it';
-import type { SessionEntry } from '../shared/types.ts';
+import { openSessionView } from './session-view.ts';
+import type { SessionPage } from '../shared/types.ts';
 import {
   conversationSessionQueueReason,
   getEffectiveRole,
@@ -59,7 +60,7 @@ const transcriptMarkdown = new MarkdownIt({ html: false }).disable(['image', 'li
 
 interface ToolStructuredPayload {
   report?: DoctorReport;
-  session?: { entries: SessionEntry[]; truncated: boolean } | null;
+  session?: SessionPage | null;
   snapshot?: BridgeSnapshot;
   delta?: BridgeSnapshot;
   taskVersions?: Record<string, string>;
@@ -463,7 +464,7 @@ async function callAppTool(
     if (payload?.delta && payload.taskVersions) {
       // A user action can replace the snapshot while its older poll is still in flight.
       if (base && base === uiState.snapshot) applyPanelDelta(base, payload.delta, payload.taskVersions, payload.progress ?? []);
-    } else if (payload) {
+    } else if (payload && name !== 'app_session_snapshot') {
       applyPayload(keepSelection ? { ...payload, focusTaskId: undefined } : payload);
     }
     return payload;
@@ -2355,10 +2356,11 @@ function wireEvents(): void {
     document.getElementById(button.getAttribute('aria-controls')!)!.hidden = !open;
     button.closest('.run-step')?.querySelector<HTMLElement>(':scope > .round-preview')?.toggleAttribute('hidden', open);
   }
-  let snapshotRequest = 0;
+  let closeSession: (() => void) | undefined;
   let snapshotRunId = '';
   document.getElementById('session-back')!.addEventListener('click', () => {
-    snapshotRequest++;
+    closeSession?.();
+    closeSession = undefined;
     document.getElementById('session-page')!.classList.add('hidden');
     document.getElementById('app-shell')!.classList.remove('session-open');
     document.getElementById('session-content')!.replaceChildren();
@@ -2387,31 +2389,22 @@ function wireEvents(): void {
       );
       if (!run) return;
       snapshotRunId = run.id;
-      const request = ++snapshotRequest;
-      const content = document.getElementById('session-content')!;
+      closeSession?.();
       document.getElementById('session-title')!.textContent = task.title;
       document.getElementById('app-shell')!.classList.add('session-open');
       document.getElementById('session-page')!.classList.remove('hidden');
       document.getElementById('session-back')!.focus();
-      document.getElementById('session-scroll')!.scrollTop = 0;
-      content.textContent = '正在读取会话…';
-      const capturedAt = new Date().toLocaleTimeString();
-      const fallback = run.text;
-      const result = run.kind !== 'run' || run.id.startsWith('legacy-') ? null :
-        await callAppTool('app_session_snapshot', { task_id: task.id, run_id: run.id }, true);
-      if (request !== snapshotRequest) return;
-      const session = result?.session;
-      const heading = session ? `会话快照 · ${capturedAt}${session.truncated ? ' · 仅最近 2 MiB' : ''}` :
-        `未取得本地会话 · ${run.kind === 'run' ? '本轮 Bridge 日志' : '本轮 Codex 回复'} · ${capturedAt}`;
-      content.innerHTML = `<small class="session-meta">${esc(heading)}</small>` + (session ? session.entries.map(entry => {
-        if (entry.kind === 'output') return `<details class="sub-disclosure"><summary>${ico('chevron', 'ico-chev ico-xs')}命令输出</summary><pre class="cmd-block" tabindex="0">${esc(entry.text)}</pre></details>`;
-        if (entry.kind === 'command') return `<pre class="cmd-block" tabindex="0">$ ${esc(entry.text)}</pre>`;
-        return `<section class="${entry.kind === 'user' ? 'user-turn' : 'assistant-turn'}">
-          <strong class="turn-role">${entry.kind === 'user' ? '用户' : 'Codex'}</strong>
-          <div class="md-prose">${transcriptMarkdown.render(entry.text)}</div>
-        </section>`;
-      }).join('') : run.kind === 'codex' ? `<div class="md-prose">${transcriptMarkdown.render(fallback)}</div>` :
-        `<pre class="cmd-block" tabindex="0">${esc(fallback || '本轮暂无日志')}</pre>`);
+      const currentTask = () => uiState.snapshot?.tasks.find(item => item.id === task.id) ?? task;
+      closeSession = openSessionView({
+        read: run.kind === 'run' && !run.id.startsWith('legacy-') ? async cursor =>
+          (await callAppTool('app_session_snapshot', { task_id: task.id, run_id: run.id, ...cursor }, true))?.session : undefined,
+        live: () => currentTask().status === 'working',
+        fallback: () => ({
+          kind: run.kind === 'codex' ? 'assistant' : 'output',
+          text: timelineWithLogs(currentTask()).events.find(event => event.id === run.id)?.text || run.text || '本轮暂无日志',
+        }),
+        markdown: text => transcriptMarkdown.render(text),
+      });
       return;
     }
     if (target.dataset.liveRun) {

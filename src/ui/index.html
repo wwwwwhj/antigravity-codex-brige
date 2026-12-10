@@ -2093,7 +2093,13 @@
     }
 
     /* Session Snapshot Transcript */
-    #session-scroll { overflow: auto; flex: 1; }
+    #session-page { position: relative; min-height: 0; }
+    #session-scroll { overflow: auto; flex: 1; min-height: 0; overscroll-behavior: contain; }
+    #session-older { display: block; margin: 12px auto 0; }
+    #session-latest { position: absolute; bottom: 16px; align-self: center; background: var(--bg-primary); border-radius: 99px; }
+    #session-page [hidden] { display: none; }
+    #session-status { color: var(--text-secondary); text-align: center; font-size: 12px; }
+    #session-status:not(:empty) { padding: 12px; }
     #session-content {
       max-width: 780px;
       margin: 0 auto;
@@ -2101,38 +2107,24 @@
       overflow-wrap: anywhere;
       line-height: 1.65;
     }
-    #session-content .session-meta {
-      display: block;
-      font-size: 12px;
-      color: var(--text-tertiary);
-      margin-bottom: 16px;
-    }
     #session-content section, #session-content details { margin-block: 14px; }
     #session-content .user-turn {
+      width: fit-content;
+      max-width: 90%;
+      margin: 28px 0 20px auto;
       background: var(--surface-prompt);
-      border: 1px solid var(--border-secondary);
       padding: 12px 15px;
       border-radius: var(--radius-lg);
     }
     #session-content .assistant-turn {
       padding: 4px 2px;
     }
-    #session-content .turn-role {
-      display: block;
-      font-size: 11.5px;
-      font-weight: 600;
-      color: var(--text-tertiary);
-      margin-bottom: 6px;
-    }
-    #session-content .cmd-block {
-      background: var(--surface-code);
-      border: 1px solid var(--border-secondary);
-      padding: 8px 12px;
-      border-radius: var(--radius-md);
-      overflow: auto;
-      font: 12px/1.55 var(--font-mono);
-      color: var(--text-primary);
-    }
+    #session-content [data-phase="commentary"] { color: var(--text-secondary); }
+    #session-content details { margin: 6px 0; }
+    #session-content summary { padding-block: 4px; }
+    #session-content summary code { margin-left: 8px; overflow-wrap: anywhere; }
+    #session-content .patch-add { color: var(--tone-ok); }
+    #session-content .patch-del { color: var(--tone-danger); }
     #session-content pre {
       background: var(--surface-code);
       border: 1px solid var(--border-secondary);
@@ -2410,7 +2402,8 @@
         </button>
         <strong id="session-title" class="truncate" style="font-size:13.5px;font-weight:600"></strong>
       </header>
-      <div id="session-scroll" tabindex="0"><article id="session-content"></article></div>
+      <div id="session-scroll" tabindex="0"><button id="session-older" class="btn-ghost" hidden>加载更早的消息</button><div id="session-status" role="status"></div><article id="session-content"></article></div>
+      <button id="session-latest" class="btn" hidden>回到最新</button>
     </section>
 
     <!-- FULL-PAGE: SETTINGS VIEW -->
