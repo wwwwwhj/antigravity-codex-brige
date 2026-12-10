@@ -1,6 +1,6 @@
 import MarkdownIt from 'markdown-it';
-import { openSessionView } from './session-view.ts';
-import type { SessionPage } from '../shared/types.ts';
+import { openSessionView, type SessionReadResult, type SessionTurnContext, type SessionViewInitialState } from './session-view.ts';
+import { buildSessionReuseChain, formatSessionClock, formatSessionRoundLabel, getSessionRunStatus, type SessionChainRun } from './session-reuse.ts';
 import {
   conversationSessionQueueReason,
   getEffectiveRole,
@@ -60,7 +60,6 @@ const transcriptMarkdown = new MarkdownIt({ html: false }).disable(['image', 'li
 
 interface ToolStructuredPayload {
   report?: DoctorReport;
-  session?: SessionPage | null;
   snapshot?: BridgeSnapshot;
   delta?: BridgeSnapshot;
   taskVersions?: Record<string, string>;
@@ -100,7 +99,7 @@ const uiState = {
   draftEdits: new Map<string, { prompt: string; timer: ReturnType<typeof setTimeout> }>(),
   pollTimer: null as ReturnType<typeof setTimeout> | null,
   pollInFlight: false,
-  pollRefreshPending: false,
+  pollRefreshPending: null as 'panel' | 'session' | null,
   pollFailures: 0,
   countdownTimer: null as ReturnType<typeof setInterval> | null,
   manualDraftModalCwd: null as string | null,
@@ -108,6 +107,17 @@ const uiState = {
   doctorReport: null as DoctorReport | null,
   doctorRunning: false,
 };
+
+interface ActiveSession {
+  taskId: string;
+  runId: string;
+  opener: string;
+  observedSessionId?: string;
+  navigationKey?: string;
+  view: ReturnType<typeof openSessionView>;
+}
+
+let activeSession: ActiveSession | undefined;
 
 const STATUS_META: Record<TaskStatus, { cn: string; dot: string; badge: string }> = {
   waiting_approval: { cn: '待确认', dot: 'dot-warn', badge: 'badge-warn' },
@@ -408,8 +418,7 @@ function formatDuration(ms: number): string {
 }
 
 function formatClock(iso: string): string {
-  const date = new Date(iso);
-  return Number.isNaN(date.getTime()) ? '' : date.toTimeString().slice(0, 5);
+  return formatSessionClock(iso);
 }
 
 function showToast(msg: string): void {
@@ -464,7 +473,7 @@ async function callAppTool(
     if (payload?.delta && payload.taskVersions) {
       // A user action can replace the snapshot while its older poll is still in flight.
       if (base && base === uiState.snapshot) applyPanelDelta(base, payload.delta, payload.taskVersions, payload.progress ?? []);
-    } else if (payload && name !== 'app_session_snapshot') {
+    } else if (payload) {
       applyPayload(keepSelection ? { ...payload, focusTaskId: undefined } : payload);
     }
     return payload;
@@ -472,6 +481,22 @@ async function callAppTool(
     showToast(`操作失败: ${err instanceof Error ? err.message : String(err)}`);
     return null;
   }
+}
+
+async function readSessionSnapshot(
+  taskId: string,
+  runId: string,
+  cursor: { before?: number; after?: number },
+): Promise<SessionReadResult> {
+  const result = await app.callServerTool({
+    name: 'app_session_snapshot',
+    arguments: { task_id: taskId, run_id: runId, ...cursor },
+  });
+  const payload = result.structuredContent;
+  if (result.isError || !payload || !('session' in payload)) {
+    throw new Error('读取会话失败');
+  }
+  return payload as unknown as SessionReadResult;
 }
 
 function applyPanelDelta(base: BridgeSnapshot, delta: BridgeSnapshot, versions: Record<string, string>, progress: TaskProgress[]): void {
@@ -549,6 +574,7 @@ function schedulePollingIfNeeded(): void {
     clearTimeout(uiState.pollTimer);
     uiState.pollTimer = null;
   }
+  if (activeSession) return;
   const snap = uiState.snapshot;
   if (!snap || uiState.pollInFlight || document.visibilityState !== 'visible') return;
   if (!snap.runningCount && !snap.queuedCount) return;
@@ -558,14 +584,14 @@ function schedulePollingIfNeeded(): void {
   uiState.pollTimer = setTimeout(() => void refreshPanelState(), delayMs);
 }
 
-async function refreshPanelState(queueIfBusy = false): Promise<void> {
-  if (document.visibilityState !== 'visible') return;
+async function refreshPanelState(queueIfBusy = false, fromSession = false): Promise<void> {
+  if ((activeSession && !fromSession) || document.visibilityState !== 'visible') return;
   if (uiState.pollInFlight) {
     // A host result or a return to the panel can make the in-flight snapshot stale.
-    uiState.pollRefreshPending ||= queueIfBusy;
+    if (queueIfBusy) uiState.pollRefreshPending = fromSession ? 'session' : (uiState.pollRefreshPending ?? 'panel');
     return;
   }
-  uiState.pollRefreshPending = false;
+  uiState.pollRefreshPending = null;
   uiState.pollInFlight = true;
   schedulePollingIfNeeded();
   try {
@@ -573,8 +599,9 @@ async function refreshPanelState(queueIfBusy = false): Promise<void> {
     uiState.pollFailures = result ? 0 : uiState.pollFailures + 1;
   } finally {
     uiState.pollInFlight = false;
-    if (uiState.pollRefreshPending && document.visibilityState === 'visible') {
-      void refreshPanelState();
+    const fromSession = uiState.pollRefreshPending === 'session';
+    if (uiState.pollRefreshPending && (!activeSession || fromSession) && document.visibilityState === 'visible') {
+      void refreshPanelState(false, fromSession);
     } else {
       schedulePollingIfNeeded();
     }
@@ -598,7 +625,7 @@ function syncViewport(isInitial = false): boolean {
   uiState.viewportMode = next;
 
   if (isInitial || (changed && next === 'narrow')) {
-    uiState.leftOpen = false;
+    uiState.leftOpen = next !== 'narrow';
     uiState.inspectorOpen = isInitial && next === 'wide';
   }
   applyPaneClasses();
@@ -649,6 +676,21 @@ function toggleLeft(): void {
 
 let settingsOpener: HTMLElement | null = null;
 
+function closeSessionPage(restoreFocus = true): void {
+  if (!activeSession) return;
+  const { opener, view } = activeSession;
+  activeSession = undefined;
+  view.dispose();
+  (document.getElementById('session-reuse-menu') as HTMLDetailsElement).open = false;
+  const page = document.getElementById('session-page')!;
+  page.classList.add('hidden');
+  page.parentElement!.classList.remove('session-open');
+  if (restoreFocus) {
+    (document.querySelector<HTMLElement>(opener) ?? document.getElementById('stage-title'))?.focus({ preventScroll: true });
+  }
+  void refreshPanelState(true);
+}
+
 function leaveSettings(): void {
   document.getElementById('right-inspector')!.append(document.getElementById('inspector-body')!);
   document.getElementById('settings-page')!.classList.add('hidden');
@@ -661,6 +703,7 @@ function leaveSettings(): void {
 
 function openInspector(tab: 'diff' | 'templates' | 'settings', toggleIfSame = false): void {
   if (tab === 'settings') {
+    closeSessionPage(false);
     const page = document.getElementById('settings-page')!;
     settingsOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     document.getElementById('app-shell')!.classList.add('settings-open');
@@ -753,6 +796,7 @@ function computeGuard(task: BridgeTask, useConversationSession = true): { blocke
 
 // ==================== RENDER ====================
 function renderAll(): void {
+  if (activeSession && activeSession.taskId !== getSelectedTask()?.id) closeSessionPage(false);
   applyPaneClasses();
   renderTopButtons();
   renderOrcaTree();
@@ -760,6 +804,7 @@ function renderAll(): void {
   renderStage();
   renderComposer();
   renderInspector();
+  if (activeSession) refreshSessionNavigation(activeSession);
   syncCountdownTimer();
 }
 
@@ -984,8 +1029,8 @@ function renderPrompt(key: string, text: string): string {
     ${long ? `<button class="link-btn prompt-toggle" data-toggle-prompt="${esc(key)}" aria-expanded="${expanded}">${expanded ? '收起指令' : '展开指令'}</button>` : ''}`;
 }
 
-function snapshotButton(event: TaskEvent): string {
-  return `<button class="btn-ghost btn-sm" data-session-run="${esc(event.id)}">面板查看</button>`;
+function snapshotButton(event: TaskEvent, reuseCount?: number): string {
+  return `<button class="btn-ghost btn-sm" data-session-run="${esc(event.id)}"${reuseCount ? ` title="同会话共 ${reuseCount} 轮 · 跨任务复用"` : ''}>面板查看</button>`;
 }
 
 function renderContextPopover(key: string, usage: RunUsage, scope: '任务累计' | '本轮'): string {
@@ -1056,13 +1101,15 @@ function runUsageBadge(usage?: RunUsage): string {
   return `<span class="run-usage-badge tabular${tone}">缓存 ${formatHitRate(rate)} · ${formatTokenCount(usage.totalTokens)}</span>`;
 }
 
-function renderTaskUsage(taskId: string, usage: TaskUsageSummary): string {
+function renderTaskUsage(taskId: string, usage: TaskUsageSummary, latestRound?: SessionChainRun): string {
   const firstStep = formatFirstStepHitRate(usage);
   const items = [
     `缓存命中 ${formatHitRate(computeCacheHitRate(usage.inputTokens, usage.cachedInputTokens))}${firstStep ? ` · ${firstStep}` : ''}`,
     `输入 ${formatTokenCount(usage.inputTokens)}（未命中 ${formatTokenCount(uncachedInputTokens(usage))}）`,
     `输出 ${formatTokenCount(usage.outputTokens)}${usage.reasoningOutputTokens !== undefined ? `（推理 ${formatTokenCount(usage.reasoningOutputTokens)}）` : ''}`,
-    `累计 ${usage.runCount} 轮`,
+    latestRound?.crossTaskShared && latestRound.sessionRoundCount > latestRound.taskRoundCount
+      ? `本任务 ${usage.runCount} 轮 · 会话共 ${latestRound.sessionRoundCount} 轮`
+      : `累计 ${usage.runCount} 轮`,
   ];
   return `<div class="task-usage-strip tabular">
     ${renderContextPopover(`${taskId}:usage`, usage, '任务累计')}
@@ -1093,13 +1140,15 @@ function runUsageDetails(usage: RunUsage): [string, string][] {
   return rows;
 }
 
-function renderRunDetails(task: BridgeTask, run?: TaskEvent): string {
-  if (!run) return '';
+function renderRunDetails(task: BridgeTask, run: TaskEvent, sessionRun?: SessionChainRun): string {
   const rows: [string, string][] = [
     ['Run ID', `${run.id.startsWith('legacy-') ? '旧记录未保存' : run.id}`],
     ['开始', `${new Date(run.timestamp).toLocaleString()}`],
   ];
   if (run.sessionId) rows.push(['Codex 会话', `${run.sessionId}`]);
+  if (sessionRun && sessionRun.sessionRoundCount > 1) {
+    rows.push(['会话轮次', `第 ${sessionRun.sessionRoundIndex} / ${sessionRun.sessionRoundCount} 轮`]);
+  }
   if (run.launch) {
     const { role, resumed, model, reasoningEffort, sandbox } = run.launch;
     rows.push(['启动', `${role === 'review' ? '审核' : '执行'} CLI · ${resumed ? '续跑' : '新会话'} · ${sandbox}`],
@@ -1137,19 +1186,175 @@ function renderRunDetails(task: BridgeTask, run?: TaskEvent): string {
   ).join('')}</dl>`;
 }
 
-function renderRunDisclosures(task: BridgeTask, run?: TaskEvent): string {
+function renderRunDisclosures(task: BridgeTask, run?: TaskEvent, sessionRun?: SessionChainRun): string {
   if (!run) return '';
   return `<div class="disclosure-row">
-    ${disclosure(task.id, `facts:${run.id}`, '运行详情', renderRunDetails(task, run))}
+    ${disclosure(task.id, `facts:${run.id}`, '运行详情', renderRunDetails(task, run, sessionRun))}
     ${renderExecutionLog(task.id, run)}
   </div>`;
 }
 
-function runRoundLabel(round: number, run?: TaskEvent): string {
-  return `第 ${round} 轮${run?.launch ? ` · ${run.launch.resumed ? '续跑' : '新会话'}` : ''}`;
+function taskSessionRuns(task: BridgeTask, tasks = getTasks()): Map<string, SessionChainRun> {
+  const sessions = new Set(task.events.flatMap(event => event.kind === 'run' && event.sessionId ? [event.sessionId] : []));
+  const runs = new Map<string, SessionChainRun>();
+  for (const sessionId of sessions) {
+    for (const run of buildSessionReuseChain(tasks, sessionId, task.id, '')) {
+      if (run.isCurrentTask) runs.set(run.runId, run);
+    }
+  }
+  return runs;
 }
 
-function renderRunTimeline(task: BridgeTask, events: TaskEvent[]): string {
+function sessionRounds(task: BridgeTask, sessionRuns = taskSessionRuns(task)) {
+  const { events } = timelineWithLogs(task);
+  const rounds = groupTimelineRounds(events);
+  const savedRuns = task.events.filter(event => event.kind === 'run');
+  return rounds.flatMap((round, index) => {
+    const event = round.run ?? round.results.find(result => result.kind === 'codex');
+    if (!event) return [];
+    const savedIndex = savedRuns.findIndex(run => run.id === event.id);
+    const sessionRun = sessionRuns.get(event.id);
+    const resumed = sessionRun?.resumed ?? event.launch?.resumed ?? false;
+    const historical = index < rounds.length - 1 || Boolean(task.startedAt && round.run && event.timestamp < task.startedAt);
+    const label = formatSessionRoundLabel(index + 1, event.launch?.resumed, sessionRun);
+    return [{ event, round, label, resumed, historical, saved: savedIndex >= 0 }];
+  });
+}
+
+function refreshSessionNavigation(session: ActiveSession, seek = false): SessionTurnContext | undefined {
+  const original = getTasks().find(task => task.id === session.taskId);
+  if (!original) return;
+  const originalSessionId = original.events.find(event => event.id === session.runId)?.sessionId;
+  const sessionId = session.observedSessionId ?? originalSessionId;
+  const task = sessionId === originalSessionId ? original : {
+    ...original, events: original.events.map(event => event.id === session.runId ? { ...event, sessionId } : event),
+  };
+  const tasks = task === original ? getTasks() : getTasks().map(item => item === original ? task : item);
+  const rounds = sessionRounds(task, taskSessionRuns(task, tasks));
+  const selected = rounds.find(round => round.event.id === session.runId);
+  if (!selected) return;
+  const chain = buildSessionReuseChain(tasks, sessionId, task.id, session.runId);
+  const context: SessionTurnContext = {
+    chain, taskId: task.id, runId: session.runId, roundCount: rounds.length,
+    resumed: chain.find(run => run.isCurrentRun)?.resumed ?? selected.resumed,
+  };
+  const navigationKey = JSON.stringify([session.runId, rounds.map(round => [round.event.id, round.label]), chain]);
+  if (navigationKey === session.navigationKey && !seek) return context;
+  session.navigationKey = navigationKey;
+
+  const title = document.getElementById('session-title')!;
+  const select = document.getElementById('session-round-select') as HTMLSelectElement;
+  title.hidden = rounds.length > 1;
+  title.textContent = title.title = selected.label;
+  select.hidden = rounds.length < 2;
+  const options = rounds.map(round => `<option value="${esc(round.event.id)}">${esc(round.label)}</option>`).join('');
+  if (select.innerHTML !== options) select.innerHTML = options;
+  select.value = session.runId;
+  select.title = selected.label;
+
+  const reuse = document.getElementById('session-reuse-menu') as HTMLDetailsElement;
+  reuse.hidden = chain.length < 2;
+  if (reuse.hidden) reuse.open = false;
+  const current = chain.find(run => run.isCurrentRun)?.sessionRoundIndex;
+  const count = document.getElementById('session-reuse-count')!;
+  count.textContent = current ? `${current}/${chain.length}` : String(chain.length);
+  const labels = { ...STATUS_META, neutral: { cn: '已记录', dot: 'dot-muted' } };
+  document.getElementById('session-reuse-list')!.innerHTML = chain.map(run => {
+    const status = labels[run.status];
+    return `<li><button type="button" data-reuse-task="${esc(run.taskId)}" data-reuse-run="${esc(run.runId)}"${run.isCurrentRun ? ' aria-current="true"' : ''}>
+      <span class="dot ${status.dot}" title="${status.cn}" aria-label="${status.cn}" role="img"></span>
+      <span class="session-reuse-item-text">
+        <span class="session-reuse-task truncate" title="${esc(run.taskTitle)}">${esc(run.taskTitle)}</span>
+        <span class="muted">会话第 ${run.sessionRoundIndex} 轮 · ${run.resumed ? '续跑' : '新会话'}${run.taskRoundCount > 1 ? ` · 任务第 ${run.roundIndex} 轮` : ''}</span>
+      </span>
+      <time class="mono tabular muted" datetime="${esc(run.timestamp)}">${formatClock(run.timestamp)}</time>
+      ${run.isCurrentRun ? '<span class="session-turn-current">当前</span>' : ''}
+    </button></li>`;
+  }).join('');
+  session.view.setTurnContext(context, (seek || sessionId !== originalSessionId) && chain.length > 1);
+  return context;
+}
+
+function openTaskSession(taskId: string, runId: string, opener?: string): void {
+  const task = getTasks().find(item => item.id === taskId);
+  const selected = task && sessionRounds(task).find(round => round.event.id === runId);
+  if (!task || !selected) return;
+  const { event: run, round, historical, saved } = selected;
+  const outcome = getSessionRunStatus(round.results);
+  const completion = round.results.find(event => event.kind === 'error' || event.kind === 'codex' ||
+    (outcome === 'aborted' && event.id.endsWith('_abort')));
+  const state: SessionViewInitialState = {
+    status: task.status,
+    elapsedMs: historical
+      ? Math.max(0, Date.parse(completion?.timestamp ?? '') - Date.parse(run.timestamp)) || 0 : task.elapsedMs,
+    processPhase: task.process?.phase,
+    lastEventAt: task.process?.lastEventAt,
+    canOpenTerminal: saved && !historical && task.status === 'working',
+    historicalStatus: historical ? (outcome === 'neutral' || outcome === 'working' ? null : outcome) : undefined,
+  };
+  const previous = activeSession;
+  const reuse = document.getElementById('session-reuse-menu') as HTMLDetailsElement;
+  reuse.open = false;
+  if (previous?.taskId === task.id) {
+    const sessionId = run.sessionId ?? (previous.runId === run.id ? previous.observedSessionId : undefined);
+    if (sessionId && previous.view.hasTurn(sessionId, taskId, runId)) {
+      previous.runId = runId;
+      previous.observedSessionId = sessionId;
+      if (opener) previous.opener = opener;
+      const context = refreshSessionNavigation(previous);
+      if (context) previous.view.selectLoadedTurn(context, state);
+      return;
+    }
+  }
+  previous?.view.dispose();
+  activeSession = undefined;
+  if (task.id !== uiState.selectedTaskId) {
+    uiState.selectedTaskId = task.id;
+    uiState.pendingFocusTaskId = null;
+    if (uiState.viewportMode === 'narrow') uiState.leftOpen = false;
+    renderAll();
+    document.getElementById('timeline-stream')!.scrollTop = 0;
+  }
+  const page = document.getElementById('session-page')!;
+  page.parentElement!.classList.add('session-open');
+  page.classList.remove('hidden');
+  document.getElementById('session-back')!.focus({ preventScroll: true });
+
+  const currentTask = () => getTasks().find(item => item.id === task.id) ?? task;
+  const currentRun = () => activeSession?.taskId === taskId ? activeSession.runId : runId;
+  const view = openSessionView({
+    read: saved ? cursor => readSessionSnapshot(taskId, currentRun(), cursor) : undefined,
+    live: () => currentTask().status === 'working',
+    initialState: state,
+    fallback: () => ({
+      kind: run.kind === 'codex' ? 'assistant' : 'output',
+      text: timelineWithLogs(currentTask()).events.find(event => event.id === currentRun())?.text || run.text || '本轮暂无日志',
+    }),
+    markdown: text => transcriptMarkdown.render(text),
+    onOpenTerminal: saved ? async () => {
+      await callAppTool('app_open_live_terminal', { task_id: taskId, run_id: currentRun() });
+    } : undefined,
+    onStatusChange: () => void refreshPanelState(true, true),
+    onSessionIdChange: sessionId => {
+      if (activeSession?.view !== view) return;
+      activeSession.observedSessionId = sessionId;
+      refreshSessionNavigation(activeSession);
+    },
+    onOpenFile: file => {
+      const cwd = currentTask().worktree?.cwd || currentTask().cwd;
+      const absolute = /^(?:[\\/]|[A-Za-z]:[\\/])/.test(file);
+      void openWorkspaceFile(absolute ? file : `${cwd.replace(/[\\/]+$/, '')}/${file}`);
+    },
+  });
+  activeSession = {
+    taskId, runId, view,
+    opener: opener ?? (previous?.taskId === taskId ? previous.opener : `.run-step [data-session-run="${CSS.escape(runId)}"]`),
+  };
+  refreshSessionNavigation(activeSession, true);
+  schedulePollingIfNeeded();
+}
+
+function renderRunTimeline(task: BridgeTask, events: TaskEvent[], sessionRuns: Map<string, SessionChainRun>): string {
   const rounds = groupTimelineRounds(events);
   const matchesStart = ({ run, results }: TimelineRound) =>
     run ? run.timestamp === task.startedAt : results.some(event => !task.startedAt || event.timestamp >= task.startedAt);
@@ -1189,19 +1394,20 @@ function renderRunTimeline(task: BridgeTask, events: TaskEvent[]): string {
       const time = results.at(-1)?.timestamp ?? run?.timestamp ?? followups.at(-1)?.timestamp ?? task.startedAt;
       // Older tasks can have a reply without a saved run event.
       const sessionEvent = run ?? reply;
+      const sessionRun = run && sessionRuns.get(run.id);
       const preview = isCurrent && task.files.length ? `${task.files.length} 个改动文件` :
         (reply?.text || resultEvents.at(-1)?.text || followups.at(-1)?.text)?.trimStart().split(/\r?\n/, 1)[0];
       return `<section class="run-step">
         <span class="round-node is-${state}" aria-hidden="true">${state === 'done' ? ico('check', 'ico-xs') : ''}</span>
         <div class="run-step-head">
           <button class="run-step-label" data-toggle-round="${esc(roundKey)}" aria-expanded="${open}" aria-controls="${bodyId}">
-            ${ico('chevron', 'ico-chev ico-xs')}${runRoundLabel(index + 1, run)}<span class="round-status is-${state}">${label}</span>
+            ${ico('chevron', 'ico-chev ico-xs')}${formatSessionRoundLabel(index + 1, run?.launch?.resumed, sessionRun)}<span class="round-status is-${state}">${label}</span>
           </button>
           <div class="run-step-actions">
             ${run?.usage ? renderContextPopover(roundKey, run.usage, '本轮') : ''}
             ${runUsageBadge(run?.usage)}
             ${time ? `<time class="muted mono tabular">${formatClock(time)}</time>` : ''}
-            ${sessionEvent ? snapshotButton(sessionEvent) : ''}
+            ${sessionEvent ? snapshotButton(sessionEvent, sessionRun?.crossTaskShared ? sessionRun.sessionRoundCount : undefined) : ''}
             ${working && run ? `<button class="btn live-action" data-live-run="${esc(run.id)}" data-task-id="${esc(task.id)}" title="在独立终端中查看本轮执行">终端打开</button>` : ''}
           </div>
         </div>
@@ -1226,7 +1432,7 @@ function renderRunTimeline(task: BridgeTask, events: TaskEvent[]): string {
                 `<pre class="pre-block">${esc(event.text)}</pre>`,
               'timeline-card');
           }).join('')}
-          ${renderRunDisclosures(task, run)}
+          ${renderRunDisclosures(task, run, sessionRun)}
         </div>
       </section>`;
     }).join('')}</div>
@@ -1345,6 +1551,11 @@ function renderStage(): void {
   const { events, unassignedLogs } = timelineWithLogs(task);
   const limitInfo = buildFallbackLimitInfo(task);
   const usage = aggregateTaskUsage(task);
+  const latestRun = task.events.filter(event => event.kind === 'run').at(-1);
+  const sessionRuns = taskSessionRuns(task);
+  const latestRound = latestRun && sessionRuns.get(latestRun.id);
+  const reuseTitle = latestRound?.crossTaskShared ? `同会话共 ${latestRound.sessionRoundCount} 轮 · 跨任务复用`
+    : Array.from(sessionRuns.values()).some(run => run.crossTaskShared) ? '历史轮次曾跨任务复用会话' : '';
   let html = `<header class="thread-header">
     <div class="thread-title-row">
       <h1 class="thread-title truncate" title="${esc(task.title)}">${esc(task.title)}</h1>
@@ -1361,6 +1572,7 @@ function renderStage(): void {
       </div>
       <div class="thread-meta-actions">
         <div>${limitInfo ? renderTaskLimitAlert(task, limitInfo) : ''}</div>
+        <button id="thread-session" class="btn-ghost btn-sm" data-session-run="${esc(latestRun?.id ?? '')}" ${latestRun ? '' : 'hidden'}${reuseTitle ? ` title="${reuseTitle}" aria-label="完整会话 · ${reuseTitle}"` : ''}>完整会话</button>
         <button class="btn-ghost btn-sm" data-copy-task-id="${taskId}">复制 ID</button>
         <button class="btn-ghost btn-sm" data-edit-meta="${taskId}" title="编辑标题、工作目录与验收命令" ${task.status === 'working' || task.status === 'queued' ? 'hidden' : ''}>编辑</button>
         <button class="btn-ghost btn-sm" data-delete-task="${taskId}" ${task.status === 'working' ? 'hidden' : ''}>删除</button>
@@ -1373,7 +1585,7 @@ function renderStage(): void {
         .map((value, i) => `<span class="micro-chip truncate ${i ? 'mono' : ''}" title="${esc(value)}">${esc(value)}</span>`).join('')}
     </div>
     ${renderPrompt(`${task.id}:spec`, task.draftPrompt || '请在下方输入任务指令')}
-    ${usage ? renderTaskUsage(task.id, usage) : ''}
+    ${usage ? renderTaskUsage(task.id, usage, latestRound) : ''}
     ${disclosure(task.id, 'spec:meta', '任务标识与目录', `
       <dl class="run-facts task-facts">
         <div><dt>cwd</dt><dd class="mono truncate" title="${esc(task.cwd)}">${esc(task.cwd)}</dd></div>
@@ -1387,7 +1599,7 @@ function renderStage(): void {
     `, 'prompt-meta-disclosure')}
   </section>`;
 
-  html += renderRunTimeline(task, events);
+  html += renderRunTimeline(task, events, sessionRuns);
 
   if (task.status === 'queued') {
     html += `<div class="banner row-between"><span class="row"><span class="dot dot-info"></span>排队中，槽位释放后自动启动</span>
@@ -2356,16 +2568,31 @@ function wireEvents(): void {
     document.getElementById(button.getAttribute('aria-controls')!)!.hidden = !open;
     button.closest('.run-step')?.querySelector<HTMLElement>(':scope > .round-preview')?.toggleAttribute('hidden', open);
   }
-  let closeSession: (() => void) | undefined;
-  let snapshotRunId = '';
-  document.getElementById('session-back')!.addEventListener('click', () => {
-    closeSession?.();
-    closeSession = undefined;
-    document.getElementById('session-page')!.classList.add('hidden');
-    document.getElementById('app-shell')!.classList.remove('session-open');
-    document.getElementById('session-content')!.replaceChildren();
-    (timeline.querySelector<HTMLButtonElement>(`[data-session-run="${CSS.escape(snapshotRunId)}"]`) ??
-      document.getElementById('stage-title'))?.focus();
+  const sessionPage = document.getElementById('session-page')!;
+  const sessionBack = document.getElementById('session-back')!;
+  const sessionReuse = document.getElementById('session-reuse-menu') as HTMLDetailsElement;
+  const sessionRoundSelect = document.getElementById('session-round-select') as HTMLSelectElement;
+  sessionBack.addEventListener('click', () => closeSessionPage());
+  sessionRoundSelect.addEventListener('change', () => {
+    if (activeSession) openTaskSession(activeSession.taskId, sessionRoundSelect.value);
+  });
+  sessionReuse.addEventListener('click', e => {
+    const button = (e.target as Element).closest<HTMLButtonElement>('button[data-reuse-run]');
+    if (button?.dataset.reuseTask && button.dataset.reuseRun) openTaskSession(button.dataset.reuseTask, button.dataset.reuseRun);
+  });
+  document.addEventListener('pointerdown', e => {
+    if (sessionReuse.open && e.target instanceof Node && !sessionReuse.contains(e.target)) sessionReuse.open = false;
+  });
+  document.addEventListener('keydown', e => {
+    if (e.key !== 'Escape' || e.defaultPrevented || sessionPage.classList.contains('hidden') ||
+        document.querySelector('dialog[open], .context-popover[open]')) return;
+    e.preventDefault();
+    if (sessionReuse.open) {
+      sessionReuse.open = false;
+      sessionReuse.querySelector('summary')!.focus({ preventScroll: true });
+      return;
+    }
+    closeSessionPage();
   });
   timeline.addEventListener('click', async (e) => {
     const target = (e.target as Element).closest<HTMLButtonElement>('button');
@@ -2383,28 +2610,7 @@ function wireEvents(): void {
     if (target.dataset.sessionRun) {
       e.preventDefault();
       const task = getSelectedTask();
-      if (!task) return;
-      const run = timelineWithLogs(task).events.find(event =>
-        (event.kind === 'run' || event.kind === 'codex') && event.id === target.dataset.sessionRun,
-      );
-      if (!run) return;
-      snapshotRunId = run.id;
-      closeSession?.();
-      document.getElementById('session-title')!.textContent = task.title;
-      document.getElementById('app-shell')!.classList.add('session-open');
-      document.getElementById('session-page')!.classList.remove('hidden');
-      document.getElementById('session-back')!.focus();
-      const currentTask = () => uiState.snapshot?.tasks.find(item => item.id === task.id) ?? task;
-      closeSession = openSessionView({
-        read: run.kind === 'run' && !run.id.startsWith('legacy-') ? async cursor =>
-          (await callAppTool('app_session_snapshot', { task_id: task.id, run_id: run.id, ...cursor }, true))?.session : undefined,
-        live: () => currentTask().status === 'working',
-        fallback: () => ({
-          kind: run.kind === 'codex' ? 'assistant' : 'output',
-          text: timelineWithLogs(currentTask()).events.find(event => event.id === run.id)?.text || run.text || '本轮暂无日志',
-        }),
-        markdown: text => transcriptMarkdown.render(text),
-      });
+      if (task) openTaskSession(task.id, target.dataset.sessionRun, target.id ? `#${CSS.escape(target.id)}` : undefined);
       return;
     }
     if (target.dataset.liveRun) {

@@ -39,6 +39,8 @@ it('isolates panel data and admits one server per data directory', async (t) => 
   fixtureTasks[0].logs = 'PRIVATE_LOG_MARKER'.repeat(4000);
   fixtureTasks[0].events.push({ id: 'history', kind: 'spec', timestamp: new Date().toISOString(), text: 'PRIVATE_HISTORY_MARKER'.repeat(4000) });
   const usageTime = new Date().toISOString();
+  fixtureTasks[0].elapsedMs = 12_345;
+  fixtureTasks[0].process = { phase: 'exited', lastEventAt: usageTime };
   const rolloutUsage = {
     source: 'rollout', inputTokens: 100, cachedInputTokens: 60, outputTokens: 10, totalTokens: 110,
     contextTokens: 90_000, contextWindow: 100_000, firstStepInputTokens: 80, firstStepCachedInputTokens: 50,
@@ -50,7 +52,7 @@ it('isolates panel data and admits one server per data directory', async (t) => 
       source: 'rollout', inputTokens: 200, cachedInputTokens: 180, outputTokens: 20, totalTokens: 220,
       steps: -1, contextWindow: 'invalid', sessionTotal: { inputTokens: 'invalid' },
     } },
-    { id: 'used-again', kind: 'run', timestamp: usageTime, text: '', usage: rolloutUsage },
+    { id: 'used-again', kind: 'run', timestamp: usageTime, text: '本轮回退日志', usage: rolloutUsage },
     { id: 'invalid', kind: 'run', timestamp: usageTime, text: '', usage: { source: 'stdout', inputTokens: 'invalid' } },
   );
   fixtureTasks[0].files = [{ path: 'test.ts', absPath: path.join(dir, 'test.ts'), status: 'M', additions: 1, deletions: 0, diff: 'PRIVATE_DIFF_MARKER'.repeat(4000) }];
@@ -118,6 +120,16 @@ it('isolates panel data and admits one server per data directory', async (t) => 
 
   // Both text and structuredContent must respect the requested detail budget.
   const taskId = fixtureTasks[0].id;
+  const session = await next.callTool({
+    name: 'app_session_snapshot', arguments: { task_id: taskId, run_id: 'used-again' },
+  });
+  assert.deepEqual(session.structuredContent, {
+    session: null, protocolVersion: 2, fallbackLog: '本轮回退日志', taskStatus: 'done',
+    elapsedMs: 12_345, processPhase: 'exited', lastEventAt: usageTime,
+  });
+  await assert.rejects(next.callTool({
+    name: 'app_cancel_task', arguments: { task_id: taskId, run_id: 'used-again' },
+  }), /本轮任务已结束/);
   const compact = await next.callTool({ name: 'get_codex_task', arguments: {
     task_id: taskId, include_logs: false, max_diff_chars: 0,
   } });

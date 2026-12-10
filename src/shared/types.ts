@@ -108,12 +108,23 @@ export interface VerifyResult {
   durationMs: number;
 }
 
+export interface SessionPlanStep {
+  step: string;
+  status: 'pending' | 'in_progress' | 'completed';
+}
+
 export interface SessionEntry {
-  kind: 'user' | 'assistant' | 'command' | 'tool' | 'patch' | 'output';
+  kind: 'user' | 'assistant' | 'reasoning' | 'command' | 'tool' | 'patch' | 'plan' | 'output' | 'error' | 'status';
   text: string;
   callId?: string;
   label?: string;
   phase?: 'commentary' | 'final_answer';
+  exitCode?: number;
+  durationSec?: number;
+  replaceOutput?: boolean;
+  files?: string[];
+  plan?: SessionPlanStep[];
+  timestamp?: string;
 }
 
 export interface SessionPage {
@@ -122,6 +133,16 @@ export interface SessionPage {
   before: number;
   after: number;
   moreAfter: boolean;
+}
+
+export interface SessionSnapshotResponse {
+  session: SessionPage | null;
+  protocolVersion?: number;
+  fallbackLog?: string;
+  taskStatus?: TaskStatus;
+  elapsedMs?: number;
+  processPhase?: ProcessPhase;
+  lastEventAt?: string | null;
 }
 
 export interface TokenUsageCounts {

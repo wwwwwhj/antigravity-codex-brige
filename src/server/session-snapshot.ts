@@ -1,7 +1,16 @@
 import { open, readdir, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import type { CodexRateLimitsSnapshot, RateLimitWindow, RunUsage, SessionEntry, SessionPage, TokenUsageCounts } from '../shared/types.ts';
+import type {
+  CodexRateLimitsSnapshot,
+  RateLimitWindow,
+  RunUsage,
+  SessionEntry,
+  SessionPage,
+  SessionPlanStep,
+  TokenUsageCounts,
+} from '../shared/types.ts';
+import { parseShellOutput } from '../shared/shell-output.ts';
 import { parseCodexUsageCounts, sumTokenUsage, tokenCount } from '../shared/usage.ts';
 
 async function findRollout(dir: string, id: string, depth = 0): Promise<string | undefined> {
@@ -21,22 +30,230 @@ async function findRollout(dir: string, id: string, depth = 0): Promise<string |
   }
 }
 
-export function parseTranscript(text: string): SessionEntry[] {
+function extractPatchFiles(patchText: string): string[] {
+  const seen = new Set<string>();
+  const codexPatch = patchText.startsWith('*** Begin Patch');
+  for (const line of patchText.split(/\r?\n/)) {
+    const match = line.match(/^\*\*\* (?:Update|Add|Delete) File:\s*(.+)$/)
+      ?? line.match(/^\*\*\* Move to:\s*(.+)$/)
+      ?? (!codexPatch ? line.match(/^\+\+\+ b\/(.+)$/) : null);
+    const file = match?.[1]?.trim();
+    if (file && file !== '/dev/null') seen.add(file);
+  }
+  return Array.from(seen);
+}
+
+function parsePlanSteps(rawPlan: unknown): SessionPlanStep[] {
+  if (!Array.isArray(rawPlan)) return [];
+  const steps: SessionPlanStep[] = [];
+  for (const item of rawPlan) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const step = typeof rec.step === 'string' ? rec.step.trim() : '';
+    if (!step) continue;
+    const status = rec.status === 'completed' || rec.status === 'in_progress' ? rec.status : 'pending';
+    steps.push({ step, status });
+  }
+  return steps;
+}
+
+function parseToolOutput(raw: string): ReturnType<typeof parseShellOutput> {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      if (typeof parsed?.output === 'string') {
+        const meta = parsed.metadata as Record<string, unknown> | undefined;
+        const exitCode = typeof meta?.exit_code === 'number' && Number.isSafeInteger(meta.exit_code)
+          ? meta.exit_code
+          : undefined;
+        const duration = meta?.duration_seconds;
+        return {
+          text: parsed.output,
+          ...(exitCode !== undefined ? { exitCode } : {}),
+          ...(typeof duration === 'number' && Number.isFinite(duration) && duration >= 0 ? { durationSec: duration } : {}),
+        };
+      }
+    } catch {
+      // Fall through to plain-text parsing
+    }
+  }
+  return parseShellOutput(raw, true);
+}
+
+function completedMessageText(content: unknown): string {
+  if (!Array.isArray(content)) return '';
+  return content.map(part => ['text', 'Text', 'input_text'].includes(part?.type) && typeof part.text === 'string'
+    ? part.text : '').join('');
+}
+
+function completedCommandDuration(duration: { secs?: number; nanos?: number } | undefined): number | undefined {
+  const { secs, nanos = 0 } = duration ?? {};
+  if (typeof secs !== 'number' || !Number.isSafeInteger(secs) || secs < 0 ||
+      !Number.isInteger(nanos) || nanos < 0 || nanos >= 1e9) return;
+  return Math.round((secs + nanos / 1e9) * 10000) / 10000;
+}
+
+interface PtyContext {
+  parents: Map<string, string>;
+  completed: Set<string>;
+  pollIds: Set<string>;
+}
+
+interface PtyPoll {
+  sessionId?: string;
+  parentCallId?: string;
+  pure: boolean;
+}
+
+type PtyLookup = PtyPoll & { sessionId: string };
+const PTY_RUNNING_HEADER = /process running with session id/i;
+
+export function parseTranscript(text: string, precedingText = ''): SessionEntry[] {
+  return parseTranscriptPage(text, precedingText).entries;
+}
+
+function parseTranscriptPage(text: string, precedingText: string, collectPtyPolls = false, context?: PtyContext) {
+  if (precedingText && !precedingText.endsWith('\n')) precedingText += '\n';
   const entries: SessionEntry[] = [];
-  for (const line of text.split('\n')) {
+  const planCalls = new Set<string>();
+  const toolCalls = new Set<string>();
+  const completedImages = new Set<string>();
+  const completedCommandIds = new Set(context?.completed);
+  const ptySessionToCallId = new Map(context?.parents);
+  const writeStdinPolls = new Map<string, PtyPoll>();
+  const pagePolls = new Set<PtyPoll>();
+  let previousMessageCompleted = false;
+
+  function addMessage(entry: SessionEntry, completed = false): void {
+    const previous = entries.at(-1);
+    if ((completed || previousMessageCompleted) && previous?.kind === entry.kind && previous.text === entry.text &&
+        (!previous.phase || !entry.phase || previous.phase === entry.phase)) {
+      if (!previous.phase && entry.phase) previous.phase = entry.phase;
+    } else {
+      entries.push(entry);
+    }
+    previousMessageCompleted = completed;
+  }
+
+  function addPlan(entry: SessionEntry & { plan: SessionPlanStep[] }): void {
+    if (entry.callId) planCalls.add(entry.callId);
+    const previous = entries.at(-1);
+    if (previous?.kind === 'plan' && previous.plan?.length === entry.plan.length &&
+        previous.plan.every((step, i) => step.step === entry.plan[i].step && step.status === entry.plan[i].status)) {
+      entries[entries.length - 1] = { ...previous, ...entry, text: entry.text || previous.text };
+    } else {
+      entries.push(entry);
+    }
+  }
+
+  let offset = 0;
+  for (const line of (precedingText + text).split('\n')) {
+    const inPage = offset >= precedingText.length;
+    // Previous-page records restore call associations for this page without being returned again.
+    if (offset === precedingText.length) entries.length = 0;
+    offset += line.length + 1;
     let record;
     try { record = JSON.parse(line); } catch { continue; }
     const p = record?.payload;
     if (!p) continue;
-    if (record.type === 'event_msg' && ['user_message', 'agent_message'].includes(p.type) && typeof p.message === 'string') {
-      entries.push({ kind: p.type === 'user_message' ? 'user' : 'assistant', text: p.message,
-        ...(['commentary', 'final_answer'].includes(p.phase) ? { phase: p.phase } : {}) });
+    const ts = typeof record.timestamp === 'string' && record.timestamp ? { timestamp: record.timestamp } : {};
+    if (record.type === 'event_msg') {
+      const item = p.type === 'item_completed' ? p.item : undefined;
+      if (item?.type === 'UserMessage' || item?.type === 'AgentMessage') {
+        const message = completedMessageText(item.content);
+        if (message.trim()) {
+          addMessage({
+            kind: item.type === 'UserMessage' ? 'user' : 'assistant',
+            text: message,
+            ...(item.type === 'AgentMessage' && ['commentary', 'final_answer'].includes(item.phase)
+              ? { phase: item.phase } : {}),
+            ...ts,
+          }, true);
+        }
+      } else if (item?.type === 'Reasoning' && Array.isArray(item.summary_text)) {
+        const summary = (item.summary_text as unknown[])
+          .map(part => typeof part === 'string' ? part.trim() : '').filter(Boolean).join('\n\n');
+        if (summary) addMessage({ kind: 'reasoning', text: summary, ...ts }, true);
+      } else if (item?.type === 'CommandExecution' && typeof item.id === 'string') {
+        if (completedCommandIds.has(item.id)) continue;
+        completedCommandIds.add(item.id);
+        if (item.process_id != null) ptySessionToCallId.set(String(item.process_id), item.id);
+        const durationSec = completedCommandDuration(item.duration);
+        entries.push({
+          kind: 'output', callId: item.id, replaceOutput: true,
+          text: typeof item.aggregated_output === 'string' ? item.aggregated_output : '',
+          ...(Number.isSafeInteger(item.exit_code) ? { exitCode: item.exit_code } : {}),
+          ...(durationSec !== undefined ? { durationSec } : {}),
+          ...ts,
+        });
+      } else if (item?.type === 'ImageView' && typeof item.path === 'string' && item.path.trim()) {
+        const callId = typeof item.id === 'string' ? item.id : undefined;
+        if (callId !== undefined) {
+          if (toolCalls.has(callId)) continue;
+          toolCalls.add(callId);
+          completedImages.add(callId);
+        }
+        entries.push({ kind: 'tool', ...(callId !== undefined ? { callId } : {}), label: '查看图片', text: item.path.trim(), ...ts });
+      } else if (item?.type === 'Plan' || p.type === 'plan_update') {
+        const plan = parsePlanSteps(item?.plan ?? item?.steps ?? p.plan);
+        if (plan.length > 0) {
+          const explanation = item?.explanation ?? p.explanation;
+          addPlan({
+            kind: 'plan',
+            text: typeof explanation === 'string' ? explanation.trim() : '',
+            plan,
+            ...ts,
+          });
+        }
+      } else if (['user_message', 'agent_message'].includes(p.type) && typeof p.message === 'string') {
+        addMessage({
+          kind: p.type === 'user_message' ? 'user' : 'assistant',
+          text: p.message,
+          ...(['commentary', 'final_answer'].includes(p.phase) ? { phase: p.phase } : {}),
+          ...ts,
+        });
+      } else if (p.type === 'agent_reasoning' && typeof p.text === 'string' && p.text.trim()) {
+        addMessage({ kind: 'reasoning', text: p.text.trim(), ...ts });
+      } else if (p.type === 'error' && typeof p.message === 'string' && p.message.trim()) {
+        entries.push({ kind: 'error', text: p.message.trim(), ...ts });
+      } else if (p.type === 'turn_aborted') {
+        const reason = typeof p.reason === 'string' && p.reason ? `（${p.reason}）` : '';
+        entries.push({ kind: 'status', text: p.reason === 'interrupted' ? '本轮已中止' : `本轮已中断${reason}`, ...ts });
+      }
+      continue;
     }
     if (record.type !== 'response_item' || typeof p.call_id !== 'string') continue;
     const callId = p.call_id;
     if (p.type === 'function_call_output' || p.type === 'custom_tool_call_output') {
-      if (typeof p.output === 'string') entries.push({ kind: 'output', callId, text: p.output });
+      const completed = completedCommandIds.has(callId);
+      if (typeof p.output !== 'string' || (completed && !PTY_RUNNING_HEADER.test(p.output))) continue;
+      const { sessionId, ...output } = parseToolOutput(p.output);
+      const poll = writeStdinPolls.get(callId);
+      // The running header can still be the only PTY identifier when a completion has no process_id.
+      if (!poll && sessionId !== undefined && p.type === 'function_call_output' && !context?.pollIds.has(callId)) {
+        ptySessionToCallId.set(sessionId, callId);
+      }
+      if (completed) continue;
+      if (poll) {
+        if (inPage && collectPtyPolls) pagePolls.add(poll);
+        const { parentCallId, pure } = poll;
+        if (parentCallId !== undefined) {
+          if (!completedCommandIds.has(parentCallId)) entries.push({ kind: 'output', callId: parentCallId, ...output, ...ts });
+          continue;
+        }
+        if (pure) {
+          if (output.text.trim() || (output.exitCode !== undefined && output.exitCode !== 0)) {
+            entries.push({ kind: 'output', ...output, ...ts });
+          }
+          continue;
+        }
+      }
+      if (!planCalls.has(callId) || output.text.trim() !== 'Plan updated') {
+        entries.push({ kind: 'output', callId, ...output, ...ts });
+      }
     } else if (['function_call', 'custom_tool_call'].includes(p.type) && typeof p.name === 'string') {
+      if (completedImages.has(callId)) continue;
       const raw = p.arguments ?? p.input;
       if (typeof raw !== 'string') continue;
       if (['exec_command', 'shell_command', 'shell'].includes(p.name)) {
@@ -44,47 +261,222 @@ export function parseTranscript(text: string): SessionEntry[] {
         try { args = JSON.parse(raw); } catch { continue; }
         const cmd = args?.cmd ?? args?.command;
         if (typeof cmd === 'string' || Array.isArray(cmd)) {
-          entries.push({ kind: 'command', callId, text: Array.isArray(cmd) ? cmd.join(' ') : cmd });
+          entries.push({ kind: 'command', callId, text: Array.isArray(cmd) ? cmd.join(' ') : cmd, ...ts });
           continue;
         }
       }
-      entries.push({ kind: p.name === 'apply_patch' ? 'patch' : 'tool', callId, label: p.name, text: raw });
+      if (p.name === 'write_stdin') {
+        try {
+          const args = JSON.parse(raw);
+          const sessionId = args?.session_id == null ? undefined : String(args.session_id);
+          const parentCallId = sessionId === undefined ? undefined : ptySessionToCallId.get(sessionId);
+          const poll = { sessionId, parentCallId, pure: args?.chars === '' };
+          writeStdinPolls.set(callId, poll);
+          if (inPage && collectPtyPolls) pagePolls.add(poll);
+          if (parentCallId !== undefined || poll.pure) continue;
+        } catch {
+          // Fall back to generic tool entry
+        }
+      }
+      if (p.name === 'update_plan') {
+        try {
+          const args = JSON.parse(raw) as Record<string, unknown>;
+          const plan = parsePlanSteps(args?.plan);
+          if (plan.length > 0) {
+            addPlan({
+              kind: 'plan',
+              callId,
+              label: p.name,
+              text: typeof args?.explanation === 'string' ? args.explanation.trim() : '',
+              plan,
+              ...ts,
+            });
+            continue;
+          }
+        } catch {
+          // Fall back to generic tool entry
+        }
+      }
+      if (p.name === 'apply_patch') {
+        const files = extractPatchFiles(raw);
+        entries.push({
+          kind: 'patch',
+          callId,
+          label: p.name,
+          text: raw,
+          ...(files.length ? { files } : {}),
+          ...ts,
+        });
+        continue;
+      }
+      toolCalls.add(callId);
+      entries.push({ kind: 'tool', callId, label: p.name, text: raw, ...ts });
     }
   }
-  return entries;
+  // A completed command's aggregate includes every provisional PTY fragment already seen.
+  return {
+    entries: entries.filter(entry => entry.kind !== 'output' || entry.callId === undefined ||
+      entry.replaceOutput || !completedCommandIds.has(entry.callId)),
+    ptyLookups: Array.from(pagePolls).filter((poll): poll is PtyLookup => poll.sessionId !== undefined &&
+      (poll.parentCallId === undefined || !completedCommandIds.has(poll.parentCallId))),
+  };
 }
 
 const PAGE_BYTES = 128 * 1024;
+const PTY_SCAN_CHUNK_BYTES = 256 * 1024;
+const PTY_LOOKBACK_BYTES = 4 * 1024 * 1024;
+
+async function readPtyLookback(
+  read: (start: number, end: number) => Promise<Buffer>,
+  start: number,
+  partialLine: Buffer,
+  lookups: readonly PtyLookup[],
+): Promise<PtyContext> {
+  const sessions = new Set(lookups.map(poll => poll.sessionId));
+  const starts: Array<{ sessionId: string; callId: string }> = [];
+  const completed = new Set<string>();
+  const polls = new Set<string>();
+  let parts = [partialLine];
+
+  function inspectLine(): void {
+    const line = Buffer.concat(parts.reverse()).toString('utf8');
+    parts = [];
+    const completion = line.includes('"item_completed"') && line.includes('"CommandExecution"');
+    const running = line.includes('"function_call_output"') && PTY_RUNNING_HEADER.test(line);
+    const polling = line.includes('"function_call"') && line.includes('"write_stdin"');
+    // Rollouts can contain multi-megabyte image blobs. Only decode JSON for PTY metadata candidates.
+    if (!completion && !running && !polling) return;
+    let record;
+    try { record = JSON.parse(line); } catch { return; }
+    const p = record?.payload;
+    if (record?.type === 'event_msg' && p?.type === 'item_completed' &&
+        p.item?.type === 'CommandExecution' && typeof p.item.id === 'string') {
+      completed.add(p.item.id);
+      const sessionId = p.item.process_id == null ? undefined : String(p.item.process_id);
+      if (sessionId !== undefined && sessions.has(sessionId)) starts.push({ sessionId, callId: p.item.id });
+    } else if (record?.type === 'response_item' && typeof p?.call_id === 'string') {
+      if (p.type === 'function_call' && p.name === 'write_stdin') polls.add(p.call_id);
+      if (p.type === 'function_call_output' && typeof p.output === 'string') {
+        const sessionId = parseToolOutput(p.output).sessionId;
+        if (sessionId !== undefined && sessions.has(sessionId)) starts.push({ sessionId, callId: p.call_id });
+      }
+    }
+  }
+
+  const limit = Math.max(0, start + PAGE_BYTES - PTY_LOOKBACK_BYTES);
+  for (let end = start; end > limit;) {
+    const from = Math.max(limit, end - PTY_SCAN_CHUNK_BYTES);
+    const chunk = await read(from, end);
+    for (let edge = chunk.length; edge > 0;) {
+      const newline = chunk.lastIndexOf(10, edge - 1);
+      parts.push(chunk.subarray(newline + 1, edge));
+      if (newline < 0) break;
+      inspectLine();
+      edge = newline;
+    }
+    end = from;
+  }
+  if (limit === 0 && parts.length) inspectLine();
+
+  const parents = new Map<string, string>();
+  for (const { sessionId, callId } of starts) {
+    // A prior write_stdin reply can carry the same running header as the original exec.
+    if (!polls.has(callId) && !parents.has(sessionId)) parents.set(sessionId, callId);
+  }
+  const relatedCompletions = new Set<string>();
+  for (const poll of lookups) {
+    const callId = poll.parentCallId !== undefined && !polls.has(poll.parentCallId)
+      ? poll.parentCallId : parents.get(poll.sessionId);
+    if (callId !== undefined && completed.has(callId)) relatedCompletions.add(callId);
+  }
+  return { parents, completed: relatedCompletions, pollIds: polls };
+}
+
+const VIEWED_FILE_CACHE_MAX = 32;
+const NEGATIVE_CACHE_TTL_MS = 5_000;
 type SessionCursor = { before?: number; after?: number };
 
-// 查看器通常持续跟随同一个文件；归档移动后重新定位即可。
-let viewedFile: { id: string; root: string; path: string } | undefined;
+// 缓存已定位路径与短期未命中记录，避免 --ephemeral 或尚未落盘时每秒递归遍历整个 sessions 目录。
+const viewedFileCache = new Map<string, { path: string | null; checkedAt: number }>();
 
-async function openViewedFile(root: string, id: string) {
-  if (viewedFile?.root === root && viewedFile.id === id) {
-    try { return await open(viewedFile.path, 'r'); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+export function clearSessionSnapshotCache(): void {
+  viewedFileCache.clear();
+}
+
+function setViewedFileCache(key: string, entry: { path: string | null; checkedAt: number }): void {
+  viewedFileCache.delete(key);
+  viewedFileCache.set(key, entry);
+  if (viewedFileCache.size > VIEWED_FILE_CACHE_MAX) {
+    const oldest = viewedFileCache.keys().next().value;
+    if (oldest !== undefined) viewedFileCache.delete(oldest);
+  }
+}
+
+async function resolveViewedFilePath(root: string, id: string, forceRefresh = false): Promise<string | undefined> {
+  const key = `${root}\0${id}`;
+  const now = Date.now();
+  if (!forceRefresh) {
+    const cached = viewedFileCache.get(key);
+    if (cached) {
+      setViewedFileCache(key, cached);
+      if (cached.path !== null) return cached.path;
+      if (now - cached.checkedAt < NEGATIVE_CACHE_TTL_MS) return undefined;
+    }
   }
   const file = await findRollout(path.join(root, 'sessions'), id) ?? await findRollout(path.join(root, 'archived_sessions'), id);
-  if (!file) return;
-  const handle = await open(file, 'r');
-  viewedFile = { root, id, path: file };
-  return handle;
+  setViewedFileCache(key, { path: file ?? null, checkedAt: now });
+  return file;
+}
+
+async function statOrRelocate(root: string, id: string): Promise<{ path: string; size: number } | undefined> {
+  let file = await resolveViewedFilePath(root, id);
+  if (!file) return undefined;
+  try {
+    const info = await stat(file);
+    return { path: file, size: info.size };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    file = await resolveViewedFilePath(root, id, true);
+    if (!file) return undefined;
+    try {
+      const info = await stat(file);
+      return { path: file, size: info.size };
+    } catch (retryError) {
+      if ((retryError as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw retryError;
+    }
+  }
 }
 
 export async function readSessionSnapshot(id?: string, cursor: SessionCursor = {},
   root = process.env.CODEX_HOME || path.join(os.homedir(), '.codex')): Promise<SessionPage | undefined> {
   if (!id || !/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(id)) return;
-  const handle = await openViewedFile(root, id);
-  if (!handle) return;
+  const forward = cursor.after !== undefined;
+  const located = await statOrRelocate(root, id);
+  if (!located) return;
+  // 增量轮询且文件大小未变化时直接短路，避免多余的 open/read/close 与解析开销。
+  if (forward && located.size === cursor.after) {
+    return { sessionId: id, entries: [], before: cursor.after, after: cursor.after, moreAfter: false };
+  }
+  let handle;
+  try {
+    handle = await open(located.path, 'r');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    const relocated = await resolveViewedFilePath(root, id, true);
+    if (!relocated) return;
+    handle = await open(relocated, 'r');
+  }
   try {
     const { size } = await handle.stat();
+    if (forward && size === cursor.after) {
+      return { sessionId: id, entries: [], before: cursor.after, after: cursor.after, moreAfter: false };
+    }
     const read = async (start: number, end: number) => {
       const buffer = Buffer.alloc(end - start);
       const { bytesRead } = await handle.read(buffer, 0, buffer.length, start);
       return buffer.subarray(0, bytesRead);
     };
-    const forward = cursor.after !== undefined;
     let start = forward ? Math.min(size, cursor.after!) : Math.max(0, Math.min(size, cursor.before ?? size) - PAGE_BYTES);
     let end = forward ? Math.min(size, start + PAGE_BYTES) : Math.min(size, cursor.before ?? size);
     // 游标始终落在完整 JSONL 记录之间。跨页的大记录必须读全，末尾半行留给下一次轮询。
@@ -111,7 +503,23 @@ export async function readSessionSnapshot(id?: string, cursor: SessionCursor = {
       // 兼容最后一条完整记录没有换行的旧文件，未写完的 JSON 则保留游标。
       try { JSON.parse(buffer.toString('utf8', length)); length = buffer.length; } catch { /* 尚未写完 */ }
     }
-    return { sessionId: id, entries: parseTranscript(buffer.toString('utf8', 0, length)), before: start,
+    const prefixStart = Math.max(0, start - PAGE_BYTES);
+    const prefix = start > 0 && length > 0 ? await read(prefixStart, start) : Buffer.alloc(0);
+    // Skip a potentially partial first record in the bounded context read.
+    const firstNewline = prefix.indexOf(10);
+    const prefixOffset = prefixStart === 0 ? 0 : firstNewline < 0 ? prefix.length : firstNewline + 1;
+    const precedingText = prefix.toString('utf8', prefixOffset);
+    const text = buffer.toString('utf8', 0, length);
+    let { entries, ptyLookups } = parseTranscriptPage(text, precedingText, prefixStart > 0);
+    if (ptyLookups.length) {
+      const partialLine = prefix.subarray(0, firstNewline < 0 ? prefix.length : firstNewline);
+      const context = await readPtyLookback(read, prefixStart, partialLine, ptyLookups);
+      if (context.parents.size || context.completed.size ||
+          ptyLookups.some(poll => poll.parentCallId !== undefined && context.pollIds.has(poll.parentCallId))) {
+        entries = parseTranscriptPage(text, precedingText, false, context).entries;
+      }
+    }
+    return { sessionId: id, entries, before: start,
       after: start + length, moreAfter: forward && end < size };
   } finally {
     await handle.close();

@@ -23,6 +23,7 @@ import type {
   CodexRateLimitsSnapshot,
   ReasoningEffort,
   SandboxMode,
+  SessionSnapshotResponse,
   TemplateSuite,
 } from '../shared/types.ts';
 import { normalizeReasoningEffort } from '../shared/default-presets.ts';
@@ -656,6 +657,7 @@ const TOOLS = [
       required: ['task_id'],
       properties: {
         task_id: { type: 'string' },
+        run_id: { type: 'string', description: 'When provided, only cancel this active run.' },
       },
     },
     _meta: { ui: { visibility: ['app'] } },
@@ -1250,7 +1252,24 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       }
       if (cursor.before !== undefined && cursor.after !== undefined) throw new Error('请选择一个翻页方向');
       const snapshot = await readSessionSnapshot(run.sessionId, cursor);
-      return { content: [], structuredContent: { session: snapshot ?? null } };
+      // 文件读取期间任务可能已经结束，直接返回最新状态与本轮日志。
+      const current = store.getTask(task.id) ?? task;
+      const currentRun = current.events.find(e => e.kind === 'run' && e.id === run.id) ?? run;
+      const elapsedMs = current.status === 'working' && current.startedAt
+        ? Math.max(0, Date.now() - Date.parse(current.startedAt))
+        : current.elapsedMs;
+      const payload = {
+        session: snapshot ?? null,
+        protocolVersion: 2,
+        ...(snapshot ? {} : { fallbackLog: currentRun.text }),
+        taskStatus: current.status,
+        elapsedMs,
+        ...(current.process ? { processPhase: current.process.phase, lastEventAt: current.process.lastEventAt } : {}),
+      } satisfies SessionSnapshotResponse;
+      return {
+        content: [],
+        structuredContent: payload,
+      };
     }
 
     case 'app_open_live_terminal':
@@ -1315,7 +1334,14 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     }
 
     case 'app_cancel_task': {
-      const res = scheduler.cancelTask(String(args.task_id || ''));
+      const taskId = String(args.task_id || '');
+      if (args.run_id !== undefined) {
+        const task = store.getTask(taskId);
+        if (task?.status !== 'working' || task.events.filter(e => e.kind === 'run').at(-1)?.id !== args.run_id) {
+          throw new Error('本轮任务已结束，请刷新面板。');
+        }
+      }
+      const res = scheduler.cancelTask(taskId);
       return snapshotResult(res.message, { dispatch: res });
     }
 
